@@ -1,0 +1,16 @@
+/target/
+js/target/
+js/pkg/
+python/target/
+python/dist/
+python/.venv/
+.venv/
+.cache/
+site/
+dist/
+__pycache__/
+.DS_Store
+
+# Model weights are downloaded on first use, never committed
+*.onnx
+*.safetensors
