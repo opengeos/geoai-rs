@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "geoai"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "geo",
  "geoai-candle",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "geoai-candle"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "geoai-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "clap",
  "geoai",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "geoai-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
