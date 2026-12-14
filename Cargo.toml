@@ -4,8 +4,10 @@ members = [
     "crates/geoai-core",
     "crates/geoai-candle",
     "crates/geoai",
+    "crates/geoai-wasm",
     "crates/geoai-cli",
 ]
+exclude = ["plugins/rustgis"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,3 +35,21 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.wasm-release.package.candle-core]
+opt-level = 3
+
+[profile.wasm-release.package.candle-nn]
+opt-level = 3
+
+[profile.wasm-release.package.gemm]
+opt-level = 3
+
+[profile.wasm-release.package.gemm-f32]
+opt-level = 3

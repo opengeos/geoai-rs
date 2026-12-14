@@ -36,6 +36,8 @@ stack.
   default plus SAM ViT-B/L/H, with optional `cuda`, `metal`, `accelerate`, and
   `mkl` features).
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
+- `crates/geoai-wasm` + `js/`: WebAssembly (`wasm32-unknown-unknown`) bindings and `geoai-wasm` Web Worker package.
+- `plugins/geolibre/` and `plugins/rustgis/`: GeoLibre MapLibre control and RustGIS WASM plugin.
 - `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `info`, `models`).
 
 ## Development

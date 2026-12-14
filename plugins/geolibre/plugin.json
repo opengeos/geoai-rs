@@ -1,0 +1,8 @@
+{
+  "id": "geoai-geolibre",
+  "name": "GeoAI Segment Anything",
+  "version": "0.1.0",
+  "entry": "dist/index.js",
+  "description": "Interactive Segment Anything (MobileSAM) plugin for GeoLibre running pure-Rust Candle inference in WebAssembly or via a local geoai backend.",
+  "style": "dist/style.css"
+}

@@ -1,0 +1,59 @@
+# WebAssembly, GeoLibre, and RustGIS Plugins
+
+`geoai-rs` compiles directly to `wasm32-unknown-unknown` using pure-Rust Candle (`geoai-candle` with the `wasm` feature) and `terrio::memory` for in-memory GeoTIFF decoding and GeoJSON export.
+
+## Building `geoai-wasm`
+
+Install the `wasm32-unknown-unknown` target and [`wasm-pack`](https://rustwasm.github.io/wasm-pack/):
+
+```bash
+rustup target add wasm32-unknown-unknown
+node js/build.mjs web wasm-release
+```
+
+This compiles `crates/geoai-wasm` into `js/pkg/` with the size-optimized `[profile.wasm-release]` profile (keeping `opt-level = 3` on Candle tensor math crates).
+
+## Browser Web Worker Usage (`geoai-wasm` npm package)
+
+Use `GeoAiWorkerClient` from `js/` to keep MobileSAM image encoding and decoding off the browser UI thread:
+
+```ts
+import { GeoAiWorkerClient } from "geoai-wasm";
+
+const client = new GeoAiWorkerClient({
+  wasmModuleUrl: "/pkg/geoai_wasm.js",
+});
+
+await client.initFromUrl(
+  "https://huggingface.co/lmz/candle-sam/resolve/8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97/mobile_sam-tiny-vitt.safetensors",
+);
+
+// Decode a GeoTIFF / COG in memory and cache its MobileSAM image embedding
+const info = await client.setCogBytes(cogUint8Array);
+
+// Fast interactive prompt decoding reusing the cached embedding
+const geojson = await client.segment({
+  points: [[-117.5991, 47.6519]],
+  prompt_crs: "EPSG:4326",
+  dst_crs: "EPSG:4326",
+});
+```
+
+## GeoLibre Plugin (`plugins/geolibre/`)
+
+`plugins/geolibre/` provides a MapLibre GL JS control following the `opengeos/geolibre-plugin-template` host API contract (`plugin.json` + `src/geolibre.ts`):
+
+- **In-browser mode (default)**: captures the visible MapLibre canvas as an RGB tile, runs MobileSAM inside the `geoai-wasm` Web Worker, renders live polygon previews, and exports GeoJSON.
+- **Local or remote backend mode**: forwards map-space prompts to a configured `geoai` HTTP endpoint for GPU-accelerated ViT-B/L/H models or large tiled COGs.
+
+## RustGIS WASM Plugin (`plugins/rustgis/`)
+
+`plugins/rustgis/` implements a RustGIS ABI v1 WebAssembly plugin (`rustgis-plugin`) wrapping `geoai-core` and `geoai-candle` (MobileSAM):
+
+```bash
+cd plugins/rustgis
+cargo test
+python3 scripts/package.py
+```
+
+The packaged `.rgplugin` archive contains `plugin.json` and `plugin.wasm`, exposing `model-status`, `load-weights`, `encode-tile`, `segment-point`, and `segment-box` commands that add segmented GeoJSON layers directly to the RustGIS map via `host::add_layer`.

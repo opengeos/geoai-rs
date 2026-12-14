@@ -32,3 +32,34 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+
+  wasm:
+    name: WebAssembly & TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check geoai-core, geoai-candle (wasm), and geoai-wasm on wasm32
+        run: |
+          cargo check --target wasm32-unknown-unknown -p geoai-core
+          cargo check --target wasm32-unknown-unknown -p geoai-candle --no-default-features --features wasm
+          cargo check --target wasm32-unknown-unknown -p geoai-wasm
+      - name: Test and check RustGIS WASM plugin
+        run: |
+          cargo test --manifest-path plugins/rustgis/Cargo.toml
+          cargo check --manifest-path plugins/rustgis/Cargo.toml --target wasm32-unknown-unknown
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Typecheck and build JS worker & GeoLibre plugin
+        run: |
+          npm --prefix js install --no-audit --no-fund
+          npm --prefix js run typecheck
+          npm --prefix js run build
+          npm --prefix plugins/geolibre install --no-audit --no-fund
+          npm --prefix plugins/geolibre run typecheck
+          npm --prefix plugins/geolibre run build
