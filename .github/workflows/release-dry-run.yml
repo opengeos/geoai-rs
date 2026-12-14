@@ -28,7 +28,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # All four crates at once so downstream crates verify against the local versions
+      # All six crates at once so downstream crates verify against the local versions
       # being released rather than crates.io.
-      - name: Package and verify geoai-core, geoai-candle, geoai, and geoai-cli
-        run: cargo publish --dry-run --locked -p geoai-core -p geoai-candle -p geoai -p geoai-cli
+      - name: Package and verify geoai-core, geoai-candle, geoai-ort, geoai, geoai-mcp, and geoai-cli
+        run: cargo publish --dry-run --locked -p geoai-core -p geoai-candle -p geoai-ort -p geoai -p geoai-mcp -p geoai-cli
