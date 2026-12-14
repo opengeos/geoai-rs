@@ -75,7 +75,12 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
             .session
             .run(vec![(input_name, DynValue::from(tensor))])
             .map_err(OrtError::from)?;
-        let (out_shape, logits) = outputs[output_name.as_str()]
+        let out_val = outputs.get(output_name.as_str()).ok_or_else(|| {
+            OrtError::InvalidConfig(format!(
+                "configured ONNX output `{output_name}` not found in model outputs"
+            ))
+        })?;
+        let (out_shape, logits) = out_val
             .try_extract_tensor::<f32>()
             .map_err(OrtError::from)?;
 
@@ -120,8 +125,11 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
     }
 }
 
-/// ONNX Runtime object detector implementing [`Detector`] (supports DETR, RT-DETR, GroundingDINO,
-/// and Python `geoai` object-detection ONNX exports).
+/// ONNX Runtime object detector implementing [`Detector`] for fixed-vocabulary ONNX
+/// detectors (DETR, RT-DETR, and Python `geoai` object-detection ONNX exports).
+///
+/// When a `text_prompt` is passed to [`Detector::detect`], `OrtDetector` filters detections by
+/// exact case-insensitive class label match against `.onnx.json` `id2label` entries.
 pub struct OrtDetector {
     session: Session,
     metadata: GeoAiOnnxMetadata,
@@ -227,12 +235,28 @@ impl Detector for OrtDetector {
             .find(|n| n.contains("box"))
             .unwrap_or(&out_names[1]);
 
-        let (l_shape, l_data) = outputs[logits_name.as_str()]
+        let logits_val = outputs.get(logits_name.as_str()).ok_or_else(|| {
+            OrtError::InvalidConfig(format!(
+                "configured detector logits output `{logits_name}` not found in model outputs"
+            ))
+        })?;
+        let boxes_val = outputs.get(boxes_name.as_str()).ok_or_else(|| {
+            OrtError::InvalidConfig(format!(
+                "configured detector boxes output `{boxes_name}` not found in model outputs"
+            ))
+        })?;
+        let (l_shape, l_data) = logits_val
             .try_extract_tensor::<f32>()
             .map_err(OrtError::from)?;
-        let (b_shape, b_data) = outputs[boxes_name.as_str()]
+        let (b_shape, b_data) = boxes_val
             .try_extract_tensor::<f32>()
             .map_err(OrtError::from)?;
+        if l_shape.iter().any(|&d| d < 0) || b_shape.iter().any(|&d| d < 0) {
+            return Err(OrtError::InvalidOutput(format!(
+                "negative detector output dimension in logits {l_shape:?} or boxes {b_shape:?}"
+            ))
+            .into());
+        }
 
         let mut detections = decode_detr_outputs(
             l_data,
@@ -251,16 +275,13 @@ impl Detector for OrtDetector {
         if let Some(prompt) = text_prompt
             && !prompt.trim().is_empty()
         {
-            let terms: Vec<&str> = prompt
+            let terms: Vec<String> = prompt
                 .split(['.', ',', ';'])
-                .map(str::trim)
+                .map(|t| t.trim().to_ascii_lowercase())
                 .filter(|t| !t.is_empty())
                 .collect();
             if !terms.is_empty() {
-                detections.retain(|d| {
-                    let lbl = d.label.to_ascii_lowercase();
-                    terms.iter().any(|t| lbl.contains(&t.to_ascii_lowercase()))
-                });
+                detections.retain(|d| terms.contains(&d.label.to_ascii_lowercase()));
             }
         }
         Ok(detections)
@@ -277,8 +298,22 @@ impl OrtImageClassifier {
     /// Loads `<model>.onnx` and automatically parses `<model>.onnx.json` when present.
     pub fn from_file(model_path: &Path) -> Result<Self> {
         let metadata = GeoAiOnnxMetadata::load_for_model(model_path)?.unwrap_or_default();
+        Self::from_file_with_metadata(model_path, metadata)
+    }
+
+    /// Loads `<model>.onnx` with explicit [`GeoAiOnnxMetadata`].
+    pub fn from_file_with_metadata(model_path: &Path, metadata: GeoAiOnnxMetadata) -> Result<Self> {
         let env = default_environment()?;
-        let session = Session::builder(&env)?.commit_from_file(model_path)?;
+        Self::from_file_with_env(&env, model_path, metadata)
+    }
+
+    /// Loads `<model>.onnx` using an explicit [`Environment`] and metadata.
+    pub fn from_file_with_env(
+        env: &Environment,
+        model_path: &Path,
+        metadata: GeoAiOnnxMetadata,
+    ) -> Result<Self> {
+        let session = Session::builder(env)?.commit_from_file(model_path)?;
         Ok(Self { session, metadata })
     }
 
@@ -287,6 +322,12 @@ impl OrtImageClassifier {
         let env = default_environment()?;
         let session = Session::builder(&env)?.commit_from_memory(model_bytes)?;
         Ok(Self { session, metadata })
+    }
+
+    /// Returns the parsed sidecar metadata.
+    #[must_use]
+    pub fn metadata(&self) -> &GeoAiOnnxMetadata {
+        &self.metadata
     }
 
     /// Classifies `tile` and returns all classes sorted descending by softmax probability.
@@ -310,7 +351,12 @@ impl OrtImageClassifier {
         let outputs = self
             .session
             .run(vec![(input_name, DynValue::from(tensor))])?;
-        let (_, logits) = outputs[output_name.as_str()].try_extract_tensor::<f32>()?;
+        let out_val = outputs.get(output_name.as_str()).ok_or_else(|| {
+            OrtError::InvalidConfig(format!(
+                "configured classifier output `{output_name}` not found in model outputs"
+            ))
+        })?;
+        let (_, logits) = out_val.try_extract_tensor::<f32>()?;
         if logits.is_empty() {
             return Err(OrtError::InvalidOutput(
                 "empty classification logits".into(),
@@ -417,7 +463,13 @@ pub(crate) fn decode_detr_outputs(
     }
     let num_queries = l_shape[1].min(b_shape[1]);
     let num_classes = l_shape[2];
-    if logits.len() < num_queries * num_classes || boxes.len() < num_queries * 4 {
+    let needed_logits = num_queries
+        .checked_mul(num_classes)
+        .ok_or_else(|| OrtError::InvalidOutput("detector logits dimensions overflow".into()))?;
+    let needed_boxes = num_queries
+        .checked_mul(4)
+        .ok_or_else(|| OrtError::InvalidOutput("detector boxes dimensions overflow".into()))?;
+    if logits.len() < needed_logits || boxes.len() < needed_boxes {
         return Err(OrtError::InvalidOutput(format!(
             "detector buffers ({}, {}) too small for {num_queries} queries and {num_classes} classes",
             logits.len(),
@@ -430,10 +482,12 @@ pub(crate) fn decode_detr_outputs(
     let mut dets = Vec::new();
     for q in 0..num_queries {
         let q_logits = &logits[q * num_classes..(q + 1) * num_classes];
-        let probs = if num_classes == 1 {
-            vec![sigmoid(q_logits[0])]
-        } else {
+        // Use softmax for DETR heads with an explicit background/no-object class; use
+        // independent per-class sigmoid for multi-label / GroundingDINO-style heads.
+        let probs = if has_bg && num_classes > 1 {
             softmax(q_logits)
+        } else {
+            q_logits.iter().copied().map(sigmoid).collect()
         };
 
         let mut best_c = 0usize;

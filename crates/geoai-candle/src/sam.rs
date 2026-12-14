@@ -458,4 +458,72 @@ mod tests {
         // > 1.0: 1 value; > -1.0: 3 values -> 1/3
         assert!((compute_stability_score(&soft, 0.0, 1.0) - (1.0 / 3.0)).abs() < 1e-6);
     }
+
+    /// Opt-in end-to-end parity test against real MobileSAM weights on a clean synthetic
+    /// foreground target, checking mask IoU, predicted score, stability score, and cached
+    /// `encode_tile` + `decode` equivalence with one-shot `segment`.
+    ///
+    /// Run with: `cargo test -p geoai-candle -- --ignored`
+    #[cfg(all(feature = "hub", not(target_family = "wasm")))]
+    #[test]
+    #[ignore = "requires MobileSAM weights from Hugging Face Hub"]
+    fn mobilesam_parity_matches_reference_box_and_point_masks() {
+        use geoai_core::{GeoTransform, ImageTile, Mask, PixelPrompt, SegmentOptions, Segmenter};
+
+        let (w, h) = (256usize, 256usize);
+        let mut rgb = vec![18u8; w * h * 3];
+        let mut ref_data = vec![false; w * h];
+        for r in 80..176 {
+            for c in 80..176 {
+                let idx = (r * w + c) * 3;
+                rgb[idx] = 240;
+                rgb[idx + 1] = 240;
+                rgb[idx + 2] = 240;
+                ref_data[r * w + c] = true;
+            }
+        }
+        let tile =
+            ImageTile::new(w, h, rgb, GeoTransform::north_up(0.0, h as f64, 1.0, 1.0)).unwrap();
+        let ref_mask = Mask::new(w, h, ref_data, 1.0).unwrap();
+
+        let mut sam = CandleSam::from_hub(SamModel::MobileSam, DevicePreference::Cpu).unwrap();
+        let emb = sam.encode_tile(&tile).unwrap();
+        let opts = SegmentOptions::default();
+
+        let pt_prompt = [PixelPrompt::Point {
+            col: 128.0,
+            row: 128.0,
+            foreground: true,
+        }];
+        let pt_masks = sam.decode(&emb, &pt_prompt, &opts).unwrap();
+        let best_pt = &pt_masks[0];
+        let pt_iou = best_pt.iou(&ref_mask);
+        assert!(
+            pt_iou >= 0.85,
+            "expected point mask IoU >= 0.85, got {pt_iou:.3}"
+        );
+        assert!(
+            best_pt.score() >= 0.80,
+            "low predicted IoU: {}",
+            best_pt.score()
+        );
+        assert!(best_pt.stability_score().unwrap_or(0.0) >= 0.85);
+
+        let box_prompt = [PixelPrompt::Box {
+            col_min: 78.0,
+            row_min: 78.0,
+            col_max: 178.0,
+            row_max: 178.0,
+        }];
+        let box_masks = sam.decode(&emb, &box_prompt, &opts).unwrap();
+        let box_iou = box_masks[0].iou(&ref_mask);
+        assert!(
+            box_iou >= 0.90,
+            "expected box mask IoU >= 0.90, got {box_iou:.3}"
+        );
+
+        // One-shot `segment` helper must match cached `encode_tile` + `decode`.
+        let oneshot = sam.segment(&tile, &box_prompt).unwrap();
+        assert_eq!(oneshot[0].data(), box_masks[0].data());
+    }
 }

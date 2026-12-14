@@ -4,7 +4,8 @@ use geoai_core::{Detection, Detector, ImageTile, Mask, PixelPrompt, SegmentOptio
 /// GroundingDINO ONNX detector feeding box prompts into Candle MobileSAM or ONNX SAM 2).
 #[derive(Debug, Clone)]
 pub struct DetectAndSegmentOptions {
-    /// Optional text prompt forwarded to open-vocabulary detectors (such as GroundingDINO).
+    /// Optional text prompt forwarded to the [`Detector`] (for open-vocabulary detectors, or
+    /// exact class-label filtering in [`crate::OrtDetector`]).
     pub text_prompt: Option<String>,
     /// Minimum detection confidence score kept before prompting the segmenter.
     pub score_threshold: f32,

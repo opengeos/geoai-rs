@@ -2,8 +2,8 @@ use std::path::Path;
 
 use geoai_core::{ImageTile, Mask, PixelPrompt, SegmentOptions, Segmenter};
 use ort::environment::Environment;
-use ort::session::Session;
-use ort::value::{DynValue, Tensor};
+use ort::session::{Session, SessionInputValue};
+use ort::value::{Tensor, TensorRef};
 
 use crate::sidecar::resize_rgb_to_chw_f32;
 use crate::{OrtError, Result, default_environment};
@@ -146,8 +146,24 @@ impl Segmenter for OrtSam {
             1.0
         };
         for ch in 0..3 {
-            let m = self.config.mean[ch];
-            let s = self.config.std[ch].max(1e-6);
+            let (m, s) = if self.config.rescale_to_unit {
+                (self.config.mean[ch], self.config.std[ch])
+            } else {
+                // Classic SAM 1 ONNX exports operate on [0, 255] inputs; scale unit-range
+                // ImageNet mean/std to pixel units unless caller already passed pixel-scale stats.
+                let m = if self.config.mean[ch] <= 1.0 {
+                    self.config.mean[ch] * 255.0
+                } else {
+                    self.config.mean[ch]
+                };
+                let s = if self.config.std[ch] <= 1.0 {
+                    self.config.std[ch] * 255.0
+                } else {
+                    self.config.std[ch]
+                };
+                (m, s)
+            };
+            let s = s.max(1e-6);
             for r in 0..resized_h {
                 for c in 0..resized_w {
                     let v = resized[ch * hw_res + r * resized_w + c] * rescale;
@@ -173,12 +189,14 @@ impl Segmenter for OrtSam {
             .map_err(OrtError::from)?;
         let outputs = self
             .encoder
-            .run(vec![(input_name, DynValue::from(tensor))])
+            .run(vec![(input_name, SessionInputValue::from(tensor))])
             .map_err(OrtError::from)?;
 
         let mut extracted = Vec::with_capacity(output_names.len());
         for name in &output_names {
-            let val = &outputs[name.as_str()];
+            let val = outputs.get(name.as_str()).ok_or_else(|| {
+                OrtError::InvalidOutput(format!("missing SAM encoder output `{name}`"))
+            })?;
             let (shape, data) = val.try_extract_tensor::<f32>().map_err(OrtError::from)?;
             let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
             extracted.push((name.clone(), dims, data.to_vec()));
@@ -216,6 +234,46 @@ impl Segmenter for OrtSam {
             ));
         }
 
+        // Match `CandleSam::decode`: when multiple box prompts are passed, decode each box
+        // independently (sharing any point prompts across boxes) so every box yields its masks.
+        let mut points: Vec<PixelPrompt> = Vec::new();
+        let mut boxes: Vec<PixelPrompt> = Vec::new();
+        for &p in prompts {
+            match p {
+                PixelPrompt::Point { .. } => points.push(p),
+                PixelPrompt::Box { .. } => boxes.push(p),
+            }
+        }
+
+        let mut all_masks = Vec::new();
+        if boxes.len() > 1 {
+            for bx in boxes {
+                let mut group = points.clone();
+                group.push(bx);
+                let mut decoded = self.decode_group(embeddings, &group, options)?;
+                if !options.multimask_output && decoded.len() > 1 {
+                    decoded.truncate(1);
+                }
+                all_masks.extend(decoded);
+            }
+            all_masks.sort_by(|a, b| b.score().total_cmp(&a.score()));
+        } else {
+            all_masks = self.decode_group(embeddings, prompts, options)?;
+            if !options.multimask_output && all_masks.len() > 1 {
+                all_masks.truncate(1);
+            }
+        }
+        Ok(all_masks)
+    }
+}
+
+impl OrtSam {
+    fn decode_group(
+        &mut self,
+        embeddings: &OrtSamEmbeddings,
+        prompts: &[PixelPrompt],
+        options: &SegmentOptions,
+    ) -> geoai_core::Result<Vec<Mask>> {
         let sx = embeddings.resized_width as f32 / embeddings.orig_width as f32;
         let sy = embeddings.resized_height as f32 / embeddings.orig_height as f32;
         let mut coords: Vec<f32> = Vec::new();
@@ -264,42 +322,44 @@ impl Segmenter for OrtSam {
             .map(|i| i.name().to_string())
             .collect();
 
-        let mut feed: Vec<(String, DynValue)> = Vec::new();
+        // Borrow cached encoder feature buffers via `TensorRef::from_array_view` (zero copy).
+        let mut feed: Vec<(String, SessionInputValue<'_>)> = Vec::new();
         for name in &decoder_inputs {
             if *name == embeddings.image_embed.0 || name.contains("image_embed") {
-                let t = Tensor::from_array((
-                    embeddings.image_embed.1.clone(),
-                    embeddings.image_embed.2.clone(),
+                let view = TensorRef::from_array_view((
+                    embeddings.image_embed.1.as_slice(),
+                    embeddings.image_embed.2.as_slice(),
                 ))
                 .map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                feed.push((name.clone(), SessionInputValue::from(view)));
             } else if let Some((_, dims, data)) =
                 embeddings.extra_features.iter().find(|(n, _, _)| n == name)
             {
-                let t = Tensor::from_array((dims.clone(), data.clone())).map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                let view = TensorRef::from_array_view((dims.as_slice(), data.as_slice()))
+                    .map_err(OrtError::from)?;
+                feed.push((name.clone(), SessionInputValue::from(view)));
             } else if name.contains("point_coords") {
                 let t = Tensor::from_array(([1usize, num_pts, 2], coords.clone()))
                     .map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("point_labels") {
                 let t = Tensor::from_array(([1usize, num_pts], labels.clone()))
                     .map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("mask_input") && !name.contains("has_") {
                 let t = Tensor::from_array(([1usize, 1, 256, 256], vec![0.0f32; 256 * 256]))
                     .map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("has_mask_input") {
                 let t = Tensor::from_array(([1usize], vec![0.0f32])).map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("orig_im_size") {
                 let t = Tensor::from_array((
                     [2usize],
                     vec![embeddings.orig_height as f32, embeddings.orig_width as f32],
                 ))
                 .map_err(OrtError::from)?;
-                feed.push((name.clone(), DynValue::from(t)));
+                feed.push((name.clone(), SessionInputValue::from(t)));
             }
         }
 
@@ -321,7 +381,10 @@ impl Segmenter for OrtSam {
             .find(|n| n.contains("iou") || n.contains("score"))
             .or_else(|| decoder_outputs.get(1));
 
-        let (m_shape, m_data) = outputs[mask_name.as_str()]
+        let mask_val = outputs.get(mask_name.as_str()).ok_or_else(|| {
+            OrtError::InvalidOutput(format!("missing SAM decoder output `{mask_name}`"))
+        })?;
+        let (m_shape, m_data) = mask_val
             .try_extract_tensor::<f32>()
             .map_err(OrtError::from)?;
         if m_shape.len() != 4 || m_shape.iter().any(|&d| d < 0) {
@@ -346,7 +409,10 @@ impl Segmenter for OrtSam {
         }
 
         let scores: Vec<f32> = if let Some(sname) = iou_name {
-            let (_, s_data) = outputs[sname.as_str()]
+            let score_val = outputs.get(sname.as_str()).ok_or_else(|| {
+                OrtError::InvalidOutput(format!("missing SAM decoder output `{sname}`"))
+            })?;
+            let (_, s_data) = score_val
                 .try_extract_tensor::<f32>()
                 .map_err(OrtError::from)?;
             s_data.to_vec()
@@ -378,9 +444,6 @@ impl Segmenter for OrtSam {
         }
 
         masks.sort_by(|a, b| b.score().total_cmp(&a.score()));
-        if !options.multimask_output && masks.len() > 1 {
-            masks.truncate(1);
-        }
         Ok(masks)
     }
 }
