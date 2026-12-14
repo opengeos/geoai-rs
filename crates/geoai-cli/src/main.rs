@@ -768,6 +768,12 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
     let device: DevicePreference = args.device.parse()?;
     let (mut segmenter, model_label) = if let Some(ref weights_path) = args.weights {
         let seg = if let Some(ref cfg_path) = args.config {
+            if args.model.is_some() {
+                return Err(
+                    "--model cannot be combined with --config (config.json defines the architecture)"
+                        .into(),
+                );
+            }
             CandleSegFormer::from_files(weights_path, cfg_path, device)?
         } else {
             let preset_name = args.model.as_deref().unwrap_or("segformer-b0");

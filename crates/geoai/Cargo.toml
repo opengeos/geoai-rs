@@ -15,6 +15,7 @@ authors.workspace = true
 [features]
 default = ["candle"]
 candle = ["dep:geoai-candle"]
+ort = ["dep:geoai-ort"]
 cuda = ["geoai-candle?/cuda"]
 metal = ["geoai-candle?/metal"]
 accelerate = ["geoai-candle?/accelerate"]
@@ -23,6 +24,7 @@ mkl = ["geoai-candle?/mkl"]
 [dependencies]
 geoai-core.workspace = true
 geoai-candle = { workspace = true, optional = true }
+geoai-ort = { workspace = true, optional = true }
 terrio.workspace = true
 geo.workspace = true
 serde.workspace = true
@@ -31,3 +33,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "ort_sidecar_segment"
+required-features = ["ort"]
