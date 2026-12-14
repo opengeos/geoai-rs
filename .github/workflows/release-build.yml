@@ -90,6 +90,7 @@ jobs:
           args: --profile wheel --out dist
           manylinux: ${{ matrix.platform.manylinux }}
       - name: Verify LICENSE is present in wheel
+        shell: bash
         run: python .github/scripts/check-license-files.py python/dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

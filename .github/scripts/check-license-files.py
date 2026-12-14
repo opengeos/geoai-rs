@@ -7,11 +7,27 @@ must hold LICENSE in both ``python/LICENSE`` (where maturin reads it when buildi
 from the sdist) and at the archive root ``LICENSE`` (where PyPI looks for License-File).
 """
 
+import glob
+import os
 import sys
 import tarfile
 import zipfile
 
 NAMES = ("LICENSE",)
+
+
+def expand_args(args: list[str]) -> list[str]:
+    paths: list[str] = []
+    for arg in args:
+        if not os.path.exists(arg) and any(ch in arg for ch in "*?["):
+            matched = sorted(glob.glob(arg))
+            if not matched:
+                print(f"no files matched pattern: {arg}", file=sys.stderr)
+                sys.exit(1)
+            paths.extend(matched)
+        else:
+            paths.append(arg)
+    return paths
 
 
 def members(path: str) -> list[str]:
@@ -24,7 +40,8 @@ def members(path: str) -> list[str]:
 
 def main() -> None:
     missing: list[str] = []
-    for path in sys.argv[1:]:
+    paths = expand_args(sys.argv[1:])
+    for path in paths:
         names = members(path)
         for name in NAMES:
             if path.endswith(".whl"):
@@ -35,7 +52,7 @@ def main() -> None:
             for place in (f"python/{name}", name):
                 if place not in inside:
                     missing.append(f"{path}: {place}")
-    if not sys.argv[1:]:
+    if not paths:
         missing.append("no wheel or sdist given")
     for line in missing:
         print(f"missing {line}", file=sys.stderr)
