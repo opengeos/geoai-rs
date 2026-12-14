@@ -29,9 +29,23 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
         with:
           toolchain: stable
+      - name: Verify tag matches workspace crate versions
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          for crate in geoai-core geoai-candle geoai geoai-cli; do
+            version=$(echo "$metadata" | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+            if [ "$version" != "$tag_version" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match $crate version $version."
+              exit 1
+            fi
+          done
       # Trusted publishing on crates.io requires each crate to be bootstrapped once before
       # its trusted publisher can be attached. Verify all four crates exist in the sparse
       # index before uploading any crate in this job.

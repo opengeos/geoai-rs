@@ -24,11 +24,6 @@ mkl = ["geoai/mkl"]
 
 [dependencies]
 geoai.workspace = true
-geoai-core.workspace = true
-geoai-candle.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

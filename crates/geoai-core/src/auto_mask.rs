@@ -56,8 +56,18 @@ pub fn build_point_grid(
             "points_per_side must be at least 1".into(),
         ));
     }
+    let total = points_per_side
+        .checked_mul(points_per_side)
+        .ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "points_per_side ({points_per_side}) squared overflows usize"
+            ))
+        })?;
     let n = points_per_side as f64;
-    let mut points = Vec::with_capacity(points_per_side * points_per_side);
+    let mut points = Vec::new();
+    points.try_reserve_exact(total).map_err(|_| {
+        Error::InvalidConfig(format!("cannot allocate point grid of {total} points"))
+    })?;
     for row in 0..points_per_side {
         let y = ((row as f64 + 0.5) / n) * height as f64;
         for col in 0..points_per_side {
@@ -120,6 +130,25 @@ pub fn auto_mask_tile<S: Segmenter>(
     tile: &ImageTile,
     config: &AutoMaskConfig,
 ) -> Result<Vec<Mask>> {
+    auto_mask_tile_with_valid(segmenter, tile, None, config)
+}
+
+/// Runs automatic mask generation over a single [`ImageTile`], optionally
+/// applying a per-pixel validity mask (`false` = NoData) BEFORE area filtering
+/// and non-maximum suppression so invalid/NoData-dominated candidates never
+/// suppress valid masks.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidConfig`] on invalid config, [`Error::BufferSize`]
+/// when `valid_mask` length does not match `tile.width() * tile.height()`, or
+/// propagates backend errors.
+pub fn auto_mask_tile_with_valid<S: Segmenter>(
+    segmenter: &mut S,
+    tile: &ImageTile,
+    valid_mask: Option<&[bool]>,
+    config: &AutoMaskConfig,
+) -> Result<Vec<Mask>> {
     let grid = build_point_grid(tile.width(), tile.height(), config.points_per_side)?;
     let embeddings = segmenter.encode_tile(tile)?;
     let decode_opts = SegmentOptions {
@@ -131,7 +160,7 @@ pub fn auto_mask_tile<S: Segmenter>(
     let mut candidates = Vec::new();
     for prompt in grid {
         let masks = segmenter.decode(&embeddings, &[prompt], &decode_opts)?;
-        for mask in masks {
+        for mut mask in masks {
             if mask.score() < config.pred_iou_thresh {
                 continue;
             }
@@ -139,6 +168,9 @@ pub fn auto_mask_tile<S: Segmenter>(
                 && stab < config.stability_score_thresh
             {
                 continue;
+            }
+            if let Some(valid) = valid_mask {
+                mask.apply_valid_mask(valid)?;
             }
             if mask.area() < config.min_mask_region_area {
                 continue;

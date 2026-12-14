@@ -1,6 +1,6 @@
 # Installation
 
-geoai-rs requires Rust 1.90 or newer (edition 2024).
+geoai-rs requires Rust 1.95 or newer (edition 2024).
 
 ## Build the CLI from Source
 

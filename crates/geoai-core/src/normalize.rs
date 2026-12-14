@@ -24,23 +24,43 @@ impl Default for BandStretch {
     }
 }
 
-/// Computes the per-band `(min, max)` normalization ranges for three `f32` bands.
+/// Computes the per-band `(min, max)` normalization ranges for three `f32` bands
+/// over pixels where all three bands are simultaneously finite (joint RGB validity).
 ///
 /// Useful for computing a consistent stretch once over a coarse overview or sample
 /// window and reusing it across multiple tiles via [`BandStretch::FixedPerBand`].
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidConfig`] when `stretch` parameters are invalid.
+/// Returns [`Error::BufferSize`] when bands do not have equal lengths, or
+/// [`Error::InvalidConfig`] when `stretch` parameters are invalid.
 pub fn compute_rgb_ranges(bands: [&[f32]; 3], stretch: BandStretch) -> Result<[(f32, f32); 3]> {
+    let pixel_count = bands[0].len();
+    for band in &bands[1..] {
+        if band.len() != pixel_count {
+            return Err(Error::BufferSize {
+                expected: pixel_count,
+                actual: band.len(),
+            });
+        }
+    }
     validate_stretch(stretch)?;
     Ok(match stretch {
         BandStretch::FixedPerBand { ranges } => ranges,
-        other => [
-            band_range(bands[0], other),
-            band_range(bands[1], other),
-            band_range(bands[2], other),
-        ],
+        BandStretch::PassThroughU8 => [(0.0, 255.0); 3],
+        BandStretch::FixedRange { min, max } => [(min, max); 3],
+        other => {
+            let valid: Vec<bool> = (0..pixel_count)
+                .map(|i| {
+                    bands[0][i].is_finite() && bands[1][i].is_finite() && bands[2][i].is_finite()
+                })
+                .collect();
+            [
+                band_range_valid(bands[0], &valid, other),
+                band_range_valid(bands[1], &valid, other),
+                band_range_valid(bands[2], &valid, other),
+            ]
+        }
     })
 }
 
@@ -128,7 +148,7 @@ fn validate_stretch(stretch: BandStretch) -> Result<()> {
     }
 }
 
-fn band_range(band: &[f32], stretch: BandStretch) -> (f32, f32) {
+fn band_range_valid(band: &[f32], valid: &[bool], stretch: BandStretch) -> (f32, f32) {
     match stretch {
         BandStretch::PassThroughU8 => (0.0, 255.0),
         BandStretch::FixedRange { min, max } => (min, max),
@@ -136,8 +156,8 @@ fn band_range(band: &[f32], stretch: BandStretch) -> (f32, f32) {
         BandStretch::MinMax => {
             let mut min = f32::INFINITY;
             let mut max = f32::NEG_INFINITY;
-            for &v in band {
-                if v.is_finite() {
+            for (&v, &ok) in band.iter().zip(valid.iter()) {
+                if ok {
                     min = min.min(v);
                     max = max.max(v);
                 }
@@ -149,7 +169,11 @@ fn band_range(band: &[f32], stretch: BandStretch) -> (f32, f32) {
             }
         }
         BandStretch::Percentile { low, high } => {
-            let mut values: Vec<f32> = band.iter().copied().filter(|v| v.is_finite()).collect();
+            let mut values: Vec<f32> = band
+                .iter()
+                .zip(valid.iter())
+                .filter_map(|(&v, &ok)| ok.then_some(v))
+                .collect();
             if values.is_empty() {
                 return (0.0, 1.0);
             }
@@ -171,11 +195,13 @@ fn band_range(band: &[f32], stretch: BandStretch) -> (f32, f32) {
 }
 
 fn scale_to_u8(value: f32, (min, max): (f32, f32)) -> u8 {
-    let span = max - min;
+    let min_f = f64::from(min);
+    let max_f = f64::from(max);
+    let span = max_f - min_f;
     if span <= 0.0 || !span.is_finite() {
         return 0;
     }
-    let norm = ((value - min) / span).clamp(0.0, 1.0);
+    let norm = ((f64::from(value) - min_f) / span).clamp(0.0, 1.0);
     (norm * 255.0).round() as u8
 }
 

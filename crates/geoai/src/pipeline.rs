@@ -1,6 +1,6 @@
 use geoai_core::{
     AutoMaskConfig, GeoTransform, Mask, PixelPrompt, Prompt, SegmentOptions, Segmenter, TileGrid,
-    TileGridConfig, auto_mask_tile,
+    TileGridConfig, auto_mask_tile_with_valid,
 };
 use terrio::crs::{SpatialRef, Transformer};
 use terrio::{Layer, VectorWriteOptions};
@@ -203,7 +203,7 @@ pub fn segment_raster<S: Segmenter>(
     }
 
     let mut polys = Vec::new();
-    for (window, cluster_prompts) in clusters {
+    for (cluster_idx, (window, cluster_prompts)) in clusters.into_iter().enumerate() {
         let (tile, valid) = raster.read_tile(window, &read_cfg)?;
         let tile_gt = *tile.transform();
 
@@ -256,6 +256,8 @@ pub fn segment_raster<S: Segmenter>(
                 &mask,
                 &tile_gt,
                 &raster_crs,
+                Some(&valid),
+                cluster_idx,
                 &req.vectorize,
             )?);
         }
@@ -296,13 +298,18 @@ pub fn auto_mask_raster<S: Segmenter>(
     let grid = match req.aoi {
         Some(bounds) => {
             let bounds = match &req.aoi_crs {
-                Some(aoi_crs)
-                    if !aoi_crs.is_unknown()
-                        && !raster_crs.is_unknown()
-                        && !aoi_crs.same_as(&raster_crs) =>
-                {
-                    let tr = Transformer::new(aoi_crs, &raster_crs)?;
-                    tr.transform_bounds(bounds)?
+                Some(aoi_crs) if !aoi_crs.is_unknown() => {
+                    if raster_crs.is_unknown() {
+                        return Err(GeoAiError::InvalidInput(
+                            "cannot reproject --aoi from an explicit CRS onto a raster with unknown CRS".into(),
+                        ));
+                    }
+                    if aoi_crs.same_as(&raster_crs) {
+                        bounds
+                    } else {
+                        let tr = Transformer::new(aoi_crs, &raster_crs)?;
+                        tr.transform_bounds(bounds)?
+                    }
                 }
                 _ => bounds,
             };
@@ -313,8 +320,8 @@ pub fn auto_mask_raster<S: Segmenter>(
     };
 
     let windows = grid.windows();
-    let tile_count = windows.len();
-    if tile_count == 0 {
+    let planned_tiles = windows.len();
+    if planned_tiles == 0 {
         return Err(GeoAiError::InvalidInput(
             "tile grid produced no windows".into(),
         ));
@@ -323,32 +330,30 @@ pub fn auto_mask_raster<S: Segmenter>(
     let overlap = req.tile_grid.overlap;
 
     let mut read_cfg = req.read.clone();
-    if tile_count > 1 {
+    if planned_tiles > 1 {
         read_cfg.stretch = Some(raster.resolve_global_stretch(&req.read)?);
     }
 
     let mut all_polys = Vec::new();
+    let mut processed_tiles = 0usize;
 
-    for window in windows {
+    for (tile_idx, window) in windows.into_iter().enumerate() {
         let (tile, valid) = raster.read_tile(window, &read_cfg)?;
         if !valid.iter().any(|&v| v) {
             continue;
         }
         let tile_gt = *tile.transform();
-        let masks = auto_mask_tile(segmenter, &tile, &req.auto_mask)?;
+        let masks = auto_mask_tile_with_valid(segmenter, &tile, Some(&valid), &req.auto_mask)?;
+        processed_tiles += 1;
 
         let check_left = window.col_off > aoi.col_off;
         let check_top = window.row_off > aoi.row_off;
         let check_right = window.end_col() < aoi.end_col();
         let check_bottom = window.end_row() < aoi.end_row();
 
-        for mut mask in masks {
-            mask.apply_valid_mask(&valid)?;
-            if mask.area() < req.auto_mask.min_mask_region_area {
-                continue;
-            }
+        for mask in masks {
             if req.drop_border_margin > 0
-                && tile_count > 1
+                && planned_tiles > 1
                 && should_drop_clipped_seam_mask(
                     &mask,
                     req.drop_border_margin,
@@ -361,7 +366,14 @@ pub fn auto_mask_raster<S: Segmenter>(
             {
                 continue;
             }
-            let extracted = extract_mask_polygons(&mask, &tile_gt, &raster_crs, &req.vectorize)?;
+            let extracted = extract_mask_polygons(
+                &mask,
+                &tile_gt,
+                &raster_crs,
+                Some(&valid),
+                tile_idx,
+                &req.vectorize,
+            )?;
             all_polys.extend(extracted);
         }
     }
@@ -372,7 +384,7 @@ pub fn auto_mask_raster<S: Segmenter>(
     Ok(PipelineOutput {
         layer,
         masks,
-        tile_count,
+        tile_count: processed_tiles,
         raster_info,
         level_size: (level_w, level_h),
         level_transform: level_gt,

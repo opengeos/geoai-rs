@@ -6,19 +6,29 @@ use crate::{GeoAiError, Result};
 
 /// Reprojects `prompts` from `prompt_crs` to `raster_crs`.
 ///
-/// Returns `prompts` unchanged when both spatial references match or when either
-/// CRS is unknown (for example an unreferenced local raster).
+/// Returns `prompts` unchanged when both spatial references match or when
+/// `prompt_crs` is unknown. Returns [`GeoAiError::InvalidInput`] when an
+/// explicit `prompt_crs` is provided for a raster whose CRS is unknown.
 ///
 /// # Errors
 ///
-/// Returns [`GeoAiError::Terrio`] if the coordinate transform cannot be built
-/// or fails on a coordinate.
+/// Returns [`GeoAiError::InvalidInput`] when `prompt_crs` is known and
+/// `raster_crs` is unknown, or [`GeoAiError::Terrio`] if the coordinate
+/// transform cannot be built or fails on a coordinate.
 pub fn reproject_prompts(
     prompts: &[Prompt],
     prompt_crs: &SpatialRef,
     raster_crs: &SpatialRef,
 ) -> Result<Vec<Prompt>> {
-    if prompt_crs.is_unknown() || raster_crs.is_unknown() || prompt_crs.same_as(raster_crs) {
+    if prompt_crs.is_unknown() {
+        return Ok(prompts.to_vec());
+    }
+    if raster_crs.is_unknown() {
+        return Err(GeoAiError::InvalidInput(
+            "cannot reproject prompts from an explicit CRS onto a raster with unknown CRS".into(),
+        ));
+    }
+    if prompt_crs.same_as(raster_crs) {
         return Ok(prompts.to_vec());
     }
     let transformer = Transformer::new(prompt_crs, raster_crs)?;
@@ -81,15 +91,29 @@ pub fn load_prompts_from_vector(
     let mut all_prompts = Vec::new();
     let is_geojson = path.to_ascii_lowercase().ends_with(".geojson")
         || path.to_ascii_lowercase().ends_with(".json");
+    let geojson_has_declared_crs = if is_geojson {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+            .and_then(|v| v.get("crs").cloned())
+            .is_some_and(|c| !c.is_null())
+    } else {
+        false
+    };
 
     for layer in &ds.layers {
         let layer_crs = SpatialRef::from_layer(layer);
-        let src_crs = if !layer_crs.is_unknown() {
+        // Terrio assigns EPSG:4326 implicitly to GeoJSON files without a "crs" member;
+        // honour an explicit `fallback_crs` in that case instead of overriding it.
+        let src_crs = if is_geojson && !geojson_has_declared_crs {
+            match fallback_crs {
+                Some(fb) => fb.clone(),
+                None => SpatialRef::from_epsg(4326)?,
+            }
+        } else if !layer_crs.is_unknown() {
             layer_crs
         } else if let Some(fb) = fallback_crs {
             fb.clone()
-        } else if is_geojson {
-            SpatialRef::from_epsg(4326)?
         } else if raster_crs.is_unknown() {
             raster_crs.clone()
         } else {
@@ -99,17 +123,18 @@ pub fn load_prompts_from_vector(
             )));
         };
 
-        let fg_idx = layer
-            .schema
-            .field_index("foreground")
-            .or_else(|| layer.schema.field_index("label"));
+        let fg_idx = layer.schema.field_index("foreground");
+        let label_idx = layer.schema.field_index("label");
 
         let mut layer_prompts = Vec::new();
         for feature in &layer.features {
-            let foreground = fg_idx
+            let fg_val = fg_idx
                 .and_then(|idx| feature.attributes.get(idx))
-                .map(is_foreground_attr)
-                .unwrap_or(true);
+                .filter(|v| !matches!(v, FieldValue::Null));
+            let label_val = label_idx
+                .and_then(|idx| feature.attributes.get(idx))
+                .filter(|v| !matches!(v, FieldValue::Null));
+            let foreground = fg_val.or(label_val).map(is_foreground_attr).unwrap_or(true);
 
             let Some(geom) = &feature.geometry else {
                 continue;

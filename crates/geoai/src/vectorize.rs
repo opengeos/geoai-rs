@@ -9,7 +9,12 @@ use terrio::{
     RasterWriteOptions,
 };
 
-use crate::Result;
+use crate::{GeoAiError, Result};
+
+/// Safety limit on total pixels allocated when exporting a full-raster `UInt32`
+/// instance mask GeoTIFF (`256M` pixels = `1 GiB`). Larger COGs should export to
+/// vector formats or crop with `--aoi` / `--overview`.
+const MAX_MASK_RASTER_PIXELS: usize = 256 * 1024 * 1024;
 
 /// Options controlling conversion of binary masks to vector polygons.
 #[derive(Debug, Clone)]
@@ -82,14 +87,15 @@ impl CroppedMask {
     }
 }
 
-/// A polygon extracted from one mask along with its model quality attributes
-/// and its compact cropped pixel mask.
+/// A polygon extracted from one mask along with its model quality attributes,
+/// source tile index, and compact cropped pixel mask.
 #[derive(Debug, Clone)]
 pub(crate) struct ScoredPolygon {
     pub polygon: Polygon<f64>,
     pub score: f32,
     pub stability_score: Option<f32>,
     pub area_px: usize,
+    pub tile_id: usize,
     pub cropped_mask: CroppedMask,
 }
 
@@ -128,10 +134,16 @@ pub fn mask_to_raster_dataset(
 
 /// Extracts map-space polygons from a single mask using `terrio::ops::polygonize`
 /// (and optional `terrio::ops::sieve` and `geo::Simplify`).
+///
+/// When `valid` is provided and sieving is enabled, NoData pixels remain excluded
+/// from `sieve` via `SieveMask::Raster` so NoData holes are never merged into
+/// foreground polygons, and the full tile affine is restored after sieving.
 pub(crate) fn extract_mask_polygons(
     mask: &Mask,
     transform: &GeoTransform,
     crs: &SpatialRef,
+    valid: Option<&[bool]>,
+    tile_id: usize,
     opts: &VectorizeOptions,
 ) -> Result<Vec<ScoredPolygon>> {
     let Some(full_cropped) = CroppedMask::from_mask(mask, transform) else {
@@ -140,13 +152,23 @@ pub(crate) fn extract_mask_polygons(
 
     let mut ds = mask_to_raster_dataset(mask, transform, crs);
     if opts.sieve_threshold > 1 {
+        let valid_ds = valid.map(|v| {
+            let valid_mask = Mask::new(mask.width(), mask.height(), v.to_vec(), 1.0)
+                .expect("valid mask length matches tile dimensions");
+            mask_to_raster_dataset(&valid_mask, transform, crs)
+        });
         let sieve_opts = SieveOptions {
             band: 1,
             threshold: opts.sieve_threshold,
             eight_connected: opts.eight_connected,
-            mask: SieveMask::None,
+            mask: match &valid_ds {
+                Some(vds) => SieveMask::Raster(vds),
+                None => SieveMask::None,
+            },
         };
         ds = sieve(&ds, &sieve_opts)?;
+        // Restore the exact tile affine (terrio::ops::sieve outputs a north-up grid).
+        ds.set_geo_transform(transform.0);
     }
 
     let poly_opts = PolygonizeOptions {
@@ -197,6 +219,7 @@ pub(crate) fn extract_mask_polygons(
                 score: mask.score(),
                 stability_score: mask.stability_score(),
                 area_px,
+                tile_id,
                 cropped_mask,
             });
         }
@@ -274,6 +297,9 @@ pub(crate) fn deduplicate_polygons(
             continue;
         }
         let duplicate = kept.iter().any(|(existing, ex_rect, ex_area)| {
+            if cand.tile_id == existing.tile_id {
+                return false;
+            }
             if !rects_intersect(cand_rect, *ex_rect) {
                 return false;
             }
@@ -371,8 +397,8 @@ pub fn masks_to_layer(
     opts: &VectorizeOptions,
 ) -> Result<Layer> {
     let mut polys = Vec::new();
-    for (mask, gt) in masks {
-        polys.extend(extract_mask_polygons(mask, gt, crs, opts)?);
+    for (tile_id, (mask, gt)) in masks.iter().enumerate() {
+        polys.extend(extract_mask_polygons(mask, gt, crs, None, tile_id, opts)?);
     }
     let polys = deduplicate_polygons(polys, opts.cross_tile_iou_thresh);
     let (layer, _) = build_layer_and_masks(polys, crs, opts)?;
@@ -384,7 +410,9 @@ pub fn masks_to_layer(
 ///
 /// # Errors
 ///
-/// Returns an error if transforms cannot be inverted or writing fails.
+/// Returns [`GeoAiError::InvalidInput`] if the output raster exceeds the
+/// bounded allocation limit (`256M` pixels / `1 GiB`), or an error if
+/// transforms cannot be inverted or writing fails.
 pub fn write_masks_raster(
     masks: &[CroppedMask],
     raster_width: usize,
@@ -393,7 +421,15 @@ pub fn write_masks_raster(
     crs: &SpatialRef,
     path: &str,
 ) -> Result<()> {
-    let mut buf = vec![0u32; raster_width * raster_height];
+    let total_pixels = raster_width
+        .checked_mul(raster_height)
+        .filter(|&n| n <= MAX_MASK_RASTER_PIXELS)
+        .ok_or_else(|| {
+            GeoAiError::InvalidInput(format!(
+                "mask GeoTIFF export for {raster_width} x {raster_height} exceeds the {MAX_MASK_RASTER_PIXELS}-pixel memory limit; export to a vector format (.gpkg/.geojson) or use --overview / --aoi"
+            ))
+        })?;
+    let mut buf = vec![0u32; total_pixels];
     for (idx, mask) in masks.iter().enumerate() {
         let label = (idx + 1) as u32;
         let (origin_x, origin_y) = mask.transform.pixel_to_map(0.0, 0.0);
@@ -541,6 +577,7 @@ mod tests {
             score: 0.95,
             stability_score: Some(0.95),
             area_px: 10_000,
+            tile_id: 0,
             cropped_mask: dummy_cropped(),
         };
         let small_inside = ScoredPolygon {
@@ -550,6 +587,7 @@ mod tests {
             score: 0.90,
             stability_score: Some(0.95),
             area_px: 100,
+            tile_id: 1,
             cropped_mask: dummy_cropped(),
         };
         let kept = deduplicate_polygons(vec![large, small_inside], 0.5);
@@ -574,7 +612,8 @@ mod tests {
             }
         }
         let mask = Mask::new(10, 10, data, 0.95).unwrap();
-        let polys = extract_mask_polygons(&mask, &gt, &crs, &VectorizeOptions::default()).unwrap();
+        let polys =
+            extract_mask_polygons(&mask, &gt, &crs, None, 0, &VectorizeOptions::default()).unwrap();
         let mut areas: Vec<usize> = polys.iter().map(|p| p.area_px).collect();
         areas.sort_unstable();
         assert_eq!(areas, vec![4, 9]);

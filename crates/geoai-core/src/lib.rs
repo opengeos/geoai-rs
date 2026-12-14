@@ -15,7 +15,9 @@ mod segmenter;
 mod tile_grid;
 mod transform;
 
-pub use auto_mask::{AutoMaskConfig, auto_mask_tile, build_point_grid, nms_masks};
+pub use auto_mask::{
+    AutoMaskConfig, auto_mask_tile, auto_mask_tile_with_valid, build_point_grid, nms_masks,
+};
 pub use error::{Error, Result};
 pub use image::{ImageTile, Mask, PixelBox};
 pub use normalize::{BandStretch, compute_rgb_ranges, normalize_rgb_f32};

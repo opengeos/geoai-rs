@@ -268,9 +268,9 @@ fn cmd_info(args: InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
             tile_size: args.tile_size,
             overlap: args.overlap,
         },
-    )
-    .map(|g| g.windows().len())
-    .unwrap_or(0);
+    )?
+    .windows()
+    .len();
 
     if args.json {
         #[derive(Serialize)]
@@ -467,14 +467,15 @@ fn cmd_segment(args: SegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
     let out = segment_raster(&mut sam, &req)?;
     out.write_output(&args.output.output)?;
 
+    let (count, crs) = output_metadata(&out, &args.output.output);
     print_summary(
         &args.input,
         &args.output.output,
         sam.model().slug(),
         &device_str,
         out.tile_count,
-        out.layer.features.len(),
-        out.layer.crs_epsg().map(|e| format!("EPSG:{e}")),
+        count,
+        crs,
         args.output.json,
     )
 }
@@ -509,16 +510,29 @@ fn cmd_auto_mask(args: AutoMaskArgs) -> Result<(), Box<dyn std::error::Error>> {
     let out = auto_mask_raster(&mut sam, &req)?;
     out.write_output(&args.output.output)?;
 
+    let (count, crs) = output_metadata(&out, &args.output.output);
     print_summary(
         &args.input,
         &args.output.output,
         sam.model().slug(),
         &device_str,
         out.tile_count,
-        out.layer.features.len(),
-        out.layer.crs_epsg().map(|e| format!("EPSG:{e}")),
+        count,
+        crs,
         args.output.json,
     )
+}
+
+fn output_metadata(out: &geoai::PipelineOutput, output_path: &str) -> (usize, Option<String>) {
+    let lower = output_path.to_ascii_lowercase();
+    if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        (out.masks.len(), out.raster_crs.authority_code())
+    } else {
+        (
+            out.layer.features.len(),
+            out.layer.crs_epsg().map(|e| format!("EPSG:{e}")),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

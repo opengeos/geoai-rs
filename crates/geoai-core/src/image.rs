@@ -98,17 +98,19 @@ impl PixelBox {
         let inter_col_max = self.col_max.min(other.col_max);
         let inter_row_max = self.row_max.min(other.row_max);
 
-        let inter_w = inter_col_max.saturating_sub(inter_col_min);
-        let inter_h = inter_row_max.saturating_sub(inter_row_min);
-        let inter = inter_w.saturating_mul(inter_h);
+        let inter_w = inter_col_max.saturating_sub(inter_col_min) as u128;
+        let inter_h = inter_row_max.saturating_sub(inter_row_min) as u128;
+        let inter = inter_w * inter_h;
         if inter == 0 {
             return 0.0;
         }
-        let union = self.area() + other.area() - inter;
+        let area_a = self.width() as u128 * self.height() as u128;
+        let area_b = other.width() as u128 * other.height() as u128;
+        let union = area_a + area_b - inter;
         if union == 0 {
             0.0
         } else {
-            inter as f32 / union as f32
+            (inter as f64 / union as f64) as f32
         }
     }
 }

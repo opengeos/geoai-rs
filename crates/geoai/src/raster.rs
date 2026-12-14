@@ -516,26 +516,39 @@ fn clamped_window_for_span(
     level_w: usize,
     level_h: usize,
 ) -> PixelWindow {
-    let span_w = (col_max - col_min).ceil().max(1.0) as usize;
-    let span_h = (row_max - row_min).ceil().max(1.0) as usize;
-    let target_w = span_w
+    // Compute the exact integer pixel range covering all prompts so even small
+    // `tile_size` values never drop boundary prompts outside the returned window.
+    let min_col = (col_min.floor() as isize).clamp(0, level_w.saturating_sub(1) as isize) as usize;
+    let min_row = (row_min.floor() as isize).clamp(0, level_h.saturating_sub(1) as isize) as usize;
+    let max_col_excl = ((col_max.floor() as isize) + 1).clamp(1, level_w as isize) as usize;
+    let max_row_excl = ((row_max.floor() as isize) + 1).clamp(1, level_h as isize) as usize;
+
+    let covered_w = max_col_excl.saturating_sub(min_col).max(1);
+    let covered_h = max_row_excl.saturating_sub(min_row).max(1);
+
+    let target_w = covered_w
         .saturating_add(tile_size / 2)
         .max(tile_size)
+        .max(covered_w)
         .min(level_w);
-    let target_h = span_h
+    let target_h = covered_h
         .saturating_add(tile_size / 2)
         .max(tile_size)
+        .max(covered_h)
         .min(level_h);
 
-    let center_c = 0.5 * (col_min + col_max);
-    let center_r = 0.5 * (row_min + row_max);
+    let center_c = 0.5 * (min_col as f64 + max_col_excl as f64);
+    let center_r = 0.5 * (min_row as f64 + max_row_excl as f64);
 
-    let col_off = (center_c - target_w as f64 / 2.0)
-        .round()
-        .clamp(0.0, (level_w - target_w) as f64) as usize;
-    let row_off = (center_r - target_h as f64 / 2.0)
-        .round()
-        .clamp(0.0, (level_h - target_h) as f64) as usize;
+    let min_off_c = max_col_excl.saturating_sub(target_w);
+    let max_off_c = min_col.min(level_w - target_w);
+    let min_off_r = max_row_excl.saturating_sub(target_h);
+    let max_off_r = min_row.min(level_h - target_h);
+
+    let col_off = ((center_c - target_w as f64 / 2.0).round() as isize)
+        .clamp(min_off_c as isize, max_off_c as isize) as usize;
+    let row_off = ((center_r - target_h as f64 / 2.0).round() as isize)
+        .clamp(min_off_r as isize, max_off_r as isize) as usize;
 
     PixelWindow {
         col_off,

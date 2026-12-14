@@ -273,7 +273,7 @@ impl CandleSam {
         }
 
         // Post-process masks on-device: upsample to 1024x1024 -> crop unpadded region ->
-        // resize to original tile -> threshold to u8 before transferring to host.
+        // make contiguous before bilinear resize -> resize to original tile -> threshold to u8.
         let upsampled = low_res_masks
             .upsample_bilinear2d(IMAGE_SIZE, IMAGE_SIZE, false)?
             .i((
@@ -282,6 +282,7 @@ impl CandleSam {
                 ..embeddings.resized_height,
                 ..embeddings.resized_width,
             ))?
+            .contiguous()?
             .upsample_bilinear2d(embeddings.original_height, embeddings.original_width, false)?
             .get(0)?;
         let thresh =
@@ -329,6 +330,14 @@ impl Segmenter for CandleSam {
         })
     }
 
+    /// Decodes `prompts` against cached `embeddings`, returning masks sorted by
+    /// descending score.
+    ///
+    /// When multiple [`PixelPrompt::Box`] prompts are passed in one call, each
+    /// box is decoded independently; any [`PixelPrompt::Point`] prompts passed
+    /// in the same call are shared across every box group. To apply distinct
+    /// point refinements to separate objects, call `decode` once per object
+    /// reusing the same `embeddings`.
     fn decode(
         &mut self,
         embeddings: &Self::Embeddings,
