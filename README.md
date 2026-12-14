@@ -25,6 +25,18 @@ and vector I/O, and brings what
 [geoai](https://github.com/opengeos/geoai) do in Python to the opengeos Rust
 stack.
 
+## Development
+
+The repository is a Cargo workspace. `crates/geoai-core` holds the
+runtime-independent pipeline types: the map-to-pixel transform, prompts,
+image tiles, masks and the `Segmenter` trait that each model backend
+implements.
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
 ## License
 
 MIT

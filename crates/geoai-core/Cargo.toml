@@ -1,0 +1,15 @@
+[package]
+name = "geoai-core"
+description = "Core types for running GeoAI segmentation models on georeferenced rasters"
+readme = "../../README.md"
+keywords = ["gis", "geoai", "segment-anything", "remote-sensing"]
+categories = ["science::geo", "computer-vision"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
