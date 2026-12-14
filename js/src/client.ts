@@ -141,6 +141,11 @@ export class GeoAiWorkerClient {
     if (this.disposed || this.disposing) {
       throw new Error("GeoAiWorkerClient has been disposed.");
     }
+    if (expectedSha256 && !globalThis.crypto?.subtle) {
+      throw new Error(
+        "Cannot verify weights SHA-256: crypto.subtle is unavailable (secure context required).",
+      );
+    }
     if (this.workerError) {
       this.worker = this.spawnWorker();
       this.workerError = null;
@@ -154,11 +159,6 @@ export class GeoAiWorkerClient {
     }
     const bytes = new Uint8Array(await resp.arrayBuffer());
     if (expectedSha256) {
-      if (!globalThis.crypto?.subtle) {
-        throw new Error(
-          "Cannot verify weights SHA-256: crypto.subtle is unavailable (secure context required).",
-        );
-      }
       const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
       const actualHex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, "0"))

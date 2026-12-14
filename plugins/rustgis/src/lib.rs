@@ -137,11 +137,11 @@ fn encode_tile(req: &Request) -> Result<Value, String> {
 }
 
 fn segment_point(req: &Request) -> Result<Value, String> {
-    let (x, y) = match (
-        req.params.get("x").and_then(Value::as_f64),
-        req.params.get("y").and_then(Value::as_f64),
-    ) {
-        (Some(x), Some(y)) => (x, y),
+    let (x, y) = match (req.params.get("x"), req.params.get("y")) {
+        (Some(xv), Some(yv)) => (
+            xv.as_f64().ok_or("'x' must be a number")?,
+            yv.as_f64().ok_or("'y' must be a number")?,
+        ),
         (None, None) => {
             let view = host::view()?;
             let cx = view["center"][0]

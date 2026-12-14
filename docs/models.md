@@ -30,11 +30,11 @@
 
 Beyond Segment Anything, `geoai-candle` ships three additional vision backbones from `candle-transformers`, wired into the high-level `geoai` pipeline and CLI:
 
-| Family | Presets / Example Weights | Trait (`geoai-core`) | CLI Command | Use Cases |
+| Family | Presets / Weight Sources | Trait (`geoai-core`) | CLI Command | Use Cases |
 | --- | --- | --- | --- | --- |
-| **DINOv2** | `dinov2-small`, `dinov2-base`, `dinov2-large` (`lmz/candle-dino-v2`) | `ImageEmbedder` | `geoai change-detect` | Global tile embeddings, dense patch similarity, change detection |
-| **SegFormer** | `segformer-b0` through `segformer-b5` (any HF `SegFormer` safetensors + `config.json`) | `SemanticSegmenter` | `geoai semantic-segment` | Land-cover / land-use classification, tiled multi-class semantic masks |
-| **CLIP & SigLIP** | `clip-vit-b-32` (`openai/clip-vit-base-patch32`), `siglip-base-224` (`google/siglip-base-patch16-224`) | `ZeroShotClassifier` | `geoai classify` | Zero-shot tile and AOI labeling against arbitrary text prompts |
+| **DINOv2** | `dinov2-small` (auto-downloads from `lmz/candle-dino-v2`); `dinov2-base` and `dinov2-large` (local `--weights`) | `ImageEmbedder` | `geoai change-detect` | Global tile embeddings, dense patch similarity, change detection |
+| **SegFormer** | `nvidia/segformer-b0-finetuned-ade-512-512` (Hub `--repo`); `segformer-b0` through `segformer-b5` (local `--weights` + optional `--config`) | `SemanticSegmenter` | `geoai semantic-segment` | Land-cover / land-use classification, tiled multi-class semantic masks |
+| **CLIP & SigLIP** | `clip-vit-b-32` (`sentence-transformers/clip-ViT-B-32` `0_CLIPModel/model.safetensors` + `openai/clip-vit-base-patch32` `tokenizer.json`), `siglip-base-224` (`google/siglip-base-patch16-224`) | `ZeroShotClassifier` | `geoai classify` | Zero-shot tile and AOI labeling against arbitrary text prompts |
 
 ### Examples
 

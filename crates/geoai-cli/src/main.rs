@@ -225,7 +225,7 @@ struct ChangeDetectArgs {
     /// Optional vector output path (.geojson, .gpkg, .fgb) for thresholded change polygons.
     #[arg(long)]
     polygons: Option<String>,
-    /// Cosine-distance change threshold (0.0..2.0) used when --polygons is set.
+    /// Cosine-distance change threshold (0.0..=1.0) used when --polygons is set.
     #[arg(long, default_value_t = 0.35)]
     threshold: f32,
     /// Tile edge length in pixels.
@@ -245,9 +245,9 @@ struct ChangeDetectArgs {
 struct SemanticSegmentArgs {
     /// Input raster path or URL.
     input: String,
-    /// SegFormer preset (segformer-b0..b5) or Hugging Face repo id when --repo is set.
-    #[arg(long, default_value = "segformer-b0")]
-    model: String,
+    /// SegFormer preset (segformer-b0..b5) used with local --weights (without --config).
+    #[arg(long)]
+    model: Option<String>,
     /// Optional Hugging Face repo id (e.g. nvidia/segformer-b0-finetuned-ade-512-512).
     #[arg(long)]
     repo: Option<String>,
@@ -770,7 +770,8 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
         let seg = if let Some(ref cfg_path) = args.config {
             CandleSegFormer::from_files(weights_path, cfg_path, device)?
         } else {
-            let preset: SegFormerModel = args.model.parse()?;
+            let preset_name = args.model.as_deref().unwrap_or("segformer-b0");
+            let preset: SegFormerModel = preset_name.parse()?;
             CandleSegFormer::from_preset_file(
                 preset,
                 args.num_classes,
@@ -779,8 +780,22 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
                 device,
             )?
         };
-        (seg, args.model.clone())
+        (
+            seg,
+            args.model
+                .clone()
+                .unwrap_or_else(|| weights_path.display().to_string()),
+        )
     } else {
+        if args.model.is_some() {
+            return Err(
+                "--model presets apply only with local --weights; pass --repo <owner/repo> for Hugging Face Hub models"
+                    .into(),
+            );
+        }
+        if args.config.is_some() {
+            return Err("--config requires --weights".into());
+        }
         let repo = args
             .repo
             .as_deref()
@@ -789,7 +804,11 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
         (seg, repo.to_string())
     };
 
+    let lower_out = args.output.output.to_ascii_lowercase();
+    let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
+
     let mut req = SemanticSegmentRequest::new(&args.input);
+    req.polygonize = !is_raster_out;
     req.read = RasterReadConfig {
         bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
         stretch: args.raster.stretch.to_core(),
@@ -818,6 +837,11 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
     let out = semantic_segment_raster(&mut segmenter, &req)?;
     out.write_output(&args.output.output)?;
 
+    let features_written = if is_raster_out {
+        0
+    } else {
+        out.layer.features.len()
+    };
     if args.output.json {
         println!(
             "{}",
@@ -828,15 +852,23 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
                 "device": format!("{:?}", segmenter.device()),
                 "tiles_processed": out.tile_count,
                 "classes_found": out.class_histogram.len(),
-                "features_written": out.layer.features.len(),
+                "features_written": features_written,
             }))?
+        );
+    } else if is_raster_out {
+        println!(
+            "Wrote semantic class GeoTIFF to {} ({} class(es), {} tile(s), model={})",
+            args.output.output,
+            out.class_histogram.len(),
+            out.tile_count,
+            model_label
         );
     } else {
         println!(
             "Wrote semantic segmentation to {} ({} class(es), {} polygon(s), {} tile(s), model={})",
             args.output.output,
             out.class_histogram.len(),
-            out.layer.features.len(),
+            features_written,
             out.tile_count,
             model_label
         );
