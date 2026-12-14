@@ -123,6 +123,12 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
             ))
             .into());
         }
+        if logits[..expected_elems].iter().any(|v| !v.is_finite()) {
+            return Err(OrtError::InvalidOutput(
+                "segmentation logits contain non-finite values".into(),
+            )
+            .into());
+        }
 
         let (class_ids, confidences) =
             logits_to_semantic(logits, num_classes, lw, lh, tile.width(), tile.height());
@@ -241,14 +247,7 @@ impl Detector for OrtDetector {
             .run(vec![(input_name, DynValue::from(tensor))])
             .map_err(OrtError::from)?;
 
-        let logits_name = out_names
-            .iter()
-            .find(|n| n.contains("logit") || n.contains("score"))
-            .unwrap_or(&out_names[0]);
-        let boxes_name = out_names
-            .iter()
-            .find(|n| n.contains("box"))
-            .unwrap_or(&out_names[1]);
+        let (logits_name, boxes_name) = select_detector_outputs(&out_names);
 
         let logits_val = outputs.get(logits_name.as_str()).ok_or_else(|| {
             OrtError::InvalidConfig(format!(
@@ -379,6 +378,11 @@ impl OrtImageClassifier {
                 "empty classification logits".into(),
             ));
         }
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err(OrtError::InvalidOutput(
+                "classification logits contain non-finite values".into(),
+            ));
+        }
 
         let probs = softmax(logits);
         let names = self.metadata.class_names(logits.len());
@@ -493,7 +497,20 @@ pub(crate) fn decode_detr_outputs(
             boxes.len()
         )));
     }
-    let has_bg = metadata.has_background_class.unwrap_or(false);
+    if logits[..needed_logits].iter().any(|v| !v.is_finite())
+        || boxes[..needed_boxes].iter().any(|v| !v.is_finite())
+    {
+        return Err(OrtError::InvalidOutput(
+            "detector outputs contain non-finite values".into(),
+        ));
+    }
+    // Infer DETR's trailing no-object class when explicitly flagged OR when Hugging Face
+    // exports `num_labels = K` alongside `K + 1` logits.
+    let has_bg = metadata.has_background_class.unwrap_or_else(|| {
+        metadata
+            .effective_num_classes()
+            .is_some_and(|declared| declared + 1 == num_classes)
+    });
     let names = metadata.class_names(num_classes);
 
     let mut dets = Vec::new();
@@ -544,6 +561,9 @@ pub(crate) fn decode_detr_outputs(
             }
         };
 
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
         let col_min = (x0.floor().max(0.0) as usize).min(tile_w);
         let row_min = (y0.floor().max(0.0) as usize).min(tile_h);
         let col_max = (x1.ceil().max(0.0) as usize).min(tile_w);
@@ -569,6 +589,20 @@ pub(crate) fn decode_detr_outputs(
     }
 
     Ok(class_aware_nms(dets, nms_iou_thresh))
+}
+
+fn select_detector_outputs(out_names: &[String]) -> (&String, &String) {
+    let logits_idx = out_names
+        .iter()
+        .position(|n| n.contains("logit") || n.contains("score"))
+        .unwrap_or(0);
+    let boxes_idx = out_names
+        .iter()
+        .enumerate()
+        .find(|&(i, n)| i != logits_idx && n.contains("box"))
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| if logits_idx == 0 { 1 } else { 0 });
+    (&out_names[logits_idx], &out_names[boxes_idx])
 }
 
 fn class_aware_nms(mut dets: Vec<Detection>, iou_thresh: f32) -> Vec<Detection> {

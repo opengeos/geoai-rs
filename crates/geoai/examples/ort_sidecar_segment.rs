@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut seg = OrtSemanticSegmenter::from_file(model_path)?;
     let mut req = SemanticSegmentRequest::new(raster_path);
+    req.polygonize = out_vec.is_some();
     req.background_class = seg
         .metadata()
         .has_background_class
@@ -39,16 +40,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     out.write_output(out_tif)?;
     if let Some(vec_path) = out_vec {
         out.write_output(vec_path)?;
+        println!(
+            "Segmented {} ({}x{}) with {} class(es), {} polygons -> {} and {}",
+            raster_path,
+            out.width,
+            out.height,
+            out.class_histogram.len(),
+            out.layer.features.len(),
+            out_tif,
+            vec_path
+        );
+    } else {
+        println!(
+            "Segmented {} ({}x{}) with {} class(es) -> {}",
+            raster_path,
+            out.width,
+            out.height,
+            out.class_histogram.len(),
+            out_tif
+        );
     }
-
-    println!(
-        "Segmented {} ({}x{}) with {} class(es), {} polygons -> {}",
-        raster_path,
-        out.width,
-        out.height,
-        out.class_histogram.len(),
-        out.layer.features.len(),
-        out_tif
-    );
     Ok(())
 }

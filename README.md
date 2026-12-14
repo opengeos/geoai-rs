@@ -36,8 +36,9 @@ stack.
   default plus SAM ViT-B/L/H, DINOv2, SegFormer, CLIP, and SigLIP, with
   optional `cuda`, `metal`, `accelerate`, and `mkl` features).
 - `crates/geoai-ort`: Optional ONNX Runtime backend (`--features ort`) for
-  SAM 2/2.1/3 ONNX, GroundingDINO, and custom PyTorch models exported with
-  Python `geoai` `.onnx.json` sidecars.
+  SAM 2/2.1/3 ONNX, DETR/RT-DETR and custom Python `geoai` `.onnx.json`
+  sidecar models, plus a `detect_and_segment` pipeline for custom `Detector`
+  integrations (such as GroundingDINO).
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
 - `crates/geoai-mcp`: Model Context Protocol (MCP) stdio server with cached tile embeddings.
 - `crates/geoai-wasm` + `js/`: WebAssembly (`wasm32-unknown-unknown`) bindings and `geoai-wasm` Web Worker package.

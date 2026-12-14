@@ -6,7 +6,7 @@
 crates/
   geoai-core/     Runtime-agnostic transforms, prompts, tiles, masks, tiling, NMS, vision traits
   geoai-candle/   Pure-Rust Candle backend (MobileSAM, SAM ViT-B/L/H, DINOv2, SegFormer, CLIP, SigLIP)
-  geoai-ort/      Optional ONNX Runtime backend (SAM 2/2.1/3, GroundingDINO, Python geoai .onnx.json)
+  geoai-ort/      Optional ONNX Runtime backend (SAM 2/2.1/3, Python geoai .onnx.json, detect_and_segment)
   geoai/          High-level geospatial pipeline built on terrio + geo
   geoai-mcp/      Model Context Protocol (MCP) stdio server with cached tile embeddings
   geoai-wasm/     WebAssembly (wasm32-unknown-unknown) bindings for browsers and edge runtimes

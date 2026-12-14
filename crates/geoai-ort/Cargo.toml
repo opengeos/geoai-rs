@@ -26,6 +26,3 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "n
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

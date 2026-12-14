@@ -14,15 +14,13 @@ use crate::{OrtError, Result, default_environment};
 pub struct OrtSamConfig {
     /// Expected encoder input edge length in pixels (default `1024`).
     pub input_size: usize,
-    /// Per-channel ImageNet mean (default `[0.485, 0.456, 0.406]`).
-    ///
-    /// Always expressed in `[0, 1]` unit scale; when `rescale_to_unit` is `false` (classic
-    /// SAM 1 ONNX exports), `encode_tile` multiplies `mean` and `std` by `255.0`.
+    /// Per-channel mean matching the input scale (`[0.485, 0.456, 0.406]` when
+    /// `rescale_to_unit = true`, or `[123.675, 116.28, 103.53]` for `OrtSamConfig::sam1()`).
     pub mean: [f32; 3],
-    /// Per-channel ImageNet std in `[0, 1]` unit scale (default `[0.229, 0.224, 0.225]`).
+    /// Per-channel std matching the input scale (`[0.229, 0.224, 0.225]` when
+    /// `rescale_to_unit = true`, or `[58.395, 57.12, 57.375]` for `OrtSamConfig::sam1()`).
     pub std: [f32; 3],
-    /// Whether the encoder expects `[0, 1]` ImageNet-normalized floats (`true`, SAM 2/2.1/3)
-    /// or `[0, 255]` pixel-scale floats (`false`, classic SAM 1 ONNX exports).
+    /// Whether pixel values are divided by `255.0` before subtracting `mean` and dividing by `std`.
     pub rescale_to_unit: bool,
     /// Optional explicit encoder input tensor name (defaults to the session's first input).
     pub encoder_input_name: Option<String>,
@@ -35,6 +33,21 @@ impl Default for OrtSamConfig {
             mean: [0.485, 0.456, 0.406],
             std: [0.229, 0.224, 0.225],
             rescale_to_unit: true,
+            encoder_input_name: None,
+        }
+    }
+}
+
+impl OrtSamConfig {
+    /// Preset for classic SAM 1 / MobileSAM ONNX exports that normalize `[0, 255]` pixels
+    /// directly with pixel-scale ImageNet statistics (`[123.675, 116.28, 103.53]`).
+    #[must_use]
+    pub fn sam1() -> Self {
+        Self {
+            input_size: 1024,
+            mean: [123.675, 116.28, 103.53],
+            std: [58.395, 57.12, 57.375],
+            rescale_to_unit: false,
             encoder_input_name: None,
         }
     }
@@ -135,6 +148,9 @@ impl Segmenter for OrtSam {
         }
         let orig_w = tile.width();
         let orig_h = tile.height();
+        if orig_w == 0 || orig_h == 0 {
+            return Err(OrtError::InvalidConfig("tile dimensions must be non-zero".into()).into());
+        }
         let scale = input_size as f32 / orig_w.max(orig_h) as f32;
         let resized_w = ((orig_w as f32 * scale).round() as usize).clamp(1, input_size);
         let resized_h = ((orig_h as f32 * scale).round() as usize).clamp(1, input_size);
@@ -149,14 +165,8 @@ impl Segmenter for OrtSam {
             1.0
         };
         for ch in 0..3 {
-            let (m, s) = if self.config.rescale_to_unit {
-                (self.config.mean[ch], self.config.std[ch])
-            } else {
-                // Classic SAM 1 ONNX exports operate on [0, 255] pixel inputs while
-                // OrtSamConfig::mean/std are always specified in [0, 1] unit scale.
-                (self.config.mean[ch] * 255.0, self.config.std[ch] * 255.0)
-            };
-            let s = s.max(1e-6);
+            let m = self.config.mean[ch];
+            let s = self.config.std[ch].max(1e-6);
             for r in 0..resized_h {
                 for c in 0..resized_w {
                     let v = resized[ch * hw_res + r * resized_w + c] * rescale;
@@ -369,10 +379,9 @@ impl OrtSam {
             .find(|n| n.contains("mask"))
             .or_else(|| decoder_outputs.first())
             .ok_or_else(|| OrtError::InvalidOutput("SAM decoder produced no outputs".into()))?;
-        let iou_name = decoder_outputs
-            .iter()
-            .find(|n| n.contains("iou") || n.contains("score"))
-            .or_else(|| decoder_outputs.get(1));
+        // Only an explicit IoU output supplies per-mask quality scores; never fall back to
+        // an unrelated positional output or non-IoU logits tensor.
+        let iou_name = decoder_outputs.iter().find(|n| n.contains("iou"));
 
         let mask_val = outputs.get(mask_name.as_str()).ok_or_else(|| {
             OrtError::InvalidOutput(format!("missing SAM decoder output `{mask_name}`"))
@@ -408,15 +417,27 @@ impl OrtSam {
             let (_, s_data) = score_val
                 .try_extract_tensor::<f32>()
                 .map_err(OrtError::from)?;
-            s_data.to_vec()
+            if s_data.len() < num_masks {
+                return Err(OrtError::InvalidOutput(format!(
+                    "IoU output `{sname}` has {} score(s), expected at least {num_masks}",
+                    s_data.len()
+                ))
+                .into());
+            }
+            if s_data[..num_masks].iter().any(|v| !v.is_finite()) {
+                return Err(OrtError::InvalidOutput(format!(
+                    "IoU output `{sname}` contains non-finite values"
+                ))
+                .into());
+            }
+            s_data[..num_masks].to_vec()
         } else {
             vec![1.0; num_masks]
         };
 
         let mut masks = Vec::with_capacity(num_masks);
-        for m in 0..num_masks {
+        for (m, &score) in scores.iter().enumerate() {
             let plane = &m_data[m * mh * mw..(m + 1) * mh * mw];
-            let score = scores.get(m).copied().unwrap_or(1.0);
             let upsampled = unpad_and_resize_mask(
                 plane,
                 mw,

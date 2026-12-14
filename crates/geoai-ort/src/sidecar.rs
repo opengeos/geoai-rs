@@ -1,10 +1,14 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use geoai_core::ImageTile;
 use serde::{Deserialize, Serialize};
 
 use crate::{OrtError, Result};
+
+/// Safety limit on allocated ONNX input tensor elements (`256M` floats = `1 GiB`).
+const MAX_TENSOR_ELEMENTS: usize = 256 * 1024 * 1024;
 
 /// Task type declared in a Python `geoai` `<model>.onnx.json` sidecar file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -38,6 +42,17 @@ pub enum BoxFormat {
     XyxyNorm,
 }
 
+/// Represents either a single scalar percentile rank (e.g. `2.0`) or precomputed per-channel
+/// intensity bounds exported by Python `geoai` (e.g. `[10.0, 20.0, 30.0]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScalarOrVec {
+    /// Single scalar value.
+    Scalar(f32),
+    /// Per-channel array of precomputed values.
+    PerChannel(Vec<f32>),
+}
+
 /// Normalization configuration matching Python `geoai/onnx.py` sidecar JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OnnxNormalization {
@@ -45,35 +60,70 @@ pub struct OnnxNormalization {
     #[serde(default, alias = "mode")]
     pub method: Option<String>,
     /// Per-channel mean values (used by `"zscore"`, `"welford"`, `"both"`).
-    #[serde(default, alias = "means")]
+    #[serde(default)]
     pub mean: Option<Vec<f32>>,
+    /// Alternate key spelling written by some Python `geoai` exporters.
+    #[serde(default)]
+    pub means: Option<Vec<f32>>,
     /// Per-channel standard deviations (used by `"zscore"`, `"welford"`, `"both"`).
-    #[serde(default, alias = "stds")]
+    #[serde(default)]
     pub std: Option<Vec<f32>>,
-    /// Multiplicative rescale factor applied prior to mean/std (e.g. `1.0 / 255.0`).
-    #[serde(default, alias = "rescale_factor")]
+    /// Alternate key spelling written by some Python `geoai` exporters.
+    #[serde(default)]
+    pub stds: Option<Vec<f32>>,
+    /// Multiplicative rescale factor applied prior to mean/std (defaults to `1.0` for nested
+    /// `normalization` blocks so raw-pixel training stats are not erroneously rescaled).
+    #[serde(default)]
     pub scale: Option<f32>,
-    /// Lower percentile for `"percentile"` stretching (default `2.0`).
+    /// Alternate rescale factor key inside `normalization`.
     #[serde(default)]
-    pub p_low: Option<f32>,
-    /// Upper percentile for `"percentile"` stretching (default `98.0`).
+    pub rescale_factor: Option<f32>,
+    /// Lower percentile rank (scalar, default `2.0`) or precomputed per-channel lower bounds.
     #[serde(default)]
-    pub p_high: Option<f32>,
+    pub p_low: Option<ScalarOrVec>,
+    /// Upper percentile rank (scalar, default `98.0`) or precomputed per-channel upper bounds.
+    #[serde(default)]
+    pub p_high: Option<ScalarOrVec>,
     /// Per-channel minimum values for `"minmax"` or `"both"`.
-    #[serde(default, alias = "min")]
+    #[serde(default)]
     pub mins: Option<Vec<f32>>,
+    /// Alternate key spelling for per-channel minimums.
+    #[serde(default)]
+    pub min: Option<Vec<f32>>,
     /// Per-channel maximum values for `"minmax"` or `"both"`.
-    #[serde(default, alias = "max")]
+    #[serde(default)]
     pub maxs: Option<Vec<f32>>,
-    /// Optional NoData sentinel value ignored during dynamic percentile/minmax stats.
+    /// Alternate key spelling for per-channel maximums.
+    #[serde(default)]
+    pub max: Option<Vec<f32>>,
+    /// Optional NoData sentinel value excluded from dynamic stats and zeroed after normalization.
     #[serde(default)]
     pub nodata: Option<f32>,
+}
+
+impl OnnxNormalization {
+    fn resolved_mean(&self) -> Option<&[f32]> {
+        self.mean.as_deref().or(self.means.as_deref())
+    }
+
+    fn resolved_std(&self) -> Option<&[f32]> {
+        self.std.as_deref().or(self.stds.as_deref())
+    }
+
+    fn resolved_mins(&self) -> Option<&[f32]> {
+        self.mins.as_deref().or(self.min.as_deref())
+    }
+
+    fn resolved_maxs(&self) -> Option<&[f32]> {
+        self.maxs.as_deref().or(self.max.as_deref())
+    }
 }
 
 /// Metadata parsed from a Python `geoai` `<model>.onnx.json` sidecar file.
 ///
 /// Supports both `geoai.export_pytorch_to_onnx` and Hugging Face `geoai.export_to_onnx`
-/// sidecar schemas out of the box.
+/// sidecar schemas (including files that write both `input_channels`/`in_channels` or both
+/// `num_classes`/`num_labels` simultaneously).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GeoAiOnnxMetadata {
     /// Optional model task family declared in the sidecar.
@@ -89,21 +139,27 @@ pub struct GeoAiOnnxMetadata {
     #[serde(default)]
     pub input_width: Option<usize>,
     /// Number of input channels (default `3`).
-    #[serde(default, alias = "in_channels")]
+    #[serde(default)]
     pub input_channels: Option<usize>,
+    /// Alternate input channel count key emitted alongside `input_channels` by PyTorch exports.
+    #[serde(default)]
+    pub in_channels: Option<usize>,
     /// Number of output classes.
-    #[serde(default, alias = "num_labels")]
+    #[serde(default)]
     pub num_classes: Option<usize>,
+    /// Alternate label count key emitted alongside `num_classes` or by Hugging Face exports.
+    #[serde(default)]
+    pub num_labels: Option<usize>,
     /// Optional ordered ONNX output tensor names (for example `["logits", "pred_boxes"]`).
     #[serde(default)]
     pub output_names: Vec<String>,
     /// Detection bounding-box coordinate format.
     #[serde(default)]
     pub box_format: BoxFormat,
-    /// Whether class `0` represents background.
+    /// Whether the model includes an explicit background/no-object class.
     #[serde(default)]
     pub has_background_class: Option<bool>,
-    /// Optional architecture name (for example `"unet"`, `"segformer"`, `"grounding-dino"`).
+    /// Optional architecture name (for example `"unet"`, `"segformer"`, `"detr"`).
     #[serde(default)]
     pub architecture: Option<String>,
     /// Optional encoder backbone name (for example `"resnet34"`).
@@ -144,13 +200,14 @@ impl GeoAiOnnxMetadata {
         Self::from_json_str(&raw)
     }
 
-    /// Loads `<model>.onnx.json` if it exists alongside `onnx_path`, or returns `Ok(None)`.
+    /// Loads `<model>.onnx.json` alongside `onnx_path`, returning `Ok(None)` only when the
+    /// sidecar file does not exist (propagating permission, symlink-loop, or JSON parse errors).
     pub fn load_for_model(onnx_path: &Path) -> Result<Option<Self>> {
         let sidecar = Self::sidecar_path_for(onnx_path);
-        if sidecar.exists() {
-            Ok(Some(Self::from_file(&sidecar)?))
-        } else {
-            Ok(None)
+        match std::fs::read_to_string(&sidecar) {
+            Ok(raw) => Ok(Some(Self::from_json_str(&raw)?)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(OrtError::Io(err)),
         }
     }
 
@@ -158,6 +215,14 @@ impl GeoAiOnnxMetadata {
     pub fn from_json_str(raw: &str) -> Result<Self> {
         serde_json::from_str(raw)
             .map_err(|e| OrtError::InvalidConfig(format!("invalid .onnx.json sidecar: {e}")))
+    }
+
+    /// Declared class/label count from `num_classes`, `num_labels`, or `id2label`.
+    #[must_use]
+    pub fn effective_num_classes(&self) -> Option<usize> {
+        self.num_classes
+            .or(self.num_labels)
+            .or_else(|| (!self.id2label.is_empty()).then_some(self.id2label.len()))
     }
 
     /// Effective `(channels, height, width)` expected by the model, falling back to `(3, tile_h, tile_w)`.
@@ -186,7 +251,11 @@ impl GeoAiOnnxMetadata {
             .and_then(|&v| usize::try_from(v).ok())
             .filter(|&v| v > 0);
 
-        let c = self.input_channels.or(shape_c).unwrap_or(3);
+        let c = self
+            .input_channels
+            .or(self.in_channels)
+            .or(shape_c)
+            .unwrap_or(3);
         let h = self.input_height.or(shape_h).unwrap_or(fallback_h);
         let w = self.input_width.or(shape_w).unwrap_or(fallback_w);
         (c, h, w)
@@ -208,6 +277,11 @@ impl GeoAiOnnxMetadata {
     /// Resizes and normalizes an RGB [`ImageTile`] into a contiguous NCHW `[1, C, H, W]` `f32`
     /// buffer honoring the sidecar's preprocessing parameters.
     pub fn preprocess_tile(&self, tile: &ImageTile) -> Result<(Vec<f32>, [usize; 4])> {
+        if tile.width() == 0 || tile.height() == 0 {
+            return Err(OrtError::InvalidConfig(
+                "source tile has zero width or height".into(),
+            ));
+        }
         let (channels, target_h, target_w) = self.resolved_input_chw(tile.height(), tile.width());
         if channels == 0 || target_h == 0 || target_w == 0 {
             return Err(OrtError::InvalidConfig(format!(
@@ -217,6 +291,17 @@ impl GeoAiOnnxMetadata {
         if channels > 3 {
             return Err(OrtError::InvalidConfig(format!(
                 "ImageTile provides 3 RGB bands, but sidecar requires {channels} input channels"
+            )));
+        }
+        let total_elems = channels
+            .checked_mul(target_h)
+            .and_then(|n| n.checked_mul(target_w))
+            .ok_or_else(|| {
+                OrtError::InvalidConfig("ONNX input tensor dimensions overflow".into())
+            })?;
+        if total_elems > MAX_TENSOR_ELEMENTS {
+            return Err(OrtError::InvalidConfig(format!(
+                "ONNX input tensor ({channels}x{target_h}x{target_w}) exceeds maximum element limit ({MAX_TENSOR_ELEMENTS})"
             )));
         }
 
@@ -230,14 +315,10 @@ impl GeoAiOnnxMetadata {
         );
         let hw = target_h * target_w;
 
-        let rescale = self
-            .normalization
-            .as_ref()
-            .and_then(|n| n.scale)
-            .or(self.rescale_factor)
-            .unwrap_or(1.0 / 255.0);
-
         if let Some(ref norm) = self.normalization {
+            // Nested `normalization` blocks exported by Python `geoai` default to raw pixel scale
+            // (`1.0`) when `scale`/`rescale_factor` is omitted.
+            let rescale = norm.scale.or(norm.rescale_factor).unwrap_or(1.0);
             let method = norm
                 .method
                 .as_deref()
@@ -249,48 +330,71 @@ impl GeoAiOnnxMetadata {
                         &mut chw,
                         channels,
                         hw,
-                        norm.mins.as_deref(),
-                        norm.maxs.as_deref(),
+                        norm.resolved_mins(),
+                        norm.resolved_maxs(),
                         norm.nodata,
                     );
                 }
-                "percentile" => {
-                    let p_low = norm.p_low.unwrap_or(2.0);
-                    let p_high = norm.p_high.unwrap_or(98.0);
-                    if !(p_low.is_finite() && p_high.is_finite() && p_low < p_high) {
-                        return Err(OrtError::InvalidConfig(format!(
-                            "invalid percentile bounds p_low={p_low}, p_high={p_high}"
-                        )));
+                "percentile" => match (&norm.p_low, &norm.p_high) {
+                    (Some(ScalarOrVec::PerChannel(lo)), Some(ScalarOrVec::PerChannel(hi))) => {
+                        apply_minmax(&mut chw, channels, hw, Some(lo), Some(hi), norm.nodata);
                     }
-                    apply_percentile(&mut chw, channels, hw, p_low, p_high, norm.nodata);
-                }
+                    (lo_opt, hi_opt) => {
+                        let p_low = match lo_opt {
+                            Some(ScalarOrVec::Scalar(v)) => *v,
+                            None => 2.0,
+                            Some(ScalarOrVec::PerChannel(_)) => {
+                                return Err(OrtError::InvalidConfig(
+                                    "p_low and p_high must both be scalars or both be per-channel arrays".into(),
+                                ));
+                            }
+                        };
+                        let p_high = match hi_opt {
+                            Some(ScalarOrVec::Scalar(v)) => *v,
+                            None => 98.0,
+                            Some(ScalarOrVec::PerChannel(_)) => {
+                                return Err(OrtError::InvalidConfig(
+                                    "p_low and p_high must both be scalars or both be per-channel arrays".into(),
+                                ));
+                            }
+                        };
+                        if !(p_low.is_finite() && p_high.is_finite() && p_low < p_high) {
+                            return Err(OrtError::InvalidConfig(format!(
+                                "invalid percentile bounds p_low={p_low}, p_high={p_high}"
+                            )));
+                        }
+                        apply_percentile(&mut chw, channels, hw, p_low, p_high, norm.nodata);
+                    }
+                },
                 "both" => {
+                    let mean = norm.resolved_mean().ok_or_else(|| {
+                        OrtError::InvalidConfig("normalization method 'both' requires mean".into())
+                    })?;
+                    let std = norm.resolved_std().ok_or_else(|| {
+                        OrtError::InvalidConfig("normalization method 'both' requires std".into())
+                    })?;
                     apply_minmax(
                         &mut chw,
                         channels,
                         hw,
-                        norm.mins.as_deref(),
-                        norm.maxs.as_deref(),
+                        norm.resolved_mins(),
+                        norm.resolved_maxs(),
                         norm.nodata,
                     );
-                    apply_zscore(
-                        &mut chw,
-                        channels,
-                        hw,
-                        norm.mean.as_deref(),
-                        norm.std.as_deref(),
-                        1.0,
-                    );
+                    apply_zscore(&mut chw, channels, hw, mean, std, 1.0)?;
                 }
                 "zscore" | "welford" => {
-                    apply_zscore(
-                        &mut chw,
-                        channels,
-                        hw,
-                        norm.mean.as_deref(),
-                        norm.std.as_deref(),
-                        rescale,
-                    );
+                    let mean = norm.resolved_mean().ok_or_else(|| {
+                        OrtError::InvalidConfig(format!(
+                            "normalization method '{method}' requires mean"
+                        ))
+                    })?;
+                    let std = norm.resolved_std().ok_or_else(|| {
+                        OrtError::InvalidConfig(format!(
+                            "normalization method '{method}' requires std"
+                        ))
+                    })?;
+                    apply_zscore(&mut chw, channels, hw, mean, std, rescale)?;
                 }
                 "none" => {
                     for v in &mut chw {
@@ -304,6 +408,7 @@ impl GeoAiOnnxMetadata {
                 }
             }
         } else {
+            let rescale = self.rescale_factor.unwrap_or(1.0 / 255.0);
             let do_norm = self
                 .do_normalize
                 .unwrap_or(self.image_mean.is_some() || self.image_std.is_some());
@@ -312,7 +417,7 @@ impl GeoAiOnnxMetadata {
                 let default_std = [0.229f32, 0.224, 0.225];
                 let mean = self.image_mean.as_deref().unwrap_or(&default_mean);
                 let std = self.image_std.as_deref().unwrap_or(&default_std);
-                apply_zscore(&mut chw, channels, hw, Some(mean), Some(std), rescale);
+                apply_zscore(&mut chw, channels, hw, mean, std, rescale)?;
             } else {
                 for v in &mut chw {
                     *v *= rescale;
@@ -377,26 +482,34 @@ pub(crate) fn resize_rgb_to_chw_f32(
     out
 }
 
+fn is_nodata(v: f32, nodata: Option<f32>) -> bool {
+    !v.is_finite() || nodata.is_some_and(|nd| (v - nd).abs() <= 1e-6)
+}
+
 fn apply_zscore(
     chw: &mut [f32],
     channels: usize,
     hw: usize,
-    mean: Option<&[f32]>,
-    std: Option<&[f32]>,
+    mean: &[f32],
+    std: &[f32],
     rescale: f32,
-) {
+) -> Result<()> {
+    if mean.len() < channels || std.len() < channels {
+        return Err(OrtError::InvalidConfig(format!(
+            "z-score normalization needs at least {channels} mean/std values (got {}, {})",
+            mean.len(),
+            std.len()
+        )));
+    }
     for ch in 0..channels {
-        let m = mean.and_then(|v| v.get(ch)).copied().unwrap_or(0.0);
-        let s = std
-            .and_then(|v| v.get(ch))
-            .copied()
-            .unwrap_or(1.0)
-            .max(1e-6);
+        let m = mean[ch];
+        let s = std[ch].max(1e-6);
         let plane = &mut chw[ch * hw..(ch + 1) * hw];
         for v in plane {
             *v = (*v * rescale - m) / s;
         }
     }
+    Ok(())
 }
 
 fn apply_minmax(
@@ -413,14 +526,14 @@ fn apply_minmax(
             plane
                 .iter()
                 .copied()
-                .filter(|v| v.is_finite() && nodata.is_none_or(|nd| (*v - nd).abs() > 1e-6))
+                .filter(|&v| !is_nodata(v, nodata))
                 .fold(f32::INFINITY, f32::min)
         });
         let hi = maxs.and_then(|v| v.get(ch)).copied().unwrap_or_else(|| {
             plane
                 .iter()
                 .copied()
-                .filter(|v| v.is_finite() && nodata.is_none_or(|nd| (*v - nd).abs() > 1e-6))
+                .filter(|&v| !is_nodata(v, nodata))
                 .fold(f32::NEG_INFINITY, f32::max)
         });
         if !lo.is_finite() || !hi.is_finite() {
@@ -431,7 +544,11 @@ fn apply_minmax(
         }
         let span = (hi - lo).max(1e-6);
         for v in plane {
-            *v = ((*v - lo) / span).clamp(0.0, 1.0);
+            if is_nodata(*v, nodata) {
+                *v = 0.0;
+            } else {
+                *v = ((*v - lo) / span).clamp(0.0, 1.0);
+            }
         }
     }
 }
@@ -449,9 +566,12 @@ fn apply_percentile(
         let mut valid: Vec<f32> = plane
             .iter()
             .copied()
-            .filter(|v| v.is_finite() && nodata.is_none_or(|nd| (*v - nd).abs() > 1e-6))
+            .filter(|&v| !is_nodata(v, nodata))
             .collect();
         if valid.is_empty() {
+            for v in plane {
+                *v = 0.0;
+            }
             continue;
         }
         valid.sort_by(f32::total_cmp);
@@ -463,15 +583,13 @@ fn apply_percentile(
             .min(valid.len() - 1);
         let lo = valid[lo_idx];
         let hi = valid[hi_idx];
-        if !lo.is_finite() || !hi.is_finite() {
-            for v in plane {
-                *v = 0.0;
-            }
-            continue;
-        }
         let span = (hi - lo).max(1e-6);
         for v in plane {
-            *v = ((*v - lo) / span).clamp(0.0, 1.0);
+            if is_nodata(*v, nodata) {
+                *v = 0.0;
+            } else {
+                *v = ((*v - lo) / span).clamp(0.0, 1.0);
+            }
         }
     }
 }
@@ -483,25 +601,56 @@ mod tests {
 
     #[test]
     fn parses_pytorch_and_hf_geoai_sidecars() {
+        // PyTorch geoai exporter writes both input_channels/in_channels and num_classes/num_labels.
         let pytorch_json = r#"{
             "task": "segmentation",
             "input_shape": [1, 3, 256, 256],
+            "input_channels": 3,
+            "in_channels": 3,
             "num_classes": 2,
+            "num_labels": 2,
             "architecture": "unet",
             "encoder_name": "resnet34",
             "has_background_class": true,
             "id2label": {"0": "background", "1": "building"},
             "normalization": {
                 "method": "zscore",
-                "mean": [0.485, 0.456, 0.406],
-                "std": [0.229, 0.224, 0.225],
-                "scale": 0.00392156862745098
+                "mean": [128.0, 128.0, 128.0],
+                "std": [16.0, 16.0, 16.0]
             }
         }"#;
         let meta = GeoAiOnnxMetadata::from_json_str(pytorch_json).unwrap();
         assert_eq!(meta.task, Some(OnnxTask::SemanticSegmentation));
         assert_eq!(meta.resolved_input_chw(512, 512), (3, 256, 256));
         assert_eq!(meta.class_names(2), vec!["background", "building"]);
+
+        // Native raw-pixel zscore (scale omitted -> 1.0) maps pixel 128 to 0.0.
+        let tile = ImageTile::new(
+            4,
+            4,
+            vec![128u8; 4 * 4 * 3],
+            GeoTransform::north_up(0.0, 4.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let mut raw_meta = meta.clone();
+        raw_meta.input_height = Some(4);
+        raw_meta.input_width = Some(4);
+        let (buf, _) = raw_meta.preprocess_tile(&tile).unwrap();
+        assert!(buf.iter().all(|&v| v.abs() < 1e-5));
+
+        // Per-channel precomputed percentile arrays parse and normalize cleanly.
+        let pct_json = r#"{
+            "input_height": 4,
+            "input_width": 4,
+            "normalization": {
+                "method": "percentile",
+                "p_low": [0.0, 0.0, 0.0],
+                "p_high": [256.0, 256.0, 256.0]
+            }
+        }"#;
+        let pct_meta = GeoAiOnnxMetadata::from_json_str(pct_json).unwrap();
+        let (pbuf, _) = pct_meta.preprocess_tile(&tile).unwrap();
+        assert!(pbuf.iter().all(|&v| (v - 0.5).abs() < 1e-4));
 
         let hf_json = r#"{
             "task": "object-detection",
