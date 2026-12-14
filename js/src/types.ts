@@ -75,7 +75,7 @@ export interface GeoAiWasmSessionLike {
     geotransform: Float64Array,
     crs?: string | null,
   ): void;
-  setCogBytes(tifBytes: Uint8Array): string;
+  setCogBytes(tifBytes: Uint8Array, bands?: Uint32Array | null): string;
   segment(promptsJson: string): string;
   segmentCogBytes(tifBytes: Uint8Array, promptsJson: string): string;
   autoMask(configJson: string): string;
@@ -117,6 +117,7 @@ export type WorkerRequest =
       id: number;
       type: "setCogBytes";
       tifBytes: Uint8Array;
+      bands?: [number, number, number];
     }
   | {
       id: number;

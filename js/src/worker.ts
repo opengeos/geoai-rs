@@ -49,7 +49,8 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
     }
     case "setCogBytes": {
       const s = requireSession();
-      return JSON.parse(s.setCogBytes(req.tifBytes));
+      const bands = req.bands ? new Uint32Array(req.bands) : null;
+      return JSON.parse(s.setCogBytes(req.tifBytes, bands));
     }
     case "segment": {
       const s = requireSession();

@@ -171,12 +171,39 @@ impl<S: Segmenter> Session<S> {
     ) -> std::result::Result<Value, String> {
         let mut lazy = terrio::memory::open_raster_lazy_bytes(tif_bytes.to_vec(), "input.tif")
             .map_err(|e| format!("failed to decode GeoTIFF bytes: {e}"))?;
-        let width = lazy.width();
-        let height = lazy.height();
+        let base_w = lazy.width();
+        let base_h = lazy.height();
+        let base_gt = GeoTransform(lazy.geo_transform());
         let band_count = lazy.band_count();
         if band_count == 0 {
             return Err("GeoTIFF has no bands".into());
         }
+
+        // In 32-bit WebAssembly, select an overview automatically when full resolution exceeds
+        // 2048 px so multi-gigapixel COGs stay within WASM linear memory (SAM resizes to 1024 px).
+        let (overview, width, height, gt) = if base_w.max(base_h) > 2048 {
+            let overviews = lazy.overviews();
+            if let Some((idx, &(ow, oh))) = overviews
+                .iter()
+                .enumerate()
+                .find(|&(_, &(ow, oh))| ow.max(oh) <= 2048)
+                .or_else(|| overviews.iter().enumerate().next_back())
+            {
+                let sx = base_w as f64 / ow as f64;
+                let sy = base_h as f64 / oh as f64;
+                let c = base_gt.0;
+                (
+                    Some(idx),
+                    ow,
+                    oh,
+                    GeoTransform([c[0], c[1] * sx, c[2] * sy, c[3], c[4] * sx, c[5] * sy]),
+                )
+            } else {
+                (None, base_w, base_h, base_gt)
+            }
+        } else {
+            (None, base_w, base_h, base_gt)
+        };
         let chosen = match bands {
             Some(b) => b,
             None if band_count >= 3 => [1, 2, 3],
@@ -203,7 +230,7 @@ impl<S: Segmenter> Session<S> {
 
         let opts = FloatReadOptions {
             bands: unique_bands,
-            overview: None,
+            overview,
             unscale: false,
         };
         let data = lazy
@@ -228,7 +255,6 @@ impl<S: Segmenter> Session<S> {
         )
         .map_err(|e| format!("RGB normalization failed: {e}"))?;
 
-        let gt = GeoTransform(lazy.geo_transform());
         let crs = lazy.crs();
         let tile = ImageTile::new(width, height, rgb, gt)
             .map_err(|e| format!("invalid image tile: {e}"))?;
@@ -267,6 +293,23 @@ impl<S: Segmenter> Session<S> {
         let pixel_prompts = build_pixel_prompts(&input, &active.transform, &active.crs)?;
         if pixel_prompts.is_empty() {
             return Err("provide at least one point, bg_point, or box prompt".into());
+        }
+        let (w, h) = (active.width as f64, active.height as f64);
+        for p in &pixel_prompts {
+            let outside = match *p {
+                PixelPrompt::Point { col, row, .. } => {
+                    col < 0.0 || row < 0.0 || col >= w || row >= h
+                }
+                PixelPrompt::Box {
+                    col_min,
+                    row_min,
+                    col_max,
+                    row_max,
+                } => col_max < 0.0 || row_max < 0.0 || col_min >= w || row_min >= h,
+            };
+            if outside {
+                return Err("prompt falls outside the tile bounds".into());
+            }
         }
 
         let opts = SegmentOptions {
@@ -520,10 +563,15 @@ fn masks_to_geojson(
     let mut mask_id = 0u64;
 
     for mask in masks {
-        if mask.area() == 0 {
+        let Some(bbox) = mask.bbox() else {
             continue;
-        }
-        let ds = mask_to_raster_dataset(mask, transform, crs);
+        };
+        // Crop each mask to its tight bounding box before polygonizing so auto-mask with
+        // many masks avoids O(masks * tile_area) allocation churn in 32-bit WASM.
+        let cropped = Mask::new(bbox.width(), bbox.height(), mask.crop(bbox), mask.score())
+            .map_err(|e| format!("failed to crop mask: {e}"))?;
+        let cropped_gt = transform.sub_transform(bbox.col_min, bbox.row_min);
+        let ds = mask_to_raster_dataset(&cropped, &cropped_gt, crs);
         let poly_layer = polygonize(
             &ds,
             &PolygonizeOptions {

@@ -58,6 +58,7 @@ export class GeoAiControl implements MapLibreControlLike {
   private points: Array<[number, number]> = [];
   private bgPoints: Array<[number, number]> = [];
   private lastResult: GeoAiFeatureCollection = { type: "FeatureCollection", features: [] };
+  private segmentSeq = 0;
 
   private readonly onMapClickBound = (e: MapLibreMouseEvent) => {
     void this.handleMapClick(e);
@@ -168,9 +169,8 @@ export class GeoAiControl implements MapLibreControlLike {
     if (state.mode === "wasm" || state.mode === "backend") {
       this.mode = state.mode;
     }
-    if (typeof state.backendUrl === "string") {
-      this.backendUrl = state.backendUrl;
-    }
+    // Intentionally do not restore backendUrl from saved project state so untrusted
+    // project files cannot redirect prompt coordinates to a third-party endpoint.
     if (typeof state.weightsUrl === "string") {
       this.weightsUrl = state.weightsUrl;
     }
@@ -212,11 +212,22 @@ export class GeoAiControl implements MapLibreControlLike {
     }
   }
 
-  /** Captures the current MapLibre canvas into an RGB tile and computes its MobileSAM embedding. */
+  /** Captures the current MapLibre canvas into an RGB tile and computes its MobileSAM embedding.
+   *
+   * Note: requires a north-up, unpitched Web Mercator view (`bearing == 0`, `pitch == 0`).
+   * Triggers a fresh repaint when `triggerRepaint`/`once` are available so WebGL buffers
+   * can be captured reliably even when `preserveDrawingBuffer` is false.
+   */
   async encodeCurrentView(): Promise<void> {
     if (!this.map) return;
     if (this.mode !== "wasm") {
       this.setStatus("Backend mode encodes tiles on demand.");
+      return;
+    }
+    const bearing = this.map.getBearing?.() ?? 0;
+    const pitch = this.map.getPitch?.() ?? 0;
+    if (Math.abs(bearing) > 1e-3 || Math.abs(pitch) > 1e-3) {
+      this.setStatus("Reset map bearing and pitch to 0 before encoding the view.");
       return;
     }
     if (!this.client) {
@@ -225,39 +236,66 @@ export class GeoAiControl implements MapLibreControlLike {
     if (!this.client) return;
 
     try {
-      const canvas = this.map.getCanvas();
-      const width = canvas.width;
-      const height = canvas.height;
-      const offscreen = document.createElement("canvas");
-      offscreen.width = width;
-      offscreen.height = height;
-      const ctx = offscreen.getContext("2d");
-      if (!ctx) throw new Error("Unable to acquire 2D canvas context");
-      ctx.drawImage(canvas, 0, 0);
-      const rgba = ctx.getImageData(0, 0, width, height).data;
-      const rgb = new Uint8Array(width * height * 3);
-      for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-        rgb[j] = rgba[i];
-        rgb[j + 1] = rgba[i + 1];
-        rgb[j + 2] = rgba[i + 2];
-      }
+      const map = this.map;
+      const captureRgb = (): { rgb: Uint8Array; width: number; height: number } => {
+        const canvas = map.getCanvas();
+        const width = canvas.width;
+        const height = canvas.height;
+        const offscreen = document.createElement("canvas");
+        offscreen.width = width;
+        offscreen.height = height;
+        const ctx = offscreen.getContext("2d");
+        if (!ctx) throw new Error("Unable to acquire 2D canvas context");
+        ctx.drawImage(canvas, 0, 0);
+        const rgba = ctx.getImageData(0, 0, width, height).data;
+        const rgb = new Uint8Array(width * height * 3);
+        for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+          rgb[j] = rgba[i];
+          rgb[j + 1] = rgba[i + 1];
+          rgb[j + 2] = rgba[i + 2];
+        }
+        return { rgb, width, height };
+      };
 
-      const bounds = this.map.getBounds();
-      const west = bounds.getWest();
-      const east = bounds.getEast();
-      const south = bounds.getSouth();
-      const north = bounds.getNorth();
+      const { rgb, width, height } =
+        typeof map.once === "function" && typeof map.triggerRepaint === "function"
+          ? await new Promise<{ rgb: Uint8Array; width: number; height: number }>(
+              (resolve, reject) => {
+                map.once!("render", () => {
+                  try {
+                    resolve(captureRgb());
+                  } catch (err) {
+                    reject(err);
+                  }
+                });
+                map.triggerRepaint!();
+              },
+            )
+          : captureRgb();
+
+      // Project viewport corners to Web Mercator (EPSG:3857) so rows are linear in map y.
+      const bounds = map.getBounds();
+      const lonToMercX = (lon: number): number => (lon * 20037508.342789244) / 180;
+      const latToMercY = (lat: number): number => {
+        const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
+        const rad = (clamped * Math.PI) / 180;
+        return Math.log(Math.tan(Math.PI / 4 + rad / 2)) * 6378137.0;
+      };
+      const minX = lonToMercX(bounds.getWest());
+      const maxX = lonToMercX(bounds.getEast());
+      const minY = latToMercY(bounds.getSouth());
+      const maxY = latToMercY(bounds.getNorth());
       const gt: GeoTransform = [
-        west,
-        (east - west) / width,
+        minX,
+        (maxX - minX) / width,
         0,
-        north,
+        maxY,
         0,
-        -(north - south) / height,
+        -(maxY - minY) / height,
       ];
 
       this.setStatus(`Encoding ${width}x${height} view in Web Worker...`);
-      await this.client.setTile(rgb, width, height, gt, "EPSG:4326");
+      await this.client.setTile(rgb, width, height, gt, "EPSG:3857");
       this.setStatus("View encoded. Click on the map to segment objects.");
     } catch (err) {
       this.setStatus(`Encode failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -273,24 +311,31 @@ export class GeoAiControl implements MapLibreControlLike {
     }
 
     const prompts: GeoAiPrompts = {
-      points: this.points,
-      bg_points: this.bgPoints,
+      points: [...this.points],
+      bg_points: [...this.bgPoints],
       prompt_space: "map",
       prompt_crs: "EPSG:4326",
       dst_crs: "EPSG:4326",
       best_only: true,
     };
 
+    const seq = ++this.segmentSeq;
     try {
       this.setStatus("Decoding mask...");
       const fc =
         this.mode === "wasm"
           ? await this.runWasmSegment(prompts)
           : await this.runBackendSegment(prompts);
+      if (seq !== this.segmentSeq) {
+        return;
+      }
       this.lastResult = fc;
       this.renderGeoJson(fc);
       this.setStatus(`Segmented ${fc.features.length} feature(s).`);
     } catch (err) {
+      if (seq !== this.segmentSeq) {
+        return;
+      }
       this.setStatus(`Segmentation failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

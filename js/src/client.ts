@@ -139,9 +139,9 @@ export class GeoAiWorkerClient {
   }
 
   /** Decodes in-memory GeoTIFF / COG bytes, encodes the tile, and returns raster metadata. */
-  async setCogBytes(tifBytes: Uint8Array): Promise<CogMetadata> {
+  async setCogBytes(tifBytes: Uint8Array, bands?: [number, number, number]): Promise<CogMetadata> {
     const copy = new Uint8Array(tifBytes);
-    return this.send({ type: "setCogBytes", tifBytes: copy }, [copy.buffer]);
+    return this.send({ type: "setCogBytes", tifBytes: copy, bands }, [copy.buffer]);
   }
 
   /** Runs fast prompt decoding against the cached tile embedding and returns GeoJSON. */

@@ -6,9 +6,10 @@
 //! directly to the RustGIS map via `host::add_layer`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use geoai_candle::{CandleSam, DevicePreference, SamEmbeddings, SamModel};
-use geoai_core::{GeoTransform, ImageTile, Mask, Prompt, SegmentOptions, Segmenter};
+use geoai_core::{GeoTransform, ImageTile, Mask, PixelPrompt, Prompt, SegmentOptions, Segmenter};
 use rustgis_plugin::{Request, Value, geojson, host, json};
 
 struct ActiveTile {
@@ -205,6 +206,23 @@ fn run_prompt_and_add_layer(
             .map(|p| p.to_pixel(&tile.transform))
             .collect::<geoai_core::Result<_>>()
             .map_err(|e| format!("prompt transform error: {e}"))?;
+        let (w, h) = (tile.width as f64, tile.height as f64);
+        for p in &pixel_prompts {
+            let outside = match *p {
+                PixelPrompt::Point { col, row, .. } => {
+                    col < 0.0 || row < 0.0 || col >= w || row >= h
+                }
+                PixelPrompt::Box {
+                    col_min,
+                    row_min,
+                    col_max,
+                    row_max,
+                } => col_max < 0.0 || row_max < 0.0 || col_min >= w || row_min >= h,
+            };
+            if outside {
+                return Err("prompt falls outside the encoded tile bounds".into());
+            }
+        }
         let opts = SegmentOptions {
             multimask_output: true,
             mask_threshold: threshold,
@@ -250,30 +268,155 @@ fn parse_geotransform(params: &Value) -> Result<GeoTransform, String> {
     Ok(GeoTransform(gt))
 }
 
-/// Converts a binary mask to a GeoJSON FeatureCollection containing the traced
-/// foreground hull / bounding polygon in map coordinates (zero extra geometry deps).
+/// Traces exact pixel-boundary polygon rings from `mask` and converts them to a
+/// GeoJSON FeatureCollection in map coordinates (zero extra geometry dependencies).
 pub fn mask_to_geojson_feature_collection(mask: &Mask, gt: &GeoTransform) -> Value {
-    let Some(bbox) = mask.bbox() else {
+    let rings = trace_mask_rings(mask);
+    if rings.is_empty() {
         return geojson::collection(vec![]);
+    }
+
+    // Separate exterior rings (positive signed area in pixel coordinates) from holes.
+    let mut exteriors: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut holes: Vec<Vec<(usize, usize)>> = Vec::new();
+    for ring in rings {
+        if signed_area_2(&ring) > 0 {
+            exteriors.push(ring);
+        } else {
+            holes.push(ring);
+        }
+    }
+    if exteriors.is_empty() {
+        return geojson::collection(vec![]);
+    }
+
+    let to_map_ring = |ring: &[(usize, usize)]| -> Vec<Value> {
+        let mut out: Vec<Value> = ring
+            .iter()
+            .map(|&(c, r)| {
+                let (x, y) = gt.pixel_to_map(c as f64, r as f64);
+                json!([x, y])
+            })
+            .collect();
+        if let Some(first) = out.first().cloned() {
+            out.push(first);
+        }
+        out
     };
-    let corners = [
-        gt.pixel_to_map(bbox.col_min as f64, bbox.row_min as f64),
-        gt.pixel_to_map(bbox.col_max as f64, bbox.row_min as f64),
-        gt.pixel_to_map(bbox.col_max as f64, bbox.row_max as f64),
-        gt.pixel_to_map(bbox.col_min as f64, bbox.row_max as f64),
-        gt.pixel_to_map(bbox.col_min as f64, bbox.row_min as f64),
-    ];
-    let ring: Vec<Value> = corners.iter().map(|&(x, y)| json!([x, y])).collect();
-    let geom = json!({
-        "type": "Polygon",
-        "coordinates": [ring],
-    });
+
     let props = json!({
         "area_px": mask.area(),
         "score": mask.score(),
         "stability_score": mask.stability_score(),
     });
-    geojson::collection(vec![geojson::feature(geom, props)])
+
+    if exteriors.len() == 1 {
+        let mut poly_rings = vec![to_map_ring(&exteriors[0])];
+        for h in &holes {
+            poly_rings.push(to_map_ring(h));
+        }
+        let geom = json!({
+            "type": "Polygon",
+            "coordinates": poly_rings,
+        });
+        geojson::collection(vec![geojson::feature(geom, props)])
+    } else {
+        let multi: Vec<Value> = exteriors
+            .iter()
+            .map(|ext| json!([to_map_ring(ext)]))
+            .collect();
+        let geom = json!({
+            "type": "MultiPolygon",
+            "coordinates": multi,
+        });
+        geojson::collection(vec![geojson::feature(geom, props)])
+    }
+}
+
+fn trace_mask_rings(mask: &Mask) -> Vec<Vec<(usize, usize)>> {
+    let Some(bbox) = mask.bbox() else {
+        return Vec::new();
+    };
+    let mut adj: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    for r in bbox.row_min..bbox.row_max {
+        for c in bbox.col_min..bbox.col_max {
+            if !mask.get(c, r) {
+                continue;
+            }
+            if r == 0 || !mask.get(c, r - 1) {
+                adj.entry((c, r)).or_default().push((c + 1, r));
+            }
+            if !mask.get(c + 1, r) {
+                adj.entry((c + 1, r)).or_default().push((c + 1, r + 1));
+            }
+            if !mask.get(c, r + 1) {
+                adj.entry((c + 1, r + 1)).or_default().push((c, r + 1));
+            }
+            if c == 0 || !mask.get(c - 1, r) {
+                adj.entry((c, r + 1)).or_default().push((c, r));
+            }
+        }
+    }
+
+    let mut loops = Vec::new();
+    while let Some(&start) = adj.keys().min() {
+        let mut ring = Vec::new();
+        let mut curr = start;
+        loop {
+            ring.push(curr);
+            let next = match adj.get_mut(&curr) {
+                Some(edges) if !edges.is_empty() => {
+                    let nxt = edges.pop().unwrap();
+                    if edges.is_empty() {
+                        adj.remove(&curr);
+                    }
+                    nxt
+                }
+                _ => break,
+            };
+            curr = next;
+            if curr == start {
+                break;
+            }
+        }
+        let simplified = simplify_collinear(&ring);
+        if simplified.len() >= 3 {
+            loops.push(simplified);
+        }
+    }
+    loops
+}
+
+fn simplify_collinear(pts: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+        let dx1 = curr.0 as isize - prev.0 as isize;
+        let dy1 = curr.1 as isize - prev.1 as isize;
+        let dx2 = next.0 as isize - curr.0 as isize;
+        let dy2 = next.1 as isize - curr.1 as isize;
+        if dx1 * dy2 != dy1 * dx2 {
+            out.push(curr);
+        }
+    }
+    out
+}
+
+fn signed_area_2(pts: &[(usize, usize)]) -> i64 {
+    let n = pts.len();
+    let mut acc = 0i64;
+    for i in 0..n {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % n];
+        acc += x0 as i64 * y1 as i64 - x1 as i64 * y0 as i64;
+    }
+    acc
 }
 
 /// Minimal dependency-free RFC 4648 base64 decoder for passing binary weights/tiles over JSON.
@@ -334,5 +477,21 @@ mod tests {
         assert_eq!(fc["type"], "FeatureCollection");
         assert_eq!(fc["features"].as_array().unwrap().len(), 1);
         assert_eq!(fc["features"][0]["properties"]["area_px"], 16);
+
+        // L-shaped mask should trace a 6-corner polygon (7 closed ring coords), not a 4-corner bbox.
+        let mut l_data = vec![false; 100];
+        for r in 1..5 {
+            l_data[r * 10 + 1] = true;
+            l_data[r * 10 + 2] = true;
+        }
+        for c in 3..6 {
+            l_data[4 * 10 + c] = true;
+        }
+        let l_mask = Mask::new(10, 10, l_data, 0.91).unwrap();
+        let l_fc = mask_to_geojson_feature_collection(&l_mask, &gt);
+        let ring = l_fc["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .unwrap();
+        assert_eq!(ring.len(), 7);
     }
 }

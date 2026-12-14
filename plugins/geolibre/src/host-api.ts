@@ -25,6 +25,10 @@ export interface MapLibreMapLike {
   getContainer(): HTMLElement;
   getCanvas(): HTMLCanvasElement;
   getBounds(): MapLibreBounds;
+  getBearing?(): number;
+  getPitch?(): number;
+  triggerRepaint?(): void;
+  once?(type: string, listener: () => void): void;
   getSource(id: string): MapLibreGeoJsonSource | undefined;
   addSource(id: string, source: Record<string, unknown>): void;
   removeSource(id: string): void;

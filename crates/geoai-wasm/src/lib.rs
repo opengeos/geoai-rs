@@ -80,11 +80,24 @@ impl GeoAiSession {
 
     /// Decodes an in-memory GeoTIFF / COG, caches its image embedding, and returns a JSON
     /// string describing the raster's dimensions, CRS, bounds, and geotransform.
+    ///
+    /// Pass optional 1-based `[R, G, B]` band indices in `bands` (length 3) for multi-band rasters.
     #[wasm_bindgen(js_name = setCogBytes)]
-    pub fn set_cog_bytes(&mut self, tif_bytes: &[u8]) -> Result<String, JsValue> {
+    pub fn set_cog_bytes(
+        &mut self,
+        tif_bytes: &[u8],
+        bands: Option<Vec<usize>>,
+    ) -> Result<String, JsValue> {
+        let parsed_bands: Option<[usize; 3]> = match bands {
+            Some(v) => Some(
+                v.try_into()
+                    .map_err(|_| JsValue::from_str("bands must contain exactly 3 indices"))?,
+            ),
+            None => None,
+        };
         let info = self
             .inner
-            .set_cog_bytes(tif_bytes, None)
+            .set_cog_bytes(tif_bytes, parsed_bands)
             .map_err(|e| JsValue::from_str(&e))?;
         serde_json::to_string(&info).map_err(|e| JsValue::from_str(&format!("{e}")))
     }
