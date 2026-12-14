@@ -2,9 +2,10 @@ name: Release
 
 # On version tags (v*), builds cross-platform `geoai` CLI archives, Python `geoai-rs`
 # wheels/sdist, and the `geoai-wasm` npm tarball via release-build.yml, publishes
-# `geoai-core`, `geoai-candle`, `geoai`, and `geoai-cli` to crates.io (environment `crates-io`),
-# `geoai-rs` to PyPI (environment `pypi`), and `geoai-wasm` to npm (environment `npm`) via
-# OIDC Trusted Publishing, and attaches the CLI archives and checksums to the GitHub release.
+# `geoai-core`, `geoai-candle`, `geoai-ort`, `geoai`, `geoai-mcp`, and `geoai-cli` to
+# crates.io (environment `crates-io`), `geoai-rs` to PyPI (environment `pypi`), and
+# `geoai-wasm` to npm (environment `npm`) via OIDC Trusted Publishing, and attaches the
+# CLI archives and checksums to the GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -35,7 +36,7 @@ jobs:
           set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
           metadata=$(cargo metadata --no-deps --format-version 1)
-          for crate in geoai-core geoai-candle geoai geoai-cli; do
+          for crate in geoai-core geoai-candle geoai-ort geoai geoai-mcp geoai-cli; do
             version=$(echo "$metadata" | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
             if [ "$version" != "$tag_version" ]; then
               echo "::error::Tag ${GITHUB_REF_NAME} does not match $crate version $version."
@@ -52,7 +53,7 @@ jobs:
             local lower="${1,,}"
             printf 'https://index.crates.io/%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower"
           }
-          for crate in geoai-core geoai-candle geoai geoai-cli; do
+          for crate in geoai-core geoai-candle geoai-ort geoai geoai-mcp geoai-cli; do
             status=$(curl --silent --show-error --retry 5 --retry-delay 5 --max-time 60 \
               -A "geoai-rs release (https://github.com/opengeos/geoai-rs)" \
               -o /dev/null -w '%{http_code}' \
@@ -67,7 +68,7 @@ jobs:
           done
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - name: Publish geoai-core, geoai-candle, geoai, and geoai-cli
+      - name: Publish geoai-core, geoai-candle, geoai-ort, geoai, geoai-mcp, and geoai-cli
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
@@ -116,7 +117,7 @@ jobs:
             return 3
           }
           metadata=$(cargo metadata --no-deps --format-version 1)
-          for crate in geoai-core geoai-candle geoai geoai-cli; do
+          for crate in geoai-core geoai-candle geoai-ort geoai geoai-mcp geoai-cli; do
             version=$(echo "$metadata" | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
             rc=0
             crate_version_in_index "$crate" "$version" || rc=$?

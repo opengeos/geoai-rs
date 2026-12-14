@@ -8,6 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 description = "Model Context Protocol (MCP) stdio server for pure-Rust GeoAI inference with cached tile embeddings"
+readme = "../../README.md"
 keywords = ["geoai", "mcp", "gis", "remote-sensing", "segment-anything"]
 categories = ["science::geo", "command-line-utilities"]
 
