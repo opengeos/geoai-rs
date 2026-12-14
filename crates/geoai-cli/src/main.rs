@@ -910,6 +910,16 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
     };
 
     let (out, model_label, dev_str) = if let Some(ref onnx_path) = args.onnx {
+        if args.weights.is_some()
+            || args.model.is_some()
+            || args.config.is_some()
+            || args.repo.is_some()
+        {
+            return Err(
+                "--onnx cannot be combined with Candle SegFormer flags (--repo, --weights, --model, --config)"
+                    .into(),
+            );
+        }
         #[cfg(feature = "ort")]
         {
             let mut seg = geoai::ort::OrtSemanticSegmenter::from_file(onnx_path)?;
@@ -1098,11 +1108,18 @@ fn cmd_classify(args: ClassifyArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(feature = "ort")]
 fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
-    use geoai::core::{Detector, Mask};
+    use geoai::core::{Detector, GeoTransform, Mask};
     use geoai::ort::{DetectAndSegmentOptions, OrtDetector, detect_and_segment};
 
+    if args.sam.onnx_encoder.is_some() || args.sam.onnx_decoder.is_some() {
+        return Err(
+            "--onnx-encoder and --onnx-decoder are not supported by `geoai detect` (use Candle SAM flags with --refine-sam)"
+                .into(),
+        );
+    }
+
     let mut raster = GeoRaster::open(&args.input)?;
-    let read_cfg = build_read_config(&args.raster)?;
+    let mut read_cfg = build_read_config(&args.raster)?;
     let vec_opts = build_vectorize_options(&args.output)?;
     let (level_w, level_h, level_gt) = raster.level_geometry(read_cfg.overview)?;
     let grid = TileGrid::new(
@@ -1121,12 +1138,27 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let mut mask_pairs: Vec<(Mask, geoai::core::GeoTransform)> = Vec::new();
-    let mut cropped_masks: Vec<geoai::CroppedMask> = Vec::new();
-    let mut tile_count = 0usize;
     let windows = grid.windows();
-    for win in &windows {
-        let (tile, _valid) = raster.read_tile(*win, &read_cfg)?;
+    if windows.len() > 1 {
+        read_cfg.stretch = Some(raster.resolve_global_stretch(&read_cfg)?);
+    }
+
+    // Store tight bounding-box-cropped masks paired with their map bounds and tile index so
+    // memory stays proportional to object area and cross-tile overlap duplicates can be pruned.
+    struct DetectCandidate {
+        mask: Mask,
+        gt: GeoTransform,
+        bounds: (f64, f64, f64, f64),
+        tile_idx: usize,
+    }
+
+    let mut candidates: Vec<DetectCandidate> = Vec::new();
+    let mut tile_count = 0usize;
+    for (tile_idx, win) in windows.iter().enumerate() {
+        let (tile, valid) = raster.read_tile(*win, &read_cfg)?;
+        if !valid.iter().any(|&v| v) {
+            continue;
+        }
         let tile_gt = level_gt.sub_transform(win.col_off, win.row_off);
         tile_count += 1;
         if let Some(ref mut sam) = sam_opt {
@@ -1137,10 +1169,23 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
                 ..DetectAndSegmentOptions::default()
             };
             let refined = detect_and_segment(&mut detector, sam, &tile, &opts)?;
-            for item in refined {
-                if let Some(cropped) = geoai::CroppedMask::from_mask(&item.mask, &tile_gt) {
-                    cropped_masks.push(cropped);
-                    mask_pairs.push((item.mask, tile_gt));
+            for mut item in refined {
+                item.mask.apply_valid_mask(&valid)?;
+                if let Some(bbox) = item.mask.bbox() {
+                    let tight_gt = tile_gt.sub_transform(bbox.col_min, bbox.row_min);
+                    let tight_mask = Mask::new(
+                        bbox.width(),
+                        bbox.height(),
+                        item.mask.crop(bbox),
+                        item.mask.score(),
+                    )?;
+                    let bounds = tight_gt.bounds(bbox.width(), bbox.height());
+                    candidates.push(DetectCandidate {
+                        mask: tight_mask,
+                        gt: tight_gt,
+                        bounds,
+                        tile_idx,
+                    });
                 }
             }
         } else {
@@ -1161,13 +1206,71 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let bw = x1 - x0;
                 let bh = y1 - y0;
-                let box_gt = tile_gt.sub_transform(x0, y0);
-                let mask = Mask::new(bw, bh, vec![true; bw * bh], det.score)?;
-                if let Some(cropped) = geoai::CroppedMask::from_mask(&mask, &box_gt) {
-                    cropped_masks.push(cropped);
-                    mask_pairs.push((mask, box_gt));
+                let mut data = Vec::with_capacity(bw * bh);
+                for r in y0..y1 {
+                    let row_start = r * w;
+                    for c in x0..x1 {
+                        data.push(valid[row_start + c]);
+                    }
+                }
+                let mask = Mask::new(bw, bh, data, det.score)?;
+                if let Some(bbox) = mask.bbox() {
+                    let box_gt = tile_gt.sub_transform(x0 + bbox.col_min, y0 + bbox.row_min);
+                    let tight_mask =
+                        Mask::new(bbox.width(), bbox.height(), mask.crop(bbox), mask.score())?;
+                    let bounds = box_gt.bounds(bbox.width(), bbox.height());
+                    candidates.push(DetectCandidate {
+                        mask: tight_mask,
+                        gt: box_gt,
+                        bounds,
+                        tile_idx,
+                    });
                 }
             }
+        }
+    }
+
+    // Greedy cross-tile IoU deduplication (highest score wins) so overlapping tile seams do
+    // not emit duplicate boxes or masks in either vector or raster outputs.
+    candidates.sort_by(|a, b| {
+        b.mask
+            .score()
+            .partial_cmp(&a.mask.score())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let iou_thresh = vec_opts.cross_tile_iou_thresh;
+    let mut kept: Vec<DetectCandidate> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let duplicate = kept.iter().any(|existing| {
+            if cand.tile_idx == existing.tile_idx {
+                return false;
+            }
+            let (ax0, ay0, ax1, ay1) = cand.bounds;
+            let (bx0, by0, bx1, by1) = existing.bounds;
+            let ix0 = ax0.max(bx0);
+            let iy0 = ay0.max(by0);
+            let ix1 = ax1.min(bx1);
+            let iy1 = ay1.min(by1);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return false;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let area_a = (ax1 - ax0).max(0.0) * (ay1 - ay0).max(0.0);
+            let area_b = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
+            let union = area_a + area_b - inter;
+            union > 0.0 && (inter / union) >= iou_thresh
+        });
+        if !duplicate {
+            kept.push(cand);
+        }
+    }
+
+    let mut mask_pairs: Vec<(Mask, GeoTransform)> = Vec::with_capacity(kept.len());
+    let mut cropped_masks: Vec<geoai::CroppedMask> = Vec::with_capacity(kept.len());
+    for item in kept {
+        if let Some(cropped) = geoai::CroppedMask::from_mask(&item.mask, &item.gt) {
+            cropped_masks.push(cropped);
+            mask_pairs.push((item.mask, item.gt));
         }
     }
 

@@ -99,13 +99,22 @@ pub trait ModelProvider {
     }
 }
 
-/// Default [`ModelProvider`] backed by [`geoai_candle::CandleSam`].
+#[cfg(feature = "candle")]
+enum CachedClassifier {
+    Clip(geoai_candle::CandleClip),
+    SigLip(geoai_candle::CandleSigLip),
+}
+
+/// Default [`ModelProvider`] backed by Candle vision models with in-memory model caching.
 #[cfg(feature = "candle")]
 pub struct CandleModelProvider {
     default_device: String,
     max_loaded_models: usize,
     loaded: HashMap<String, geoai_candle::CandleSam>,
     load_order: Vec<String>,
+    cached_dinov2: Option<(String, geoai_candle::CandleDinoV2)>,
+    cached_segformer: Option<(String, geoai_candle::CandleSegFormer)>,
+    cached_classifier: Option<(String, CachedClassifier)>,
 }
 
 #[cfg(feature = "candle")]
@@ -118,6 +127,9 @@ impl CandleModelProvider {
             max_loaded_models: 2,
             loaded: HashMap::new(),
             load_order: Vec::new(),
+            cached_dinov2: None,
+            cached_segformer: None,
+            cached_classifier: None,
         }
     }
 
@@ -172,6 +184,9 @@ impl ModelProvider for CandleModelProvider {
 
     fn loaded_model_count(&self) -> usize {
         self.loaded.len()
+            + usize::from(self.cached_dinov2.is_some())
+            + usize::from(self.cached_segformer.is_some())
+            + usize::from(self.cached_classifier.is_some())
     }
 
     fn load_segmenter(
@@ -244,18 +259,30 @@ impl ModelProvider for CandleModelProvider {
         device: Option<&str>,
     ) -> std::result::Result<ChangeDetectOutput, String> {
         let dino_model: geoai_candle::DinoV2Model = model.parse().map_err(|e| format!("{e}"))?;
-        let dev_pref: geoai_candle::DevicePreference = device
-            .unwrap_or(&self.default_device)
-            .parse()
-            .map_err(|e| format!("{e}"))?;
-        let mut embedder = match weights {
-            Some(path) => {
-                geoai_candle::CandleDinoV2::from_safetensors_file(dino_model, path, dev_pref)
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}",
+            dino_model.slug(),
+            weights.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
+            dev_str
+        );
+        if self.cached_dinov2.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let embedder = match weights {
+                Some(path) => {
+                    geoai_candle::CandleDinoV2::from_safetensors_file(dino_model, path, dev_pref)
+                }
+                None => geoai_candle::CandleDinoV2::from_hub(dino_model, dev_pref),
             }
-            None => geoai_candle::CandleDinoV2::from_hub(dino_model, dev_pref),
+            .map_err(|e| format!("failed to load DINOv2 model `{model}`: {e}"))?;
+            self.cached_dinov2 = Some((key, embedder));
         }
-        .map_err(|e| format!("failed to load DINOv2 model `{model}`: {e}"))?;
-        geoai::change_detect_rasters(&mut embedder, req)
+        let (_, embedder) = self
+            .cached_dinov2
+            .as_mut()
+            .ok_or_else(|| "internal error: DINOv2 missing after cache insert".to_string())?;
+        geoai::change_detect_rasters(embedder, req)
             .map_err(|e| format!("change detection failed: {e}"))
     }
 
@@ -269,32 +296,63 @@ impl ModelProvider for CandleModelProvider {
         num_classes: usize,
         device: Option<&str>,
     ) -> std::result::Result<SemanticSegmentOutput, String> {
-        let dev_pref: geoai_candle::DevicePreference = device
-            .unwrap_or(&self.default_device)
-            .parse()
-            .map_err(|e| format!("{e}"))?;
-        let mut segmenter = if let Some(weights_path) = weights {
-            if let Some(cfg_path) = config {
-                geoai_candle::CandleSegFormer::from_files(weights_path, cfg_path, dev_pref)
-            } else {
-                let preset: geoai_candle::SegFormerModel = model
-                    .unwrap_or("segformer-b0")
-                    .parse()
-                    .map_err(|e| format!("{e}"))?;
-                geoai_candle::CandleSegFormer::from_preset_file(
-                    preset,
-                    num_classes,
-                    Vec::new(),
-                    weights_path,
-                    dev_pref,
-                )
-            }
-        } else {
-            let repo_id = repo.unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
-            geoai_candle::CandleSegFormer::from_hf_repo(repo_id, dev_pref)
+        if weights.is_none() && (model.is_some() || config.is_some()) {
+            return Err(
+                "`model` and `config` require `weights`; pass `repo` to load a Hugging Face SegFormer model"
+                    .into(),
+            );
         }
-        .map_err(|e| format!("failed to load SegFormer model: {e}"))?;
-        geoai::semantic_segment_raster(&mut segmenter, req)
+        if weights.is_some() && repo.is_some() {
+            return Err("`repo` cannot be combined with local `weights`".into());
+        }
+        if config.is_some() && model.is_some() {
+            return Err(
+                "`model` cannot be combined with `config` (config.json defines the architecture)"
+                    .into(),
+            );
+        }
+
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            repo.unwrap_or(""),
+            model.unwrap_or(""),
+            weights.map_or_else(String::new, |p| p.display().to_string()),
+            config.map_or_else(String::new, |p| p.display().to_string()),
+            num_classes,
+            dev_str
+        );
+        if self.cached_segformer.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let segmenter = if let Some(weights_path) = weights {
+                if let Some(cfg_path) = config {
+                    geoai_candle::CandleSegFormer::from_files(weights_path, cfg_path, dev_pref)
+                } else {
+                    let preset: geoai_candle::SegFormerModel = model
+                        .unwrap_or("segformer-b0")
+                        .parse()
+                        .map_err(|e| format!("{e}"))?;
+                    geoai_candle::CandleSegFormer::from_preset_file(
+                        preset,
+                        num_classes,
+                        Vec::new(),
+                        weights_path,
+                        dev_pref,
+                    )
+                }
+            } else {
+                let repo_id = repo.unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
+                geoai_candle::CandleSegFormer::from_hf_repo(repo_id, dev_pref)
+            }
+            .map_err(|e| format!("failed to load SegFormer model: {e}"))?;
+            self.cached_segformer = Some((key, segmenter));
+        }
+        let (_, segmenter) = self
+            .cached_segformer
+            .as_mut()
+            .ok_or_else(|| "internal error: SegFormer missing after cache insert".to_string())?;
+        geoai::semantic_segment_raster(segmenter, req)
             .map_err(|e| format!("semantic segmentation failed: {e}"))
     }
 
@@ -307,42 +365,60 @@ impl ModelProvider for CandleModelProvider {
         device: Option<&str>,
     ) -> std::result::Result<ClassifyOutput, String> {
         let parsed: geoai_candle::ZeroShotModel = model.parse().map_err(|e| format!("{e}"))?;
-        let dev_pref: geoai_candle::DevicePreference = device
-            .unwrap_or(&self.default_device)
-            .parse()
-            .map_err(|e| format!("{e}"))?;
-        match parsed {
-            geoai_candle::ZeroShotModel::ClipVitBasePatch32 => {
-                let mut clip = match (weights, tokenizer) {
-                    (Some(w), Some(t)) => geoai_candle::CandleClip::from_files(w, t, dev_pref),
-                    (None, None) => geoai_candle::CandleClip::from_hub(dev_pref),
-                    _ => {
-                        return Err(
-                            "provide both `weights` and `tokenizer` together, or neither to use Hub"
-                                .into(),
-                        );
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}|{}",
+            parsed.slug(),
+            weights.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
+            tokenizer.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
+            dev_str
+        );
+        if self.cached_classifier.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let clf = match parsed {
+                geoai_candle::ZeroShotModel::ClipVitBasePatch32 => {
+                    let clip = match (weights, tokenizer) {
+                        (Some(w), Some(t)) => geoai_candle::CandleClip::from_files(w, t, dev_pref),
+                        (None, None) => geoai_candle::CandleClip::from_hub(dev_pref),
+                        _ => {
+                            return Err(
+                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
+                                    .into(),
+                            );
+                        }
                     }
+                    .map_err(|e| format!("failed to load CLIP model: {e}"))?;
+                    CachedClassifier::Clip(clip)
                 }
-                .map_err(|e| format!("failed to load CLIP model: {e}"))?;
-                geoai::classify_raster(&mut clip, req)
-                    .map_err(|e| format!("classification failed: {e}"))
-            }
-            geoai_candle::ZeroShotModel::SigLipBasePatch16_224 => {
-                let mut siglip = match (weights, tokenizer) {
-                    (Some(w), Some(t)) => geoai_candle::CandleSigLip::from_files(w, t, dev_pref),
-                    (None, None) => geoai_candle::CandleSigLip::from_hub(dev_pref),
-                    _ => {
-                        return Err(
-                            "provide both `weights` and `tokenizer` together, or neither to use Hub"
-                                .into(),
-                        );
+                geoai_candle::ZeroShotModel::SigLipBasePatch16_224 => {
+                    let siglip = match (weights, tokenizer) {
+                        (Some(w), Some(t)) => {
+                            geoai_candle::CandleSigLip::from_files(w, t, dev_pref)
+                        }
+                        (None, None) => geoai_candle::CandleSigLip::from_hub(dev_pref),
+                        _ => {
+                            return Err(
+                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
+                                    .into(),
+                            );
+                        }
                     }
+                    .map_err(|e| format!("failed to load SigLIP model: {e}"))?;
+                    CachedClassifier::SigLip(siglip)
                 }
-                .map_err(|e| format!("failed to load SigLIP model: {e}"))?;
-                geoai::classify_raster(&mut siglip, req)
-                    .map_err(|e| format!("classification failed: {e}"))
-            }
+            };
+            self.cached_classifier = Some((key, clf));
         }
+        let (_, clf) = self
+            .cached_classifier
+            .as_mut()
+            .ok_or_else(|| "internal error: classifier missing after cache insert".to_string())?;
+        match clf {
+            CachedClassifier::Clip(c) => geoai::classify_raster(c, req),
+            CachedClassifier::SigLip(s) => geoai::classify_raster(s, req),
+        }
+        .map_err(|e| format!("classification failed: {e}"))
     }
 }
 

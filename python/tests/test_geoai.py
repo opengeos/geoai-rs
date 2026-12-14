@@ -180,6 +180,18 @@ def test_to_geodataframe_real_geopandas() -> None:
 
 
 def test_invalid_model_name_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="unknown model"):
+        geoai_rs.download_model("bogus-model")
+
+    with pytest.raises(ValueError, match="require `weights`"):
+        geoai_rs.semantic_segment("a.tif", "out.tif", model="segformer-b5")
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        geoai_rs.semantic_segment("a.tif", "out.tif", weights="w.safetensors", repo="nvidia/segformer-b0-finetuned-ade-512-512")
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        geoai_rs.semantic_segment("a.tif", "out.tif", weights="w.safetensors", config="config.json", model="segformer-b0")
+
     with pytest.raises(ValueError, match="unknown SAM model"):
         geoai_rs.Segmenter(model="does-not-exist")
 

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use geoai::candle::{
     CandleClip, CandleDinoV2, CandleSam, CandleSegFormer, CandleSigLip, DevicePreference,
     DinoV2Model, SamEmbeddings, SamModel, SegFormerModel, ZeroShotModel, all_presets,
-    cached_preset_path, download_preset,
+    cached_preset_path, download_preset, find_preset,
 };
 use geoai::core::{
     AutoMaskConfig, BandStretch, GeoTransform, ImageTile, PixelPrompt, Prompt, SegmentOptions,
@@ -87,7 +87,14 @@ fn list_models_json() -> PyResult<String> {
 #[pyfunction]
 #[pyo3(signature = (model = "mobile-sam"))]
 fn download_model_py(py: Python<'_>, model: &str) -> PyResult<String> {
-    let slug = model.to_string();
+    let spec = find_preset(model).ok_or_else(|| {
+        let supported: Vec<&str> = all_presets().iter().map(|p| p.slug).collect();
+        py_val_err(format!(
+            "unknown model `{model}`; expected one of: {}",
+            supported.join(", ")
+        ))
+    })?;
+    let slug = spec.slug.to_string();
     let path = py.detach(move || download_preset(&slug)).map_err(py_err)?;
     Ok(path.display().to_string())
 }
@@ -794,6 +801,19 @@ fn semantic_segment_json(
     };
     let parsed_stretch = parse_stretch(Some(stretch))?;
     let parsed_dst_crs = parse_crs(dst_crs.as_deref())?;
+    if weights.is_none() && (model.is_some() || config.is_some()) {
+        return Err(py_val_err(
+            "`model` and `config` require `weights`; pass `repo` to load a Hugging Face SegFormer model",
+        ));
+    }
+    if weights.is_some() && repo.is_some() {
+        return Err(py_val_err("`repo` cannot be combined with local `weights`"));
+    }
+    if config.is_some() && model.is_some() {
+        return Err(py_val_err(
+            "`model` cannot be combined with `config` (config.json defines the architecture)",
+        ));
+    }
     let preset_opt = match (&weights, &config, &model) {
         (Some(_), None, Some(m)) => Some(
             m.parse::<SegFormerModel>()

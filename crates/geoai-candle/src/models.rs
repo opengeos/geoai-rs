@@ -296,51 +296,26 @@ pub struct PresetSpec {
     pub hf_companion: Option<(&'static str, &'static str, &'static str)>,
 }
 
+const fn sam_preset(model: SamModel) -> PresetSpec {
+    let s = model.spec();
+    PresetSpec {
+        family: "sam",
+        slug: s.slug,
+        description: s.description,
+        approx_size_mb: s.approx_size_mb,
+        hf_repo: s.hf_repo,
+        hf_revision: s.hf_revision,
+        hf_filename: s.hf_filename,
+        sha256: s.sha256,
+        hf_companion: None,
+    }
+}
+
 const ALL_PRESETS: &[PresetSpec] = &[
-    PresetSpec {
-        family: "sam",
-        slug: "mobile-sam",
-        description: "MobileSAM (TinyViT-5M encoder, fast on CPU and WASM)",
-        approx_size_mb: 40,
-        hf_repo: Some(("lmz", "candle-sam")),
-        hf_revision: Some(CANDLE_SAM_REVISION),
-        hf_filename: Some("mobile_sam-tiny-vitt.safetensors"),
-        sha256: Some("5ad43a841b57cc798e2837e251c15aa9f602868a1780d195459383d117784cf7"),
-        hf_companion: None,
-    },
-    PresetSpec {
-        family: "sam",
-        slug: "sam-vit-b",
-        description: "SAM ViT-Base (higher accuracy, recommended with GPU)",
-        approx_size_mb: 375,
-        hf_repo: Some(("lmz", "candle-sam")),
-        hf_revision: Some(CANDLE_SAM_REVISION),
-        hf_filename: Some("sam_vit_b_01ec64.safetensors"),
-        sha256: Some("65d59ca840f1ea3b60d6b1efe298b125948cbd0a4ea7b9f08eba2201f70cd865"),
-        hf_companion: None,
-    },
-    PresetSpec {
-        family: "sam",
-        slug: "sam-vit-l",
-        description: "SAM ViT-Large (supply local Meta-format safetensors via --weights)",
-        approx_size_mb: 1249,
-        hf_repo: None,
-        hf_revision: None,
-        hf_filename: None,
-        sha256: None,
-        hf_companion: None,
-    },
-    PresetSpec {
-        family: "sam",
-        slug: "sam-vit-h",
-        description: "SAM ViT-Huge (supply local Meta-format safetensors via --weights)",
-        approx_size_mb: 2564,
-        hf_repo: None,
-        hf_revision: None,
-        hf_filename: None,
-        sha256: None,
-        hf_companion: None,
-    },
+    sam_preset(SamModel::MobileSam),
+    sam_preset(SamModel::SamVitB),
+    sam_preset(SamModel::SamVitL),
+    sam_preset(SamModel::SamVitH),
     PresetSpec {
         family: "dinov2",
         slug: "dinov2-small",
@@ -419,20 +394,26 @@ pub const fn all_presets() -> &'static [PresetSpec] {
     ALL_PRESETS
 }
 
-/// Looks up a named model preset by slug (case-insensitive, supporting common aliases).
+/// Looks up a named model preset by slug (case-insensitive, delegating to each family's parser).
 #[must_use]
 pub fn find_preset(slug: &str) -> Option<&'static PresetSpec> {
-    let normalized = slug.trim().to_ascii_lowercase();
+    let trimmed = slug.trim();
+    if let Ok(sam) = trimmed.parse::<SamModel>() {
+        return ALL_PRESETS.iter().find(|p| p.slug == sam.slug());
+    }
+    if let Ok(dino) = trimmed.parse::<crate::DinoV2Model>() {
+        return ALL_PRESETS.iter().find(|p| p.slug == dino.slug());
+    }
+    #[cfg(feature = "vision-text")]
+    if let Ok(zs) = trimmed.parse::<crate::ZeroShotModel>() {
+        return ALL_PRESETS.iter().find(|p| p.slug == zs.slug());
+    }
+    let normalized = trimmed.to_ascii_lowercase();
     let canonical = match normalized.as_str() {
-        "mobilesam" | "tiny" => "mobile-sam",
-        "vit-b" | "vit_b" | "base" => "sam-vit-b",
-        "vit-l" | "vit_l" | "large" => "sam-vit-l",
-        "vit-h" | "vit_h" | "huge" => "sam-vit-h",
-        "vits14" | "dino-small" => "dinov2-small",
-        "vitb14" | "dino-base" => "dinov2-base",
-        "vitl14" | "dino-large" => "dinov2-large",
         "segformer" | "segformer-b0" => "segformer-b0-ade",
+        #[cfg(not(feature = "vision-text"))]
         "clip" | "clip-vit-base-patch32" => "clip-vit-b-32",
+        #[cfg(not(feature = "vision-text"))]
         "siglip" | "siglip-base-patch16-224" => "siglip-base-224",
         other => other,
     };
