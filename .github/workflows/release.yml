@@ -6,7 +6,8 @@ name: Release
 #
 # When `python/` (`geoai-rs` on PyPI, environment `pypi`) and `js/` (`geoai-wasm` on npm,
 # environment `npm`) land in M3/M4, their publishing jobs will be added to this workflow under
-# the same trusted-publisher environments.
+# the same trusted-publisher environments. The PyPI sdist (.tar.gz) and wheel build jobs must
+# include and verify `LICENSE` inside both archives (matching terrio's release-build.yml).
 on:
   push:
     tags: ["v*"]
