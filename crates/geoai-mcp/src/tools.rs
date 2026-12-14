@@ -14,9 +14,12 @@ use geoai::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Metadata describing an available segmentation model preset.
+/// Metadata describing an available model preset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelStatus {
+    /// Model family (for example `"sam"`, `"dinov2"`, `"segformer"`, `"clip"`, `"siglip"`).
+    #[serde(default)]
+    pub family: String,
     /// Canonical model slug (for example `"mobile-sam"`).
     pub name: String,
     /// Human-readable description.
@@ -162,6 +165,7 @@ impl ModelProvider for CandleModelProvider {
                 let local_path =
                     geoai_candle::cached_preset_path(spec.slug).map(|p| p.display().to_string());
                 ModelStatus {
+                    family: spec.family.into(),
                     name: spec.slug.into(),
                     description: spec.description.into(),
                     approx_size_mb: spec.approx_size_mb,

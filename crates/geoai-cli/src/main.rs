@@ -682,6 +682,11 @@ fn cmd_segment(args: SegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (out, model_label, device_str) = match (&args.model.onnx_encoder, &args.model.onnx_decoder)
     {
         (Some(enc), Some(dec)) => {
+            if args.model.weights.is_some() {
+                return Err(
+                    "`--weights` cannot be combined with `--onnx-encoder`/`--onnx-decoder`".into(),
+                );
+            }
             #[cfg(feature = "ort")]
             {
                 let mut ort_sam =
@@ -756,6 +761,11 @@ fn cmd_auto_mask(args: AutoMaskArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (out, model_label, device_str) = match (&args.model.onnx_encoder, &args.model.onnx_decoder)
     {
         (Some(enc), Some(dec)) => {
+            if args.model.weights.is_some() {
+                return Err(
+                    "`--weights` cannot be combined with `--onnx-encoder`/`--onnx-decoder`".into(),
+                );
+            }
             #[cfg(feature = "ort")]
             {
                 let mut ort_sam =
@@ -1233,8 +1243,9 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Greedy cross-tile IoU deduplication (highest score wins) so overlapping tile seams do
-    // not emit duplicate boxes or masks in either vector or raster outputs.
+    // Greedy cross-tile box-IoU deduplication (highest score wins) ensures raster `.tif`
+    // outputs (`out.masks`) stay deduplicated 1-to-1 before `masks_to_layer` polygonizes
+    // and runs exact polygon deduplication on vector outputs.
     candidates.sort_by(|a, b| {
         b.mask
             .score()

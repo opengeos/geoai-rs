@@ -505,6 +505,7 @@ mod tests {
 
         fn list_models(&self) -> Vec<ModelStatus> {
             vec![ModelStatus {
+                family: "sam".into(),
                 name: "mobile-sam".into(),
                 description: "Mock MobileSAM".into(),
                 approx_size_mb: 40,
