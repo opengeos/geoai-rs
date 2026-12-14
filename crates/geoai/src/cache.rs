@@ -8,6 +8,8 @@ use geoai_core::{BandStretch, GeoTransform, PixelWindow};
 pub struct TileCacheKey {
     /// Raster path or URL.
     pub raster_path: String,
+    /// Optional local file identity `(byte_len, mtime_unix_nanos)` to invalidate stale entries on disk edits.
+    pub file_fingerprint: Option<(u64, u128)>,
     /// Model identifier (preset name, local weights path, and compute device).
     pub model_key: String,
     /// Resolved 1-based `[R, G, B]` band indices.
@@ -28,14 +30,30 @@ impl TileCacheKey {
         overview: Option<usize>,
         stretch: BandStretch,
     ) -> Self {
+        let raster_path = raster_path.into();
+        let file_fingerprint = local_file_fingerprint(&raster_path);
         Self {
-            raster_path: raster_path.into(),
+            raster_path,
+            file_fingerprint,
             model_key: model_key.into(),
             bands,
             overview,
             stretch_key: canonical_stretch_key(stretch),
         }
     }
+}
+
+fn local_file_fingerprint(path: &str) -> Option<(u64, u128)> {
+    if path.contains("://") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
 }
 
 fn canonical_stretch_key(stretch: BandStretch) -> String {
@@ -166,7 +184,7 @@ impl<E> TileEmbeddingCache<E> {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries,
-            entries: VecDeque::with_capacity(max_entries),
+            entries: VecDeque::with_capacity(max_entries.min(64)),
         }
     }
 
@@ -195,17 +213,23 @@ impl<E> TileEmbeddingCache<E> {
 
     /// Finds the most recently used cached tile matching `key` whose window contains
     /// all prompt pixel coordinates, promoting it to most-recently-used on hit.
+    ///
+    /// When `exact_window` is `Some(win)`, only a tile with the exact same `PixelWindow`
+    /// matches (used for window-dependent stretches so cached pixels are identical to a
+    /// fresh read).
     pub fn find_containing(
         &mut self,
         key: &TileCacheKey,
         level_pixels: &[(f64, f64)],
         level_w: usize,
         level_h: usize,
+        exact_window: Option<PixelWindow>,
     ) -> Option<&CachedTile<E>> {
-        let pos = self
-            .entries
-            .iter()
-            .rposition(|e| &e.key == key && e.tile.contains_all(level_pixels, level_w, level_h))?;
+        let pos = self.entries.iter().rposition(|e| {
+            &e.key == key
+                && exact_window.is_none_or(|w| e.tile.window == w)
+                && e.tile.contains_all(level_pixels, level_w, level_h)
+        })?;
         let entry = self.entries.remove(pos)?;
         self.entries.push_back(entry);
         self.entries.back().map(|e| &e.tile)
@@ -274,7 +298,7 @@ mod tests {
         // Promote k1 by hitting it.
         assert!(
             cache
-                .find_containing(&k1, &[(10.0, 10.0)], 64, 64)
+                .find_containing(&k1, &[(10.0, 10.0)], 64, 64, None)
                 .is_some()
         );
 
@@ -291,17 +315,17 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(
             cache
-                .find_containing(&k1, &[(10.0, 10.0)], 64, 64)
+                .find_containing(&k1, &[(10.0, 10.0)], 64, 64, None)
                 .is_some()
         );
         assert!(
             cache
-                .find_containing(&k2, &[(10.0, 10.0)], 64, 64)
+                .find_containing(&k2, &[(10.0, 10.0)], 64, 64, None)
                 .is_none()
         );
         assert!(
             cache
-                .find_containing(&k3, &[(10.0, 10.0)], 64, 64)
+                .find_containing(&k3, &[(10.0, 10.0)], 64, 64, None)
                 .is_some()
         );
     }

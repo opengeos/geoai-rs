@@ -284,6 +284,10 @@ pub fn segment_raster_cached<S: Segmenter>(
     }
 
     let (resolved_bands, resolved_stretch) = raster.resolved_bands_and_stretch(&read_cfg)?;
+    let stretch_is_window_dependent = matches!(
+        resolved_stretch,
+        geoai_core::BandStretch::MinMax | geoai_core::BandStretch::Percentile { .. }
+    );
     let cache_key = TileCacheKey::new(
         &req.raster_path,
         model_key,
@@ -298,32 +302,34 @@ pub fn segment_raster_cached<S: Segmenter>(
 
     for (cluster_idx, (window, cluster_prompts)) in clusters.into_iter().enumerate() {
         let level_pixels = prompt_level_pixels(&cluster_prompts, &level_gt)?;
+        let exact_window = stretch_is_window_dependent.then_some(window);
 
-        let (embeddings, tile_gt, valid) =
-            if let Some(hit) = cache.find_containing(&cache_key, &level_pixels, level_w, level_h) {
-                cache_hits += 1;
-                (
-                    Arc::clone(&hit.embeddings),
-                    hit.tile_gt,
-                    Arc::clone(&hit.valid),
-                )
-            } else {
-                cache_misses += 1;
-                let (tile, valid_vec) = raster.read_tile(window, &read_cfg)?;
-                let tile_gt = *tile.transform();
-                let valid: Arc<[bool]> = valid_vec.into();
-                let embeddings = Arc::new(segmenter.encode_tile(&tile)?);
-                cache.insert(
-                    cache_key.clone(),
-                    CachedTile {
-                        window,
-                        tile_gt,
-                        valid: Arc::clone(&valid),
-                        embeddings: Arc::clone(&embeddings),
-                    },
-                );
-                (embeddings, tile_gt, valid)
-            };
+        let (embeddings, tile_gt, valid) = if let Some(hit) =
+            cache.find_containing(&cache_key, &level_pixels, level_w, level_h, exact_window)
+        {
+            cache_hits += 1;
+            (
+                Arc::clone(&hit.embeddings),
+                hit.tile_gt,
+                Arc::clone(&hit.valid),
+            )
+        } else {
+            cache_misses += 1;
+            let (tile, valid_vec) = raster.read_tile(window, &read_cfg)?;
+            let tile_gt = *tile.transform();
+            let valid: Arc<[bool]> = valid_vec.into();
+            let embeddings = Arc::new(segmenter.encode_tile(&tile)?);
+            cache.insert(
+                cache_key.clone(),
+                CachedTile {
+                    window,
+                    tile_gt,
+                    valid: Arc::clone(&valid),
+                    embeddings: Arc::clone(&embeddings),
+                },
+            );
+            (embeddings, tile_gt, valid)
+        };
 
         let pixel_prompts: Vec<PixelPrompt> = cluster_prompts
             .iter()

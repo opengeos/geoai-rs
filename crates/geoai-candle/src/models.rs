@@ -172,6 +172,11 @@ fn hf_hub_cache_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(home).join("hub"));
     }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("huggingface").join("hub"));
+    }
     let home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(
         PathBuf::from(home_dir)

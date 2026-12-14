@@ -19,6 +19,11 @@ metal = ["candle", "geoai/metal", "geoai-candle?/metal"]
 accelerate = ["candle", "geoai/accelerate", "geoai-candle?/accelerate"]
 mkl = ["candle", "geoai/mkl", "geoai-candle?/mkl"]
 
+[[bin]]
+name = "geoai-mcp"
+path = "src/main.rs"
+required-features = ["candle"]
+
 [dependencies]
 geoai = { workspace = true, default-features = false }
 geoai-candle = { workspace = true, optional = true }

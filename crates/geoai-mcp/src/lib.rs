@@ -6,7 +6,10 @@
 
 mod tools;
 
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, Read, Write};
+#[cfg(feature = "candle")]
+use std::io::{BufReader, BufWriter};
+use std::path::PathBuf;
 
 use geoai::TileEmbeddingCache;
 use geoai::core::Segmenter;
@@ -37,12 +40,16 @@ const SERVER_INSTRUCTIONS: &str = "geoai-rs runs pure-Rust Segment Anything infe
 pub struct ServerConfig {
     /// Maximum number of encoded tile embeddings kept in the LRU cache (default `8`).
     pub tile_cache_capacity: usize,
+    /// Optional directory restricting where `segment_prompts` and `auto_mask_raster`
+    /// may write `output_path` files. When `None`, any path writable by the process is allowed.
+    pub output_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             tile_cache_capacity: 8,
+            output_dir: None,
         }
     }
 }
@@ -51,6 +58,7 @@ impl Default for ServerConfig {
 pub struct McpServer<P: ModelProvider> {
     provider: P,
     tile_cache: TileEmbeddingCache<<P::Segmenter as Segmenter>::Embeddings>,
+    output_dir: Option<PathBuf>,
 }
 
 impl<P: ModelProvider> McpServer<P> {
@@ -60,6 +68,7 @@ impl<P: ModelProvider> McpServer<P> {
         Self {
             provider,
             tile_cache: TileEmbeddingCache::new(config.tile_cache_capacity),
+            output_dir: config.output_dir,
         }
     }
 
@@ -217,6 +226,7 @@ impl<P: ModelProvider> McpServer<P> {
                     arguments,
                     &mut self.provider,
                     &mut self.tile_cache,
+                    self.output_dir.as_deref(),
                 ) {
                     Ok(payload) => {
                         let text = serde_json::to_string_pretty(&payload)
@@ -738,5 +748,60 @@ mod tests {
         .unwrap();
         assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
         assert_eq!(unknown["id"], 9);
+    }
+
+    #[test]
+    fn output_dir_restriction_blocks_writes_outside_sandbox() {
+        let dir = tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let tif_path = dir.path().join("scene.tif");
+        write_test_geotiff(&tif_path, 32, 32);
+
+        let mut server = McpServer::new(
+            MockProvider::new(),
+            ServerConfig {
+                tile_cache_capacity: 4,
+                output_dir: Some(allowed.clone()),
+            },
+        );
+
+        let outside = dir.path().join("escape.geojson");
+        let req_bad = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "segment_prompts",
+                "arguments": {
+                    "raster_path": tif_path.to_str().unwrap(),
+                    "points": [[500_016.0, 4_200_016.0]],
+                    "output_path": outside.to_str().unwrap()
+                }
+            }
+        });
+        let resp_bad: Value =
+            serde_json::from_str(&server.handle_line(&req_bad.to_string()).unwrap()).unwrap();
+        assert_eq!(resp_bad["result"]["isError"], true);
+        assert!(!outside.exists());
+
+        let inside = allowed.join("ok.geojson");
+        let req_ok = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "segment_prompts",
+                "arguments": {
+                    "raster_path": tif_path.to_str().unwrap(),
+                    "points": [[500_016.0, 4_200_016.0]],
+                    "output_path": inside.to_str().unwrap()
+                }
+            }
+        });
+        let resp_ok: Value =
+            serde_json::from_str(&server.handle_line(&req_ok.to_string()).unwrap()).unwrap();
+        assert_eq!(resp_ok["result"]["isError"], false);
+        assert!(inside.exists());
     }
 }

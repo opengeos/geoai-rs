@@ -14,8 +14,13 @@ Optional flags:
 
 - `--device auto|cpu|cuda|metal`: default compute device for model inference (default: `auto`).
 - `--cache-size <N>`: maximum number of encoded tile embeddings kept in the in-memory LRU cache (default: `8`).
+- `--output-dir <DIR>`: optional directory confining where `segment_prompts` and `auto_mask_raster` may write `output_path` files.
 
 A standalone `geoai-mcp` binary is also provided by the `geoai-mcp` crate.
+
+## Trust Model
+
+`geoai mcp` runs locally over stdio under the invoking user's permissions, matching local CLI tools like `terrio mcp`. When running with untrusted prompts or remote inputs, pass `--output-dir <DIR>` so output writes cannot escape a designated workspace folder.
 
 ## Client Configuration
 

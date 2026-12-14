@@ -1,3 +1,4 @@
+#[cfg(feature = "candle")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -144,20 +145,31 @@ impl ModelProvider for CandleModelProvider {
         let dev_str = device.unwrap_or(&self.default_device);
         let dev_pref: geoai_candle::DevicePreference =
             dev_str.parse().map_err(|e| format!("{e}"))?;
-        let weights_key = weights
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "hub".into());
+        let weights_key = match weights {
+            Some(p) => {
+                let fp = std::fs::metadata(p).ok().map(|m| {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    (m.len(), mtime)
+                });
+                format!("{}:{fp:?}", p.display())
+            }
+            None => "hub".into(),
+        };
         let key = format!("{}|{}|{}", sam_model.slug(), weights_key, dev_str);
 
-        if !self.loaded.contains_key(&key) {
-            let sam = match weights {
-                Some(path) => {
-                    geoai_candle::CandleSam::from_safetensors_file(sam_model, path, dev_pref)
-                }
-                None => geoai_candle::CandleSam::from_hub(sam_model, dev_pref),
+        if self.loaded.contains_key(&key) {
+            // Refresh LRU recency on hit.
+            if let Some(pos) = self.load_order.iter().position(|k| k == &key) {
+                let existing = self.load_order.remove(pos);
+                self.load_order.push(existing);
             }
-            .map_err(|e| format!("failed to load model {}: {e}", sam_model.slug()))?;
-
+        } else {
+            // Evict the least-recently-used model BEFORE loading a new one so peak
+            // memory does not exceed `max_loaded_models`.
             while self.loaded.len() >= self.max_loaded_models {
                 if let Some(evict) = self.load_order.first().cloned() {
                     self.load_order.remove(0);
@@ -166,6 +178,14 @@ impl ModelProvider for CandleModelProvider {
                     break;
                 }
             }
+            let sam = match weights {
+                Some(path) => {
+                    geoai_candle::CandleSam::from_safetensors_file(sam_model, path, dev_pref)
+                }
+                None => geoai_candle::CandleSam::from_hub(sam_model, dev_pref),
+            }
+            .map_err(|e| format!("failed to load model {}: {e}", sam_model.slug()))?;
+
             self.load_order.push(key.clone());
             self.loaded.insert(key.clone(), sam);
         }
@@ -442,7 +462,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "stability_score_thresh": {
                         "type": "number",
-                        "default": 0.92
+                        "default": 0.90
                     },
                     "box_nms_thresh": {
                         "type": "number",
@@ -451,7 +471,7 @@ pub fn tool_definitions() -> Value {
                     "min_mask_region_area": {
                         "type": "integer",
                         "minimum": 0,
-                        "default": 64
+                        "default": 100
                     },
                     "layer": {
                         "type": "string",
@@ -602,7 +622,7 @@ fn default_pred_iou_thresh() -> f32 {
 }
 
 fn default_stability_score_thresh() -> f32 {
-    0.92
+    0.90
 }
 
 fn default_box_nms_thresh() -> f32 {
@@ -610,7 +630,7 @@ fn default_box_nms_thresh() -> f32 {
 }
 
 fn default_min_mask_region_area() -> usize {
-    64
+    100
 }
 
 fn parse_stretch(raw: Option<&str>) -> std::result::Result<Option<BandStretch>, String> {
@@ -633,12 +653,36 @@ fn parse_crs(raw: Option<&str>) -> std::result::Result<Option<SpatialRef>, Strin
         .transpose()
 }
 
+fn validate_output_path(path: &str, allowed_dir: Option<&Path>) -> std::result::Result<(), String> {
+    let Some(base) = allowed_dir else {
+        return Ok(());
+    };
+    let canonical_base = base
+        .canonicalize()
+        .map_err(|e| format!("invalid configured output_dir `{}`: {e}", base.display()))?;
+    let target = Path::new(path);
+    let resolved_parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .map_err(|e| format!("output directory for `{path}` does not exist: {e}"))?;
+    if !resolved_parent.starts_with(&canonical_base) {
+        return Err(format!(
+            "output_path `{path}` is outside the configured output directory `{}`",
+            canonical_base.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Executes a single MCP tool call and returns a JSON payload string or an error message.
 pub(crate) fn dispatch_tool<P: ModelProvider>(
     name: &str,
     arguments: Value,
     provider: &mut P,
     tile_cache: &mut TileEmbeddingCache<<P::Segmenter as Segmenter>::Embeddings>,
+    allowed_output_dir: Option<&Path>,
 ) -> std::result::Result<Value, String> {
     match name {
         "list_models" => {
@@ -724,6 +768,10 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 );
             }
 
+            if let Some(ref out_path) = args.output_path {
+                validate_output_path(out_path, allowed_output_dir)?;
+            }
+
             let weights_path = args.weights.as_deref().map(PathBuf::from);
             let (model_key, segmenter) = provider.load_segmenter(
                 &args.model,
@@ -787,6 +835,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "auto_mask_raster" => {
             let args: AutoMaskRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid auto_mask_raster arguments: {e}"))?;
+            validate_output_path(&args.output_path, allowed_output_dir)?;
 
             let weights_path = args.weights.as_deref().map(PathBuf::from);
             let (_model_key, segmenter) = provider.load_segmenter(

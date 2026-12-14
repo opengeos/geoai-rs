@@ -242,6 +242,9 @@ struct McpArgs {
     /// Maximum number of encoded tile embeddings cached in memory.
     #[arg(long, default_value_t = 8)]
     cache_size: usize,
+    /// Optional directory confining where MCP tool calls may write output files.
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -394,8 +397,11 @@ fn cmd_models(args: ModelsArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // Validate the device flag up front so invalid values fail immediately at startup.
+    let _: DevicePreference = args.device.parse()?;
     let config = geoai_mcp::ServerConfig {
         tile_cache_capacity: args.cache_size,
+        output_dir: args.output_dir,
     };
     geoai_mcp::serve_stdio(&args.device, config)?;
     Ok(())
