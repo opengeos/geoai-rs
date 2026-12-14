@@ -70,3 +70,5 @@ result = seg.auto_mask(
 )
 print(result["feature_count"], result["tile_count"])
 ```
+
+Note that `Segmenter.segment()` includes `"geojson"` in the returned dict by default (`include_geojson=None` defaults to `True`), whereas `Segmenter.auto_mask()` omits inline `"geojson"` when `output_path` is provided to avoid duplicating large multi-tile outputs in memory (pass `include_geojson=True` to include it).

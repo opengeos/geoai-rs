@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use geoai::candle::{
@@ -118,6 +119,7 @@ struct SegmenterState {
 #[pyclass(name = "Segmenter")]
 struct PySegmenter {
     state: Arc<Mutex<SegmenterState>>,
+    cached_tile_count: Arc<AtomicUsize>,
     model_slug: String,
     model_key: String,
     device_label: String,
@@ -157,6 +159,7 @@ impl PySegmenter {
                 sam,
                 cache: TileEmbeddingCache::new(cache_size),
             })),
+            cached_tile_count: Arc::new(AtomicUsize::new(0)),
             model_slug: sam_model.slug().to_string(),
             model_key,
             device_label,
@@ -186,6 +189,7 @@ impl PySegmenter {
                 sam,
                 cache: TileEmbeddingCache::new(cache_size),
             })),
+            cached_tile_count: Arc::new(AtomicUsize::new(0)),
             model_slug: sam_model.slug().to_string(),
             model_key,
             device_label,
@@ -206,22 +210,23 @@ impl PySegmenter {
 
     /// Number of encoded tile embeddings currently resident in the LRU cache.
     #[getter]
-    fn cached_tiles(&self) -> PyResult<usize> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| py_err("segmenter state lock poisoned"))?;
-        Ok(guard.cache.len())
+    fn cached_tiles(&self) -> usize {
+        self.cached_tile_count.load(Ordering::Relaxed)
     }
 
     /// Clears all cached tile embeddings.
-    fn clear_cache(&self) -> PyResult<()> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| py_err("segmenter state lock poisoned"))?;
-        guard.cache.clear();
-        Ok(())
+    fn clear_cache(&self, py: Python<'_>) -> PyResult<()> {
+        let state = Arc::clone(&self.state);
+        let counter = Arc::clone(&self.cached_tile_count);
+        py.detach(move || -> Result<(), String> {
+            let mut guard = state
+                .lock()
+                .map_err(|_| "segmenter state lock poisoned".to_string())?;
+            guard.cache.clear();
+            counter.store(0, Ordering::Relaxed);
+            Ok(())
+        })
+        .map_err(py_err)
     }
 
     /// Runs prompted segmentation on a local GeoTIFF or remote COG, returning a JSON string.
@@ -303,6 +308,7 @@ impl PySegmenter {
         let layer_name = layer.to_string();
         let model_key = self.model_key.clone();
         let state = Arc::clone(&self.state);
+        let counter = Arc::clone(&self.cached_tile_count);
         let emit_geojson = include_geojson.unwrap_or(true);
 
         py.detach(move || -> Result<String, (bool, String)> {
@@ -358,6 +364,7 @@ impl PySegmenter {
             let cached = segment_raster_cached(sam, cache, &model_key, &req)
                 .map_err(|e| (false, e.to_string()))?;
             let cached_tiles = cache.len();
+            counter.store(cached_tiles, Ordering::Relaxed);
             drop(guard);
 
             let out = cached.output;
@@ -569,15 +576,17 @@ impl PySegmenter {
                     ..SegmentOptions::default()
                 };
 
-                // Match `geoai::pipeline::decode_prompt_cluster`: when multiple boxes are given
-                // without point prompts, decode each box independently so `best_only=True` keeps
-                // the best mask per box rather than dropping all other boxes.
+                // Match `geoai::pipeline::decode_prompt_cluster`: when two or more boxes are
+                // provided, decode each box independently (including any point prompts in each
+                // box's group) so `best_only=True` keeps the best mask per box.
                 let mut out = Vec::new();
-                if point_prompts.is_empty() && box_prompts.len() > 1 {
+                if box_prompts.len() > 1 {
                     for bx in &box_prompts {
+                        let mut group = point_prompts.clone();
+                        group.push(*bx);
                         let mut box_masks = guard
                             .sam
-                            .decode(&embeddings, std::slice::from_ref(bx), &opts)
+                            .decode(&embeddings, &group, &opts)
                             .map_err(|e| e.to_string())?;
                         if best_only && box_masks.len() > 1 {
                             box_masks.truncate(1);

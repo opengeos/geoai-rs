@@ -1,5 +1,4 @@
 import struct
-import zlib
 from pathlib import Path
 
 import pytest
@@ -11,7 +10,6 @@ def _write_minimal_geotiff(path: Path, width: int = 16, height: int = 16) -> Non
     """Write a minimal valid uncompressed 3-band 8-bit TIFF for offline testing."""
     pixels = bytes([((r + c) % 200 + 20) for r in range(height) for c in range(width) for _ in range(3)])
     # Standard little-endian classic TIFF header + single IFD (pixel interleaved RGB).
-    entries = []
     header_size = 8
     num_entries = 10
     ifd_offset = header_size
@@ -44,7 +42,6 @@ def _write_minimal_geotiff(path: Path, width: int = 16, height: int = 16) -> Non
     buf += struct.pack("<HHH", 8, 8, 8)
     buf += pixels
     path.write_bytes(bytes(buf))
-    assert zlib.crc32(buf) != 0
 
 
 def test_version_and_list_models() -> None:

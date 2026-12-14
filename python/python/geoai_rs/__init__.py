@@ -173,7 +173,12 @@ class Segmenter:
         dst_crs: str | None = None,
         include_geojson: bool | None = None,
     ) -> dict[str, Any]:
-        """Run tiled automatic mask generation over a raster or AOI."""
+        """Run tiled automatic mask generation over a raster or AOI.
+
+        Unlike :meth:`segment` (which embeds ``"geojson"`` by default), ``auto_mask`` omits
+        inline GeoJSON when ``output_path`` is set unless ``include_geojson=True`` is passed,
+        keeping large multi-tile responses compact.
+        """
         raw = self._inner.auto_mask_json(
             raster_path,
             output_path=output_path,
