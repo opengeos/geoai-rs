@@ -4,6 +4,7 @@ members = [
     "crates/geoai-core",
     "crates/geoai-candle",
     "crates/geoai",
+    "crates/geoai-mcp",
     "crates/geoai-cli",
 ]
 
@@ -20,6 +21,7 @@ authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 geoai-core = { path = "crates/geoai-core", version = "0.1.0" }
 geoai-candle = { path = "crates/geoai-candle", version = "0.1.0" }
 geoai = { path = "crates/geoai", version = "0.1.0" }
+geoai-mcp = { path = "crates/geoai-mcp", version = "0.1.0" }
 thiserror = "2"
 candle-core = "0.11"
 candle-nn = "0.11"

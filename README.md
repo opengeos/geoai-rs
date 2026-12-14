@@ -36,7 +36,8 @@ stack.
   default plus SAM ViT-B/L/H, with optional `cuda`, `metal`, `accelerate`, and
   `mkl` features).
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
-- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `info`, `models`).
+- `crates/geoai-mcp`: Model Context Protocol (MCP) stdio server with cached tile embeddings.
+- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `info`, `models`, `mcp`).
 
 ## Development
 

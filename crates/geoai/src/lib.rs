@@ -5,18 +5,21 @@
 //! [`geoai_core::Segmenter`] backend (such as `geoai-candle`), and exports
 //! georeferenced polygons or mask rasters.
 
+mod cache;
 mod error;
 mod pipeline;
 mod prompts;
 mod raster;
 mod vectorize;
 
+pub use cache::{CachedTile, TileCacheKey, TileEmbeddingCache};
 pub use error::{GeoAiError, Result};
 #[cfg(feature = "candle")]
 pub use geoai_candle as candle;
 pub use geoai_core as core;
 pub use pipeline::{
-    AutoMaskRequest, PipelineOutput, SegmentRequest, auto_mask_raster, segment_raster,
+    AutoMaskRequest, CachedSegmentOutput, PipelineOutput, SegmentRequest, auto_mask_raster,
+    segment_raster, segment_raster_cached,
 };
 pub use prompts::{load_prompts_from_vector, reproject_prompts};
 pub use raster::{GeoRaster, RasterInfo, RasterReadConfig};

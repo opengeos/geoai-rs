@@ -173,6 +173,15 @@ impl GeoRaster {
         })
     }
 
+    /// Resolves the canonical 1-based `[R, G, B]` bands and effective stretch for caching.
+    pub(crate) fn resolved_bands_and_stretch(
+        &self,
+        config: &RasterReadConfig,
+    ) -> Result<([usize; 3], BandStretch)> {
+        let (requested, _, _) = self.resolve_bands(config)?;
+        Ok((requested, self.effective_stretch(config)))
+    }
+
     /// Computes a consistent global [`BandStretch`] once across the raster (from
     /// the coarsest overview when available, or a centered sample window up to
     /// `1024 x 1024`) so multi-tile runs normalize overlapping tiles identically.

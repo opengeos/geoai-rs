@@ -13,6 +13,7 @@ nav = [
     { "Installation" = "installation.md" },
     { "Command Line" = "cli.md" },
     { "Rust Library" = "rust.md" },
+    { "MCP Server" = "mcp.md" },
   ] },
   { "Reference" = [
     { "Models & Candle" = "models.md" },
