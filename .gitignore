@@ -1,6 +1,11 @@
 /target/
 js/target/
 js/pkg/
+js/dist/
+js/LICENSE
+node_modules/
+plugins/*/target/
+plugins/*/dist/
 python/target/
 python/dist/
 python/.venv/

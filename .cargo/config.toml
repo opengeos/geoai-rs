@@ -1,0 +1,4 @@
+# Enable the JS WebCrypto backend for getrandom on wasm32-unknown-unknown
+# (required by Candle / rand / hashbrown dependencies in browser and Node WASM builds).
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]

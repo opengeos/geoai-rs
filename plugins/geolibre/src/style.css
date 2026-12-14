@@ -1,0 +1,64 @@
+.geoai-ctrl-toggle {
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.geoai-panel {
+  position: absolute;
+  top: 12px;
+  right: 52px;
+  width: 280px;
+  padding: 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.94);
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  z-index: 10;
+}
+
+.geoai-panel.is-hidden {
+  display: none;
+}
+
+.geoai-panel-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.geoai-mode {
+  background: #1e293b;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+.geoai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.geoai-actions button {
+  background: #0284c7;
+  color: #f8fafc;
+  border: none;
+  border-radius: 4px;
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.geoai-actions button:hover {
+  background: #0369a1;
+}
+
+.geoai-status {
+  color: #cbd5e1;
+  line-height: 1.4;
+}

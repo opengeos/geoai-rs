@@ -15,6 +15,7 @@ nav = [
     { "Rust Library" = "rust.md" },
     { "Python Library" = "python.md" },
     { "MCP Server" = "mcp.md" },
+    { "WebAssembly & Plugins" = "wasm.md" },
   ] },
   { "Reference" = [
     { "Models & Candle" = "models.md" },

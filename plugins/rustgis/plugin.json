@@ -1,0 +1,49 @@
+{
+  "id": "geoai-sam",
+  "name": "GeoAI Segment Anything",
+  "version": "0.1.0",
+  "description": "Interactive pure-Rust MobileSAM segmentation inside RustGIS (point and box prompts on raster tiles, outputting georeferenced GeoJSON polygon layers).",
+  "author": "Qiusheng Wu",
+  "homepage": "https://rust.opengeoai.org",
+  "license": "MIT",
+  "entry": "plugin.wasm",
+  "abi": 1,
+  "minRustgisVersion": "0.3.0",
+  "permissions": ["edit"],
+  "commands": [
+    {
+      "id": "model-status",
+      "label": "GeoAI\nStatus",
+      "help": "Report whether MobileSAM weights and a raster tile embedding are loaded in the plugin session.",
+      "icon": "info"
+    },
+    {
+      "id": "load-weights",
+      "label": "Load\nMobileSAM",
+      "help": "Load MobileSAM safetensors weights (base64-encoded bytes) into the WASM plugin session.",
+      "icon": "download",
+      "params": "{\"weights_base64\": string, \"model\"?: \"mobile-sam\"}"
+    },
+    {
+      "id": "encode-tile",
+      "label": "Encode\nTile",
+      "help": "Encode an RGB raster tile once and cache its image embeddings for interactive point/box prompts.",
+      "icon": "layers",
+      "params": "{\"width\": number, \"height\": number, \"rgb_base64\": string, \"geotransform\": [6 numbers]}"
+    },
+    {
+      "id": "segment-point",
+      "label": "Segment\nPoint",
+      "help": "Decode a mask at a map-space point (or current map view center) and add the polygon as a RustGIS layer.",
+      "icon": "magic",
+      "params": "{\"x\"?: number, \"y\"?: number, \"layer\"?: string, \"mask_threshold\"?: number, \"weights_base64\"?: string, \"model\"?: string, \"width\"?: number, \"height\"?: number, \"rgb_base64\"?: string, \"geotransform\"?: [6 numbers]}"
+    },
+    {
+      "id": "segment-box",
+      "label": "Segment\nBox",
+      "help": "Decode a mask from a map-space bounding box [x0, y0, x1, y1] and add the polygon as a RustGIS layer.",
+      "icon": "select",
+      "params": "{\"box\": [number, number, number, number], \"layer\"?: string, \"mask_threshold\"?: number, \"weights_base64\"?: string, \"model\"?: string, \"width\"?: number, \"height\"?: number, \"rgb_base64\"?: string, \"geotransform\"?: [6 numbers]}"
+    }
+  ]
+}
