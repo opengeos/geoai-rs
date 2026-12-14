@@ -7,7 +7,7 @@
 //! tile embeddings in `STATE` when a host keeps a persistent instance alive.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use geoai_candle::{CandleSam, DevicePreference, SamEmbeddings, SamModel};
 use geoai_core::{GeoTransform, ImageTile, Mask, PixelPrompt, Prompt, SegmentOptions, Segmenter};
@@ -377,7 +377,7 @@ fn trace_mask_rings(mask: &Mask) -> Vec<Vec<(usize, usize)>> {
     let Some(bbox) = mask.bbox() else {
         return Vec::new();
     };
-    let mut adj: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    let mut adj: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
     for r in bbox.row_min..bbox.row_max {
         for c in bbox.col_min..bbox.col_max {
             if !mask.get(c, r) {
@@ -399,7 +399,7 @@ fn trace_mask_rings(mask: &Mask) -> Vec<Vec<(usize, usize)>> {
     }
 
     let mut loops = Vec::new();
-    while let Some(&start) = adj.keys().min() {
+    while let Some(&start) = adj.keys().next() {
         let mut ring = Vec::new();
         let mut curr = start;
         loop {

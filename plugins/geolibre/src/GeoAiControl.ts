@@ -73,7 +73,7 @@ export class GeoAiControl implements MapLibreControlLike {
     this.weightsUrl =
       options.weightsUrl ??
       "https://huggingface.co/lmz/candle-sam/resolve/8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97/mobile_sam-tiny-vitt.safetensors";
-    this.backendUrl = options.backendUrl ?? "http://127.0.0.1:8787/segment";
+    this.backendUrl = options.backendUrl ?? "";
     this.collapsed = options.collapsed ?? true;
   }
 
@@ -318,6 +318,8 @@ export class GeoAiControl implements MapLibreControlLike {
       ];
 
       this.segmentSeq += 1;
+      this.points = [];
+      this.bgPoints = [];
       this.setStatus(`Encoding ${width}x${height} view in Web Worker...`);
       await this.client.setTile(rgb, width, height, gt, "EPSG:3857");
       this.setStatus("View encoded. Click on the map to segment objects.");
@@ -372,6 +374,9 @@ export class GeoAiControl implements MapLibreControlLike {
   }
 
   private async runBackendSegment(prompts: GeoAiPrompts): Promise<GeoAiFeatureCollection> {
+    if (!this.backendUrl) {
+      throw new Error("Configure backendUrl in GeoAiControlOptions before using backend mode.");
+    }
     const resp = await fetch(this.backendUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

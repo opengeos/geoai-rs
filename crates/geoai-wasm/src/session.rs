@@ -448,7 +448,17 @@ fn build_pixel_prompts(
     tile_gt: &GeoTransform,
     tile_crs: &SpatialRef,
 ) -> std::result::Result<Vec<PixelPrompt>, String> {
-    if input.prompt_space.eq_ignore_ascii_case("pixel") {
+    let space = input.prompt_space.to_ascii_lowercase();
+    if space != "map" && space != "pixel" {
+        return Err(format!(
+            "prompt_space must be \"map\" or \"pixel\", got `{}`",
+            input.prompt_space
+        ));
+    }
+    if space == "pixel" {
+        if input.prompt_crs.is_some() {
+            return Err("prompt_crs cannot be used when prompt_space is \"pixel\"".into());
+        }
         let mut out = Vec::new();
         for &[col, row] in &input.points {
             out.push(PixelPrompt::Point {

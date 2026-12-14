@@ -46,7 +46,7 @@ const geojson = await client.segment({
 `plugins/geolibre/` provides a MapLibre GL JS control following the `opengeos/geolibre-plugin-template` host API contract (`plugin.json` + `src/geolibre.ts`):
 
 - **In-browser mode (default)**: captures the visible MapLibre canvas as an RGB tile, runs MobileSAM inside the `geoai-wasm` Web Worker, renders live polygon previews, and exports GeoJSON.
-- **Local or remote backend mode**: forwards map-space prompts to a configured `geoai` HTTP endpoint for GPU-accelerated ViT-B/L/H models or large tiled COGs.
+- **Local or remote backend mode**: forwards map-space prompts to an external HTTP endpoint configured via `GeoAiControlOptions.backendUrl` (accepting a JSON body `{ points, bg_points, prompt_space, prompt_crs, dst_crs, best_only }` and returning a GeoJSON `FeatureCollection`) for GPU-accelerated ViT-B/L/H models or large tiled COGs.
 
 ## RustGIS WASM Plugin (`plugins/rustgis/`)
 
@@ -58,4 +58,4 @@ cargo test
 python3 scripts/package.py
 ```
 
-The packaged `.rgplugin` archive contains `plugin.json` and `plugin.wasm`, exposing `model-status`, `load-weights`, `encode-tile`, `segment-point`, and `segment-box` commands that add segmented GeoJSON layers directly to the RustGIS map via `host::add_layer`. For stateless ABI v1 hosts that create a fresh WASM instance per command, `segment-point` and `segment-box` accept `weights_base64`, `rgb_base64`, `width`, `height`, and `geotransform` directly in a single call.
+The packaged `.rgplugin` archive contains `plugin.json` and `plugin.wasm`, exposing `model-status`, `load-weights`, `encode-tile`, `segment-point`, and `segment-box` commands that add segmented GeoJSON layers directly to the RustGIS map via `host::add_layer` (emitting reduced feature properties `area_px`, `score`, and `stability_score` for the top-scoring mask). For stateless ABI v1 hosts that create a fresh WASM instance per command, `segment-point` and `segment-box` accept `weights_base64`, `rgb_base64`, `width`, `height`, and `geotransform` directly in a single call.
