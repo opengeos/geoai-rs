@@ -1,6 +1,6 @@
 # geoai-rs
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/geoai.svg)](https://crates.io/crates/geoai) [![docs.rs](https://docs.rs/geoai/badge.svg)](https://docs.rs/geoai) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Pure-Rust GeoAI inference: run Segment Anything and other models on
 georeferenced rasters and get georeferenced vectors back, with no Python,

@@ -1,5 +1,7 @@
 # geoai-rs
 
+[![crates.io](https://img.shields.io/crates/v/geoai.svg)](https://crates.io/crates/geoai) [![docs.rs](https://docs.rs/geoai/badge.svg)](https://docs.rs/geoai) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/opengeos/geoai-rs/blob/main/LICENSE)
+
 Pure-Rust GeoAI inference: run Segment Anything (MobileSAM and SAM ViT-B/L/H) on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs), and write georeferenced vectors (GeoPackage, GeoJSON, FlatGeobuf, GeoParquet) or mask rasters back in the source CRS, with no Python, PyTorch, or GDAL.
 
 geoai-rs builds on [terrio](https://github.com/opengeos/terrio) for pure-Rust geospatial I/O and [huggingface/candle](https://github.com/huggingface/candle) for pure-Rust tensor execution, bringing workflows from [segment-geospatial](https://github.com/opengeos/segment-geospatial) and [geoai](https://github.com/opengeos/geoai) to the opengeos Rust stack.
