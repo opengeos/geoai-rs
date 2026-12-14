@@ -79,17 +79,31 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
             .try_extract_tensor::<f32>()
             .map_err(OrtError::from)?;
 
-        if out_shape.len() != 4 {
+        if out_shape.len() != 4 || out_shape.iter().any(|&d| d < 0) {
             return Err(OrtError::InvalidOutput(format!(
-                "expected 4D segmentation logits [N, C, H, W], got {out_shape:?}"
+                "expected 4D non-negative segmentation logits [N, C, H, W], got {out_shape:?}"
             ))
             .into());
         }
         let num_classes = out_shape[1] as usize;
         let lh = out_shape[2] as usize;
         let lw = out_shape[3] as usize;
-        if num_classes == 0 || lh == 0 || lw == 0 {
-            return Err(OrtError::InvalidOutput("empty segmentation logits tensor".into()).into());
+        if num_classes == 0 || num_classes > usize::from(u16::MAX) || lh == 0 || lw == 0 {
+            return Err(OrtError::InvalidOutput(format!(
+                "invalid segmentation logits dimensions ({num_classes}, {lh}, {lw})"
+            ))
+            .into());
+        }
+        let expected_elems = num_classes
+            .checked_mul(lh)
+            .and_then(|n| n.checked_mul(lw))
+            .ok_or_else(|| OrtError::InvalidOutput("segmentation logits overflow".into()))?;
+        if logits.len() < expected_elems {
+            return Err(OrtError::InvalidOutput(format!(
+                "segmentation logits length {} smaller than expected {expected_elems}",
+                logits.len()
+            ))
+            .into());
         }
 
         let (class_ids, confidences) =
@@ -396,8 +410,20 @@ pub(crate) fn decode_detr_outputs(
             "expected [1, Q, C] logits and [1, Q, 4] boxes, got {l_shape:?} and {b_shape:?}"
         )));
     }
+    if l_shape[0] == 0 || b_shape[0] == 0 || l_shape[2] == 0 {
+        return Err(OrtError::InvalidOutput(format!(
+            "empty detector output shapes: {l_shape:?} and {b_shape:?}"
+        )));
+    }
     let num_queries = l_shape[1].min(b_shape[1]);
     let num_classes = l_shape[2];
+    if logits.len() < num_queries * num_classes || boxes.len() < num_queries * 4 {
+        return Err(OrtError::InvalidOutput(format!(
+            "detector buffers ({}, {}) too small for {num_queries} queries and {num_classes} classes",
+            logits.len(),
+            boxes.len()
+        )));
+    }
     let has_bg = metadata.has_background_class.unwrap_or(false);
     let names = metadata.class_names(num_classes);
 

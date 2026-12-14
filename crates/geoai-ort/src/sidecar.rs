@@ -257,6 +257,11 @@ impl GeoAiOnnxMetadata {
                 "percentile" => {
                     let p_low = norm.p_low.unwrap_or(2.0);
                     let p_high = norm.p_high.unwrap_or(98.0);
+                    if !(p_low.is_finite() && p_high.is_finite() && p_low < p_high) {
+                        return Err(OrtError::InvalidConfig(format!(
+                            "invalid percentile bounds p_low={p_low}, p_high={p_high}"
+                        )));
+                    }
                     apply_percentile(&mut chw, channels, hw, p_low, p_high, norm.nodata);
                 }
                 "both" => {
@@ -418,6 +423,12 @@ fn apply_minmax(
                 .filter(|v| v.is_finite() && nodata.is_none_or(|nd| (*v - nd).abs() > 1e-6))
                 .fold(f32::NEG_INFINITY, f32::max)
         });
+        if !lo.is_finite() || !hi.is_finite() {
+            for v in plane {
+                *v = 0.0;
+            }
+            continue;
+        }
         let span = (hi - lo).max(1e-6);
         for v in plane {
             *v = ((*v - lo) / span).clamp(0.0, 1.0);
@@ -452,6 +463,12 @@ fn apply_percentile(
             .min(valid.len() - 1);
         let lo = valid[lo_idx];
         let hi = valid[hi_idx];
+        if !lo.is_finite() || !hi.is_finite() {
+            for v in plane {
+                *v = 0.0;
+            }
+            continue;
+        }
         let span = (hi - lo).max(1e-6);
         for v in plane {
             *v = ((*v - lo) / span).clamp(0.0, 1.0);

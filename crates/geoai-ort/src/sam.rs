@@ -127,6 +127,9 @@ impl Segmenter for OrtSam {
 
     fn encode_tile(&mut self, tile: &ImageTile) -> geoai_core::Result<Self::Embeddings> {
         let input_size = self.config.input_size;
+        if input_size == 0 {
+            return Err(OrtError::InvalidConfig("SAM input_size must be non-zero".into()).into());
+        }
         let orig_w = tile.width();
         let orig_h = tile.height();
         let scale = input_size as f32 / orig_w.max(orig_h) as f32;
@@ -321,15 +324,26 @@ impl Segmenter for OrtSam {
         let (m_shape, m_data) = outputs[mask_name.as_str()]
             .try_extract_tensor::<f32>()
             .map_err(OrtError::from)?;
-        if m_shape.len() != 4 {
+        if m_shape.len() != 4 || m_shape.iter().any(|&d| d < 0) {
             return Err(OrtError::InvalidOutput(format!(
-                "expected 4D mask logits [B, M, H, W], got {m_shape:?}"
+                "expected 4D non-negative mask logits [B, M, H, W], got {m_shape:?}"
             ))
             .into());
         }
         let num_masks = m_shape[1] as usize;
         let mh = m_shape[2] as usize;
         let mw = m_shape[3] as usize;
+        let expected_elems = num_masks
+            .checked_mul(mh)
+            .and_then(|n| n.checked_mul(mw))
+            .ok_or_else(|| OrtError::InvalidOutput("mask logits dimensions overflow".into()))?;
+        if num_masks == 0 || mh == 0 || mw == 0 || m_data.len() < expected_elems {
+            return Err(OrtError::InvalidOutput(format!(
+                "invalid mask logits tensor shape {m_shape:?} for {} elements",
+                m_data.len()
+            ))
+            .into());
+        }
 
         let scores: Vec<f32> = if let Some(sname) = iou_name {
             let (_, s_data) = outputs[sname.as_str()]
