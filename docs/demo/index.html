@@ -320,6 +320,7 @@
         <canvas id="canvas" width="512" height="512"></canvas>
       </div>
       <div id="runStatus" class="footer-note">Zero server uploads: MobileSAM and GeoTIFF decoding run locally inside a Web Worker via <code>geoai-wasm</code>.</div>
+      <div class="footer-note">Sample aerial imagery attribution: Esri, Maxar, Earthstar Geographics, and the GIS User Community.</div>
     </section>
   </main>
 
@@ -490,6 +491,9 @@
         state.pending.clear();
         try { worker.terminate(); } catch {}
         state.worker = null;
+        state.modelReady = false;
+        state.tileEncoded = false;
+        updateButtons();
       };
       state.worker = worker;
       return worker;
@@ -943,8 +947,9 @@
       return outBuf;
     }
 
-    async function initModelFromBuffer(buffer) {
-      if (state.busy) return;
+    async function initModelFromBuffer(buffer, allowWhileBusy = false) {
+      if (state.busy && !allowWhileBusy) return;
+      const prevBusy = state.busy;
       state.busy = true;
       updateButtons();
       try {
@@ -956,7 +961,7 @@
       } catch (err) {
         setStatus(modelStatus, "Failed to load model: " + err.message, "err");
       } finally {
-        state.busy = false;
+        if (!prevBusy) state.busy = false;
         progressWrap.classList.remove("visible");
         updateButtons();
       }
@@ -1048,14 +1053,18 @@
     }
 
     loadModelBtn.addEventListener("click", async () => {
+      if (state.busy) return;
+      state.busy = true;
+      updateButtons();
       try {
-        loadModelBtn.disabled = true;
         const buf = await downloadWithProgress(MODEL_URL);
-        await initModelFromBuffer(buf);
+        await initModelFromBuffer(buf, true);
       } catch (err) {
         setStatus(modelStatus, "Download failed: " + err.message, "err");
         progressWrap.classList.remove("visible");
-        loadModelBtn.disabled = false;
+      } finally {
+        state.busy = false;
+        updateButtons();
       }
     });
 
