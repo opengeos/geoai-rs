@@ -62,6 +62,7 @@ pub struct CandleSam {
     image_encoder: ImageEncoder,
     prompt_encoder: SamPromptEncoder,
     mask_decoder: MaskDecoder,
+    dense_pe: Tensor,
     pixel_mean: Tensor,
     pixel_std: Tensor,
 }
@@ -156,6 +157,8 @@ impl CandleSam {
 
         let mask_decoder = MaskDecoder::new(PROMPT_EMBED_DIM, 3, 3, 256, vb.pp("mask_decoder"))?;
 
+        let dense_pe = prompt_encoder.get_dense_pe()?;
+
         let pixel_mean =
             Tensor::new(&[123.675f32, 116.28, 103.53], &device)?.reshape((1, 3, 1, 1))?;
         let pixel_std = Tensor::new(&[58.395f32, 57.12, 57.375], &device)?.reshape((1, 3, 1, 1))?;
@@ -166,6 +169,7 @@ impl CandleSam {
             image_encoder,
             prompt_encoder,
             mask_decoder,
+            dense_pe,
             pixel_mean,
             pixel_std,
         })
@@ -217,8 +221,6 @@ impl CandleSam {
         box_prompt: Option<[f32; 4]>,
         options: &SegmentOptions,
     ) -> Result<Vec<Mask>> {
-        let image_pe = self.prompt_encoder.get_dense_pe()?;
-
         let points_tensors = if points.is_empty() {
             None
         } else {
@@ -248,7 +250,7 @@ impl CandleSam {
 
         let (low_res_masks, iou_preds) = self.mask_decoder.forward(
             &embeddings.image_embeddings,
-            &image_pe,
+            &self.dense_pe,
             &sparse_pe,
             &dense_pe,
             options.multimask_output,
@@ -257,7 +259,8 @@ impl CandleSam {
         let num_masks = low_res_masks.dim(1)?;
         let ious = iou_preds.get(0)?.to_vec1::<f32>()?;
 
-        // Compute stability scores on low-res 256x256 logits (matches Meta SAM).
+        // Compute stability scores on the 256x256 decoder logits (matching
+        // candle-transformers' SAM implementation, 16x cheaper than full-res).
         let mut stabilities = Vec::with_capacity(num_masks);
         let low_res_flat = low_res_masks.get(0)?.to_device(&Device::Cpu)?;
         for m in 0..num_masks {
@@ -269,7 +272,8 @@ impl CandleSam {
             ));
         }
 
-        // Post-process masks: upsample to 1024x1024 -> crop unpadded region -> resize to original tile.
+        // Post-process masks on-device: upsample to 1024x1024 -> crop unpadded region ->
+        // resize to original tile -> threshold to u8 before transferring to host.
         let upsampled = low_res_masks
             .upsample_bilinear2d(IMAGE_SIZE, IMAGE_SIZE, false)?
             .i((
@@ -279,16 +283,18 @@ impl CandleSam {
                 ..embeddings.resized_width,
             ))?
             .upsample_bilinear2d(embeddings.original_height, embeddings.original_width, false)?
-            .get(0)?
+            .get(0)?;
+        let thresh =
+            Tensor::new(options.mask_threshold, &self.device)?.broadcast_as(upsampled.shape())?;
+        let binary_u8 = upsampled
+            .gt(&thresh)?
+            .to_dtype(DType::U8)?
             .to_device(&Device::Cpu)?;
 
         let mut masks = Vec::with_capacity(num_masks);
         for m in 0..num_masks {
-            let logits = upsampled.get(m)?.flatten_all()?.to_vec1::<f32>()?;
-            let data: Vec<bool> = logits
-                .into_iter()
-                .map(|v| v > options.mask_threshold)
-                .collect();
+            let raw = binary_u8.get(m)?.flatten_all()?.to_vec1::<u8>()?;
+            let data: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
             let mask = Mask::new(
                 embeddings.original_width,
                 embeddings.original_height,

@@ -24,4 +24,4 @@
 
 - Resizes each tile preserving aspect ratio so the longest side is `1024` pixels, normalizes with ImageNet mean/std, and pads bottom-right with zeros to `1024 x 1024`.
 - Scales point and box coordinates into the resized `1024` coordinate frame and encodes both points (foreground/background) and 3D `[B, 2, 256]` box corner prompts.
-- Computes SAM stability scores on the raw `256 x 256` logits before bilinearly upsampling and unpadding back to the tile's exact pixel grid.
+- Computes stability scores on the raw `256 x 256` decoder logits (matching `candle-transformers`) before bilinearly upsampling, unpadding, and thresholding back to the tile's exact pixel grid.

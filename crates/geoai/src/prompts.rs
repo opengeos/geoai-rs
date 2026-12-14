@@ -6,8 +6,8 @@ use crate::{GeoAiError, Result};
 
 /// Reprojects `prompts` from `prompt_crs` to `raster_crs`.
 ///
-/// Returns `prompts` unchanged if both spatial references are identical or
-/// unknown.
+/// Returns `prompts` unchanged when both spatial references match or when either
+/// CRS is unknown (for example an unreferenced local raster).
 ///
 /// # Errors
 ///
@@ -59,13 +59,19 @@ pub fn reproject_prompts(
 /// - Point and MultiPoint features become [`Prompt::Point`]. A feature with a
 ///   `foreground` or `label` attribute set to `false` or `0` becomes a
 ///   background prompt; all others are foreground prompts.
-/// - Polygon and MultiPolygon features become [`Prompt::Box`] using their
-///   bounding boxes.
+/// - Polygon and MultiPolygon features become foreground [`Prompt::Box`] prompts
+///   using their bounding boxes. Polygons labelled as background (`foreground =
+///   false` or `label = 0`) return [`GeoAiError::InvalidInput`], because SAM
+///   box prompts are always positive foreground prompts.
+/// - GeoJSON layers without an explicit CRS default to `EPSG:4326` per RFC 7946.
+///   Non-GeoJSON layers without a declared CRS require `fallback_crs` whenever
+///   `raster_crs` is known; otherwise [`GeoAiError::InvalidInput`] is returned.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read, contains no usable prompts, or
-/// CRS transformation fails.
+/// Returns an error if the file cannot be read, contains no usable prompts,
+/// contains a background-labelled polygon, lacks CRS metadata for a
+/// georeferenced raster, or CRS transformation fails.
 pub fn load_prompts_from_vector(
     path: &str,
     raster_crs: &SpatialRef,
@@ -73,6 +79,8 @@ pub fn load_prompts_from_vector(
 ) -> Result<Vec<Prompt>> {
     let ds = terrio::open_vector(path, &VectorOpenOptions::default())?;
     let mut all_prompts = Vec::new();
+    let is_geojson = path.to_ascii_lowercase().ends_with(".geojson")
+        || path.to_ascii_lowercase().ends_with(".json");
 
     for layer in &ds.layers {
         let layer_crs = SpatialRef::from_layer(layer);
@@ -80,15 +88,15 @@ pub fn load_prompts_from_vector(
             layer_crs
         } else if let Some(fb) = fallback_crs {
             fb.clone()
+        } else if is_geojson {
+            SpatialRef::from_epsg(4326)?
+        } else if raster_crs.is_unknown() {
+            raster_crs.clone()
         } else {
-            // GeoJSON defaults to EPSG:4326 per RFC 7946 when no CRS is declared.
-            if path.to_ascii_lowercase().ends_with(".geojson")
-                || path.to_ascii_lowercase().ends_with(".json")
-            {
-                SpatialRef::from_epsg(4326)?
-            } else {
-                raster_crs.clone()
-            }
+            return Err(GeoAiError::InvalidInput(format!(
+                "prompt layer '{}' in '{path}' has no declared CRS; supply --prompt-crs",
+                layer.name
+            )));
         };
 
         let fg_idx = layer
@@ -124,6 +132,12 @@ pub fn load_prompts_from_vector(
                     }
                 }
                 Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => {
+                    if !foreground {
+                        return Err(GeoAiError::InvalidInput(format!(
+                            "polygon feature {} in '{path}' is labelled as background, but SAM box prompts are foreground only",
+                            feature.fid
+                        )));
+                    }
                     if let Some(bbox) = geom.bbox() {
                         layer_prompts.push(Prompt::Box {
                             x0: bbox.min_x,
@@ -159,5 +173,61 @@ fn is_foreground_attr(val: &FieldValue) -> bool {
             "0" | "false" | "no" | "bg" | "background"
         ),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use terrio::{Feature, FieldDef, FieldType, GeometryType, Layer, VectorWriteOptions};
+
+    #[test]
+    fn background_polygon_prompt_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bg_box.geojson");
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "foreground": false },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]
+                }
+            }]
+        }"#;
+        std::fs::write(&path, geojson).unwrap();
+        let crs = SpatialRef::from_epsg(4326).unwrap();
+        let err = load_prompts_from_vector(path.to_str().unwrap(), &crs, None).unwrap_err();
+        assert!(matches!(err, GeoAiError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn non_geojson_without_crs_is_rejected_when_raster_has_crs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no_crs.gpkg");
+        let mut layer = Layer::new("pts").with_geom_type(GeometryType::Point);
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        let mut feat = Feature::new();
+        feat.fid = 1;
+        feat.geometry = Some(Geometry::point(10.0, 20.0));
+        feat.attributes = vec![FieldValue::Integer(1)];
+        layer.push(feat);
+        terrio::write_vector(
+            &[layer],
+            path.to_str().unwrap(),
+            &VectorWriteOptions::default(),
+        )
+        .unwrap();
+
+        let raster_crs = SpatialRef::from_epsg(32610).unwrap();
+        let err = load_prompts_from_vector(path.to_str().unwrap(), &raster_crs, None).unwrap_err();
+        assert!(matches!(err, GeoAiError::InvalidInput(_)));
+
+        // Supplying fallback_crs succeeds.
+        let prompts =
+            load_prompts_from_vector(path.to_str().unwrap(), &raster_crs, Some(&raster_crs))
+                .unwrap();
+        assert_eq!(prompts.len(), 1);
     }
 }

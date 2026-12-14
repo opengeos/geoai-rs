@@ -7,7 +7,8 @@ use terrio::{Layer, VectorWriteOptions};
 
 use crate::prompts::reproject_prompts;
 use crate::vectorize::{
-    VectorizeOptions, build_layer, deduplicate_polygons, extract_mask_polygons, write_masks_raster,
+    CroppedMask, VectorizeOptions, build_layer_and_masks, deduplicate_polygons,
+    extract_mask_polygons, write_masks_raster,
 };
 use crate::{GeoAiError, GeoRaster, RasterInfo, RasterReadConfig, Result};
 
@@ -28,7 +29,7 @@ pub struct SegmentRequest {
     pub vectorize: VectorizeOptions,
     /// Target window size in pixels read around the prompt(s) (default `1024`).
     pub tile_size: usize,
-    /// Keep only the highest-scoring mask (default `true`).
+    /// Keep only the highest-scoring mask per prompt group (default `true`).
     pub best_only: bool,
 }
 
@@ -90,8 +91,8 @@ impl AutoMaskRequest {
 pub struct PipelineOutput {
     /// Georeferenced vector polygon layer in the raster (or requested destination) CRS.
     pub layer: Layer,
-    /// Retained binary masks paired with their tile transforms (for optional raster export).
-    pub masks: Vec<(Mask, GeoTransform)>,
+    /// Deduplicated, bbox-cropped masks ordered 1-to-1 with `layer` (`mask_id = index + 1`).
+    pub masks: Vec<CroppedMask>,
     /// Number of tiles processed.
     pub tile_count: usize,
     /// Source raster metadata summary.
@@ -135,7 +136,8 @@ impl PipelineOutput {
             .map_err(|e| GeoAiError::InvalidInput(format!("invalid UTF-8 in GeoJSON output: {e}")))
     }
 
-    /// Writes the retained masks as an instance-ID GeoTIFF (`0` = background, `1..=N` = mask).
+    /// Writes the retained masks as an instance-ID GeoTIFF (`0` = background,
+    /// `1..=N` matching `mask_id` in [`PipelineOutput::layer`]).
     ///
     /// # Errors
     ///
@@ -169,13 +171,15 @@ impl PipelineOutput {
 
 /// Runs prompted segmentation on a georeferenced raster and returns georeferenced polygons.
 ///
-/// Reads only the window around the prompts lazily via `terrio`, normalizes bands to RGB,
-/// suppresses NoData pixels, and polygonizes masks in the source (or requested) CRS.
+/// Reads only the window(s) around the prompts lazily via `terrio`, normalizes
+/// bands to RGB, suppresses NoData pixels, and polygonizes masks in the source
+/// (or requested) CRS. Widely scattered multi-box prompts are clustered into
+/// `tile_size x tile_size` windows so large COGs are never read in full.
 ///
 /// # Errors
 ///
-/// Returns an error if the raster cannot be opened, prompts cannot be transformed or fall
-/// outside the raster, inference fails, or polygonization fails.
+/// Returns an error if the raster cannot be opened, prompts cannot be transformed or any
+/// prompt falls outside the raster, inference fails, or polygonization fails.
 pub fn segment_raster<S: Segmenter>(
     segmenter: &mut S,
     req: &SegmentRequest,
@@ -190,71 +194,79 @@ pub fn segment_raster<S: Segmenter>(
         None => req.prompts.clone(),
     };
 
-    let window = raster.window_for_prompts(&prompts, req.tile_size, req.read.overview)?;
-    let (tile, valid) = raster.read_tile(window, &req.read)?;
-    let tile_gt = *tile.transform();
+    let clusters = raster.windows_for_prompts(&prompts, req.tile_size, req.read.overview)?;
+    let tile_count = clusters.len();
 
-    let pixel_prompts: Vec<PixelPrompt> = prompts
-        .iter()
-        .map(|p| p.to_pixel(&tile_gt))
-        .collect::<geoai_core::Result<_>>()?;
+    let mut read_cfg = req.read.clone();
+    if tile_count > 1 {
+        read_cfg.stretch = Some(raster.resolve_global_stretch(&req.read)?);
+    }
 
-    let embeddings = segmenter.encode_tile(&tile)?;
+    let mut polys = Vec::new();
+    for (window, cluster_prompts) in clusters {
+        let (tile, valid) = raster.read_tile(window, &read_cfg)?;
+        let tile_gt = *tile.transform();
 
-    let point_prompts: Vec<PixelPrompt> = pixel_prompts
-        .iter()
-        .copied()
-        .filter(|p| matches!(p, PixelPrompt::Point { .. }))
-        .collect();
-    let box_prompts: Vec<PixelPrompt> = pixel_prompts
-        .iter()
-        .copied()
-        .filter(|p| matches!(p, PixelPrompt::Box { .. }))
-        .collect();
+        let pixel_prompts: Vec<PixelPrompt> = cluster_prompts
+            .iter()
+            .map(|p| p.to_pixel(&tile_gt))
+            .collect::<geoai_core::Result<_>>()?;
 
-    let masks = if box_prompts.len() > 1 {
-        let mut combined = Vec::with_capacity(box_prompts.len());
-        for b in box_prompts {
-            let mut group = point_prompts.clone();
-            group.push(b);
-            let mut decoded = segmenter.decode(&embeddings, &group, &req.segment)?;
+        let embeddings = segmenter.encode_tile(&tile)?;
+
+        let point_prompts: Vec<PixelPrompt> = pixel_prompts
+            .iter()
+            .copied()
+            .filter(|p| matches!(p, PixelPrompt::Point { .. }))
+            .collect();
+        let box_prompts: Vec<PixelPrompt> = pixel_prompts
+            .iter()
+            .copied()
+            .filter(|p| matches!(p, PixelPrompt::Box { .. }))
+            .collect();
+
+        let masks = if box_prompts.len() > 1 {
+            let mut combined = Vec::with_capacity(box_prompts.len());
+            for b in box_prompts {
+                let mut group = point_prompts.clone();
+                group.push(b);
+                let mut decoded = segmenter.decode(&embeddings, &group, &req.segment)?;
+                for mask in &mut decoded {
+                    mask.apply_valid_mask(&valid)?;
+                }
+                if req.best_only && decoded.len() > 1 {
+                    decoded.truncate(1);
+                }
+                combined.extend(decoded);
+            }
+            combined
+        } else {
+            let mut decoded = segmenter.decode(&embeddings, &pixel_prompts, &req.segment)?;
             for mask in &mut decoded {
                 mask.apply_valid_mask(&valid)?;
             }
             if req.best_only && decoded.len() > 1 {
                 decoded.truncate(1);
             }
-            combined.extend(decoded);
-        }
-        combined
-    } else {
-        let mut decoded = segmenter.decode(&embeddings, &pixel_prompts, &req.segment)?;
-        for mask in &mut decoded {
-            mask.apply_valid_mask(&valid)?;
-        }
-        if req.best_only && decoded.len() > 1 {
-            decoded.truncate(1);
-        }
-        decoded
-    };
+            decoded
+        };
 
-    let mut polys = Vec::new();
-    let mut mask_pairs = Vec::with_capacity(masks.len());
-    for mask in masks {
-        polys.extend(extract_mask_polygons(
-            &mask,
-            &tile_gt,
-            &raster_crs,
-            &req.vectorize,
-        )?);
-        mask_pairs.push((mask, tile_gt));
+        for mask in masks {
+            polys.extend(extract_mask_polygons(
+                &mask,
+                &tile_gt,
+                &raster_crs,
+                &req.vectorize,
+            )?);
+        }
     }
-    let layer = build_layer(polys, &raster_crs, &req.vectorize)?;
+
+    let (layer, masks) = build_layer_and_masks(polys, &raster_crs, &req.vectorize)?;
 
     Ok(PipelineOutput {
         layer,
-        masks: mask_pairs,
-        tile_count: 1,
+        masks,
+        tile_count,
         raster_info,
         level_size: (level_w, level_h),
         level_transform: level_gt,
@@ -264,6 +276,9 @@ pub fn segment_raster<S: Segmenter>(
 
 /// Runs tiled automatic mask generation over a whole raster (or optional AOI) and
 /// stitches/deduplicates polygons across overlapping tiles.
+///
+/// For multi-tile runs on non-8-bit rasters, resolves a single global band
+/// stretch up front so overlapping tiles normalize brightness consistently.
 ///
 /// # Errors
 ///
@@ -305,12 +320,17 @@ pub fn auto_mask_raster<S: Segmenter>(
         ));
     }
     let aoi = grid.aoi();
+    let overlap = req.tile_grid.overlap;
+
+    let mut read_cfg = req.read.clone();
+    if tile_count > 1 {
+        read_cfg.stretch = Some(raster.resolve_global_stretch(&req.read)?);
+    }
 
     let mut all_polys = Vec::new();
-    let mut all_masks = Vec::new();
 
     for window in windows {
-        let (tile, valid) = raster.read_tile(window, &req.read)?;
+        let (tile, valid) = raster.read_tile(window, &read_cfg)?;
         if !valid.iter().any(|&v| v) {
             continue;
         }
@@ -329,8 +349,10 @@ pub fn auto_mask_raster<S: Segmenter>(
             }
             if req.drop_border_margin > 0
                 && tile_count > 1
-                && mask.touches_border(
+                && should_drop_clipped_seam_mask(
+                    &mask,
                     req.drop_border_margin,
+                    overlap,
                     check_left,
                     check_top,
                     check_right,
@@ -341,16 +363,15 @@ pub fn auto_mask_raster<S: Segmenter>(
             }
             let extracted = extract_mask_polygons(&mask, &tile_gt, &raster_crs, &req.vectorize)?;
             all_polys.extend(extracted);
-            all_masks.push((mask, tile_gt));
         }
     }
 
     let deduped = deduplicate_polygons(all_polys, req.vectorize.cross_tile_iou_thresh);
-    let layer = build_layer(deduped, &raster_crs, &req.vectorize)?;
+    let (layer, masks) = build_layer_and_masks(deduped, &raster_crs, &req.vectorize)?;
 
     Ok(PipelineOutput {
         layer,
-        masks: all_masks,
+        masks,
         tile_count,
         raster_info,
         level_size: (level_w, level_h),
@@ -359,12 +380,38 @@ pub fn auto_mask_raster<S: Segmenter>(
     })
 }
 
+/// Drops a mask clipped at an internal tile seam only when its span perpendicular
+/// to that seam is narrower than `overlap`, meaning the neighboring tile covers
+/// the whole object unclipped. Objects wider than `overlap` are retained on both
+/// sides and resolved by cross-tile polygon deduplication so they are never lost.
+fn should_drop_clipped_seam_mask(
+    mask: &Mask,
+    margin: usize,
+    overlap: usize,
+    check_left: bool,
+    check_top: bool,
+    check_right: bool,
+    check_bottom: bool,
+) -> bool {
+    let Some(bbox) = mask.bbox() else {
+        return true;
+    };
+    let touches_x = (check_left && bbox.col_min <= margin)
+        || (check_right && bbox.col_max >= mask.width().saturating_sub(margin));
+    if touches_x && bbox.width() < overlap {
+        return true;
+    }
+    let touches_y = (check_top && bbox.row_min <= margin)
+        || (check_bottom && bbox.row_max >= mask.height().saturating_sub(margin));
+    touches_y && bbox.height() < overlap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use geoai_core::ImageTile;
     use terrio::raster::{DataType, Raster, RasterData};
-    use terrio::{RasterDataset, RasterWriteOptions, VectorOpenOptions};
+    use terrio::{FieldValue, RasterDataset, RasterWriteOptions, VectorOpenOptions};
 
     /// Deterministic mock segmenter that masks bright pixels (R >= 200) inside a
     /// local region around foreground prompts.
@@ -398,7 +445,6 @@ mod tests {
                     if rgb[idx * 3] < 200 {
                         return Ok(Vec::new());
                     }
-                    // Flood-fill bright pixels connected to the prompt.
                     let mut stack = vec![(pc as usize, pr as usize)];
                     data[idx] = true;
                     while let Some((c, r)) = stack.pop() {
@@ -441,21 +487,17 @@ mod tests {
         }
     }
 
-    fn write_synthetic_geotiff(path: &str) {
+    fn write_synthetic_geotiff(path: &str, squares: &[(usize, usize, usize, usize)]) {
         let cols = 64;
         let rows = 64;
         let mut buf = vec![20u8; cols * rows * 3];
-        // Draw two bright squares: [10..22, 10..22] and [38..52, 36..50].
         for band in 0..3 {
             let offset = band * cols * rows;
-            for r in 10..22 {
-                for c in 10..22 {
-                    buf[offset + r * cols + c] = 240;
-                }
-            }
-            for r in 36..50 {
-                for c in 38..52 {
-                    buf[offset + r * cols + c] = 240;
+            for &(c0, r0, c1, r1) in squares {
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        buf[offset + r * cols + c] = 240;
+                    }
                 }
             }
         }
@@ -485,9 +527,8 @@ mod tests {
         let tif = dir.path().join("scene.tif");
         let gpkg = dir.path().join("out.gpkg");
         let geojson = dir.path().join("out.geojson");
-        write_synthetic_geotiff(tif.to_str().unwrap());
+        write_synthetic_geotiff(tif.to_str().unwrap(), &[(10, 10, 22, 22), (38, 36, 52, 50)]);
 
-        // Point inside first bright square [10..22, 10..22] -> map (500_150, 4_199_850)
         let req = SegmentRequest::new(
             tif.to_str().unwrap(),
             vec![Prompt::Point {
@@ -510,7 +551,6 @@ mod tests {
         assert_eq!(reopened.layers[0].features.len(), 1);
         assert_eq!(reopened.layers[0].crs_epsg(), Some(32610));
 
-        // 12 x 12 pixels at 10m x 10m = 14,400 m^2.
         let bbox = reopened.layers[0].features[0]
             .geometry
             .as_ref()
@@ -524,11 +564,39 @@ mod tests {
     }
 
     #[test]
-    fn auto_mask_raster_tiles_and_deduplicates_two_objects() {
+    fn mixed_inside_and_outside_prompts_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("scene.tif");
+        write_synthetic_geotiff(tif.to_str().unwrap(), &[(10, 10, 22, 22)]);
+
+        let req = SegmentRequest::new(
+            tif.to_str().unwrap(),
+            vec![
+                Prompt::Point {
+                    x: 500_150.0,
+                    y: 4_199_850.0,
+                    foreground: true,
+                },
+                Prompt::Point {
+                    x: 999_999.0,
+                    y: 4_199_850.0,
+                    foreground: true,
+                },
+            ],
+        );
+        let mut seg = BrightBoxSegmenter;
+        assert!(matches!(
+            segment_raster(&mut seg, &req),
+            Err(GeoAiError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn auto_mask_raster_deduplicates_and_matches_mask_id_to_raster_values() {
         let dir = tempfile::tempdir().unwrap();
         let tif = dir.path().join("scene.tif");
         let mask_tif = dir.path().join("masks.tif");
-        write_synthetic_geotiff(tif.to_str().unwrap());
+        write_synthetic_geotiff(tif.to_str().unwrap(), &[(10, 10, 22, 22), (38, 36, 52, 50)]);
 
         let mut req = AutoMaskRequest::new(tif.to_str().unwrap());
         req.tile_grid = TileGridConfig {
@@ -546,10 +614,47 @@ mod tests {
         let out = auto_mask_raster(&mut seg, &req).unwrap();
         assert_eq!(out.tile_count, 4);
         assert_eq!(out.layer.features.len(), 2);
+        assert_eq!(out.masks.len(), 2);
 
         out.write_mask_raster(mask_tif.to_str().unwrap()).unwrap();
         let reopened = terrio::open_raster(mask_tif.to_str().unwrap()).unwrap();
-        assert_eq!(reopened.raster.cols, 64);
-        assert_eq!(reopened.raster.rows, 64);
+        let values = reopened.raster.band_to_vec_f64(0);
+        let mask_id_idx = out.layer.schema.field_index("mask_id").unwrap();
+        for feat in &out.layer.features {
+            let FieldValue::Integer(mask_id) = feat.attributes[mask_id_idx] else {
+                panic!("expected integer mask_id");
+            };
+            let bbox = feat.geometry.as_ref().unwrap().bbox().unwrap();
+            let cx = 0.5 * (bbox.min_x + bbox.max_x);
+            let cy = 0.5 * (bbox.min_y + bbox.max_y);
+            let (col, row) = out.level_transform.map_to_pixel(cx, cy).unwrap();
+            let px_val = values[row as usize * 64 + col as usize] as i64;
+            assert_eq!(px_val, mask_id);
+        }
+    }
+
+    #[test]
+    fn object_wider_than_overlap_crossing_seam_is_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("wide.tif");
+        // Single wide horizontal bar spanning cols [12..52] (width 40 > overlap 16)
+        // crossing the vertical tile seam between [0..40] and [24..64].
+        write_synthetic_geotiff(tif.to_str().unwrap(), &[(12, 20, 52, 32)]);
+
+        let mut req = AutoMaskRequest::new(tif.to_str().unwrap());
+        req.tile_grid = TileGridConfig {
+            tile_size: 40,
+            overlap: 16,
+        };
+        req.auto_mask = AutoMaskConfig {
+            points_per_side: 8,
+            min_mask_region_area: 20,
+            ..Default::default()
+        };
+        req.drop_border_margin = 2;
+
+        let mut seg = BrightBoxSegmenter;
+        let out = auto_mask_raster(&mut seg, &req).unwrap();
+        assert!(!out.layer.features.is_empty());
     }
 }

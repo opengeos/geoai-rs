@@ -1,5 +1,6 @@
 use geoai_core::{
-    BandStretch, GeoTransform, ImageTile, PixelPrompt, PixelWindow, Prompt, normalize_rgb_f32,
+    BandStretch, GeoTransform, ImageTile, PixelPrompt, PixelWindow, Prompt, compute_rgb_ranges,
+    normalize_rgb_f32,
 };
 use serde::Serialize;
 use terrio::crs::SpatialRef;
@@ -17,7 +18,7 @@ pub struct RasterInfo {
     pub height: usize,
     /// Number of bands.
     pub bands: usize,
-    /// Data type name (for example `"UInt8"` or `"UInt16"`).
+    /// Data type name (for example `"U8"` or `"U16"`).
     pub data_type: String,
     /// Human-readable CRS label.
     pub crs_label: String,
@@ -127,18 +128,10 @@ impl GeoRaster {
         Ok((ovr_w, ovr_h, gt))
     }
 
-    /// Reads `window` lazily and normalizes it into an 8-bit RGB [`ImageTile`]
-    /// along with a per-pixel validity mask (`false` on NoData / masked pixels).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when bands are out of range, the window is outside the
-    /// raster, or I/O fails.
-    pub fn read_tile(
-        &mut self,
-        window: PixelWindow,
+    fn resolve_bands(
+        &self,
         config: &RasterReadConfig,
-    ) -> Result<(ImageTile, Vec<bool>)> {
+    ) -> Result<([usize; 3], Vec<usize>, [usize; 3])> {
         let band_count = self.band_count();
         if band_count == 0 {
             return Err(GeoAiError::InvalidInput("raster has no bands".into()));
@@ -157,7 +150,6 @@ impl GeoRaster {
             }
         }
 
-        // Deduplicate band reads (e.g. grayscale [1, 1, 1] reads band 1 once).
         let mut unique_bands: Vec<usize> = Vec::with_capacity(3);
         let mut map_idx = [0usize; 3];
         for (slot, &b) in requested.iter().enumerate() {
@@ -168,6 +160,84 @@ impl GeoRaster {
                 unique_bands.push(b);
             }
         }
+        Ok((requested, unique_bands, map_idx))
+    }
+
+    fn effective_stretch(&self, config: &RasterReadConfig) -> BandStretch {
+        config.stretch.unwrap_or_else(|| {
+            if self.inner.data_type() == DataType::U8 {
+                BandStretch::PassThroughU8
+            } else {
+                BandStretch::default()
+            }
+        })
+    }
+
+    /// Computes a consistent global [`BandStretch`] once across the raster (from
+    /// the coarsest overview when available, or a centered sample window up to
+    /// `1024 x 1024`) so multi-tile runs normalize overlapping tiles identically.
+    ///
+    /// Returns fixed stretches (`PassThroughU8`, `FixedRange`, `FixedPerBand`)
+    /// immediately without reading pixels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if band selection is invalid or the sample read fails.
+    pub fn resolve_global_stretch(&mut self, config: &RasterReadConfig) -> Result<BandStretch> {
+        let stretch = self.effective_stretch(config);
+        match stretch {
+            BandStretch::PassThroughU8
+            | BandStretch::FixedRange { .. }
+            | BandStretch::FixedPerBand { .. } => Ok(stretch),
+            BandStretch::MinMax | BandStretch::Percentile { .. } => {
+                let (_, unique_bands, map_idx) = self.resolve_bands(config)?;
+                let overviews = self.inner.overviews();
+                let (sample_ovr, sample_win) = if !overviews.is_empty() {
+                    let coarsest = overviews.len() - 1;
+                    let (w, h) = overviews[coarsest];
+                    (Some(coarsest), Window::new(0, 0, w.min(1024), h.min(1024)))
+                } else {
+                    let (w, h, _) = self.level_geometry(config.overview)?;
+                    let sw = w.min(1024);
+                    let sh = h.min(1024);
+                    let col_off = (w - sw) / 2;
+                    let row_off = (h - sh) / 2;
+                    (config.overview, Window::new(col_off, row_off, sw, sh))
+                };
+                let opts = FloatReadOptions {
+                    bands: unique_bands,
+                    overview: sample_ovr,
+                    unscale: false,
+                };
+                let data = self.inner.read_window_f32(sample_win, &opts)?;
+                let n = sample_win.width * sample_win.height;
+                let band_slice = |idx: usize| &data[idx * n..(idx + 1) * n];
+                let ranges = compute_rgb_ranges(
+                    [
+                        band_slice(map_idx[0]),
+                        band_slice(map_idx[1]),
+                        band_slice(map_idx[2]),
+                    ],
+                    stretch,
+                )?;
+                Ok(BandStretch::FixedPerBand { ranges })
+            }
+        }
+    }
+
+    /// Reads `window` lazily and normalizes it into an 8-bit RGB [`ImageTile`]
+    /// along with a per-pixel validity mask (`false` on NoData / masked pixels).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when bands are out of range, the window is outside the
+    /// raster, or I/O fails.
+    pub fn read_tile(
+        &mut self,
+        window: PixelWindow,
+        config: &RasterReadConfig,
+    ) -> Result<(ImageTile, Vec<bool>)> {
+        let (_, unique_bands, map_idx) = self.resolve_bands(config)?;
 
         let opts = FloatReadOptions {
             bands: unique_bands,
@@ -179,14 +249,7 @@ impl GeoRaster {
         let n = window.width * window.height;
         let band_slice = |idx: usize| &data[idx * n..(idx + 1) * n];
 
-        let stretch = config.stretch.unwrap_or_else(|| {
-            if self.inner.data_type() == DataType::U8 {
-                BandStretch::PassThroughU8
-            } else {
-                BandStretch::default()
-            }
-        });
-
+        let stretch = self.effective_stretch(config);
         let (rgb, valid) = normalize_rgb_f32(
             [
                 band_slice(map_idx[0]),
@@ -204,14 +267,13 @@ impl GeoRaster {
         Ok((tile, valid))
     }
 
-    /// Computes a clamped [`PixelWindow`] of up to `tile_size x tile_size` pixels
-    /// centered around `prompts` (in the raster's CRS) so sparse prompt queries
-    /// only fetch the required tiles from a large COG.
+    /// Computes a clamped [`PixelWindow`] centered around `prompts` (in the
+    /// raster's CRS) so sparse prompt queries only fetch the required tiles.
     ///
     /// # Errors
     ///
-    /// Returns an error if `prompts` is empty, the geotransform is singular, or
-    /// the prompts fall completely outside the raster.
+    /// Returns an error if `prompts` is empty, `tile_size == 0`, the transform
+    /// is singular, or any prompt falls outside the raster bounds.
     pub fn window_for_prompts(
         &self,
         prompts: &[Prompt],
@@ -235,64 +297,129 @@ impl GeoRaster {
         let mut col_max = f64::NEG_INFINITY;
         let mut row_max = f64::NEG_INFINITY;
 
-        for prompt in prompts {
-            match prompt.to_pixel(&level_gt)? {
-                PixelPrompt::Point { col, row, .. } => {
-                    col_min = col_min.min(col);
-                    row_min = row_min.min(row);
-                    col_max = col_max.max(col);
-                    row_max = row_max.max(row);
+        for (idx, prompt) in prompts.iter().enumerate() {
+            let (p_c0, p_r0, p_c1, p_r1) =
+                validate_prompt_in_bounds(prompt, &level_gt, level_w, level_h, idx)?;
+            col_min = col_min.min(p_c0);
+            row_min = row_min.min(p_r0);
+            col_max = col_max.max(p_c1);
+            row_max = row_max.max(p_r1);
+        }
+
+        Ok(clamped_window_for_span(
+            col_min, row_min, col_max, row_max, tile_size, level_w, level_h,
+        ))
+    }
+
+    /// Groups prompts into one or more [`PixelWindow`] clusters of size up to
+    /// `tile_size x tile_size` (expanding only if an individual prompt box is
+    /// larger than `tile_size`) so widely scattered multi-box prompts do not
+    /// force reading the entire raster into a single tile.
+    ///
+    /// Point prompts (or a single box + points refining one object) always stay
+    /// in a single window. Independent box-only prompts that span wider than
+    /// `tile_size` are greedily clustered into local `tile_size x tile_size`
+    /// windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `prompts` is empty, `tile_size == 0`, or any prompt
+    /// lies outside the raster bounds.
+    pub fn windows_for_prompts(
+        &self,
+        prompts: &[Prompt],
+        tile_size: usize,
+        overview: Option<usize>,
+    ) -> Result<Vec<(PixelWindow, Vec<Prompt>)>> {
+        if prompts.is_empty() {
+            return Err(GeoAiError::InvalidInput(
+                "at least one prompt is required".into(),
+            ));
+        }
+        if tile_size == 0 {
+            return Err(GeoAiError::InvalidInput(
+                "tile_size must be non-zero".into(),
+            ));
+        }
+
+        let (level_w, level_h, level_gt) = self.level_geometry(overview)?;
+        let mut spans = Vec::with_capacity(prompts.len());
+        let mut all_c0 = f64::INFINITY;
+        let mut all_r0 = f64::INFINITY;
+        let mut all_c1 = f64::NEG_INFINITY;
+        let mut all_r1 = f64::NEG_INFINITY;
+        let mut any_point = false;
+
+        for (idx, prompt) in prompts.iter().enumerate() {
+            if matches!(prompt, Prompt::Point { .. }) {
+                any_point = true;
+            }
+            let span = validate_prompt_in_bounds(prompt, &level_gt, level_w, level_h, idx)?;
+            all_c0 = all_c0.min(span.0);
+            all_r0 = all_r0.min(span.1);
+            all_c1 = all_c1.max(span.2);
+            all_r1 = all_r1.max(span.3);
+            spans.push((*prompt, span));
+        }
+
+        let total_w = (all_c1 - all_c0).ceil();
+        let total_h = (all_r1 - all_r0).ceil();
+        let max_span = tile_size as f64;
+        if any_point || prompts.len() <= 1 || (total_w <= max_span && total_h <= max_span) {
+            let win = clamped_window_for_span(
+                all_c0, all_r0, all_c1, all_r1, tile_size, level_w, level_h,
+            );
+            return Ok(vec![(win, prompts.to_vec())]);
+        }
+
+        // Greedy spatial clustering of independent box prompts into <= tile_size clusters.
+        // Leave a small margin so boxes are not flush against the window edge.
+        let cluster_limit = (tile_size as f64 * 0.85).max(1.0);
+        struct Cluster {
+            c0: f64,
+            r0: f64,
+            c1: f64,
+            r1: f64,
+            prompts: Vec<Prompt>,
+        }
+        let mut clusters: Vec<Cluster> = Vec::new();
+        for (prompt, (c0, r0, c1, r1)) in spans {
+            let mut placed = false;
+            for cl in &mut clusters {
+                let nc0 = cl.c0.min(c0);
+                let nr0 = cl.r0.min(r0);
+                let nc1 = cl.c1.max(c1);
+                let nr1 = cl.r1.max(r1);
+                if (nc1 - nc0) <= cluster_limit && (nr1 - nr0) <= cluster_limit {
+                    cl.c0 = nc0;
+                    cl.r0 = nr0;
+                    cl.c1 = nc1;
+                    cl.r1 = nr1;
+                    cl.prompts.push(prompt);
+                    placed = true;
+                    break;
                 }
-                PixelPrompt::Box {
-                    col_min: c0,
-                    row_min: r0,
-                    col_max: c1,
-                    row_max: r1,
-                } => {
-                    col_min = col_min.min(c0);
-                    row_min = row_min.min(r0);
-                    col_max = col_max.max(c1);
-                    row_max = row_max.max(r1);
-                }
+            }
+            if !placed {
+                clusters.push(Cluster {
+                    c0,
+                    r0,
+                    c1,
+                    r1,
+                    prompts: vec![prompt],
+                });
             }
         }
 
-        if col_max < 0.0 || row_max < 0.0 || col_min >= level_w as f64 || row_min >= level_h as f64
-        {
-            return Err(GeoAiError::InvalidInput(format!(
-                "prompts fall outside raster pixel bounds ({level_w} x {level_h})"
-            )));
-        }
-
-        // Expand around prompt span with generous context up to at least tile_size,
-        // or larger if the prompt box itself exceeds tile_size.
-        let span_w = (col_max - col_min).ceil().max(1.0) as usize;
-        let span_h = (row_max - row_min).ceil().max(1.0) as usize;
-        let target_w = span_w
-            .saturating_add(tile_size / 2)
-            .max(tile_size)
-            .min(level_w);
-        let target_h = span_h
-            .saturating_add(tile_size / 2)
-            .max(tile_size)
-            .min(level_h);
-
-        let center_c = 0.5 * (col_min + col_max);
-        let center_r = 0.5 * (row_min + row_max);
-
-        let col_off = (center_c - target_w as f64 / 2.0)
-            .round()
-            .clamp(0.0, (level_w - target_w) as f64) as usize;
-        let row_off = (center_r - target_h as f64 / 2.0)
-            .round()
-            .clamp(0.0, (level_h - target_h) as f64) as usize;
-
-        Ok(PixelWindow {
-            col_off,
-            row_off,
-            width: target_w,
-            height: target_h,
-        })
+        Ok(clusters
+            .into_iter()
+            .map(|cl| {
+                let win = clamped_window_for_span(
+                    cl.c0, cl.r0, cl.c1, cl.r1, tile_size, level_w, level_h,
+                );
+                (win, cl.prompts)
+            })
+            .collect())
     }
 
     /// Converts a map-space bounding box `(min_x, min_y, max_x, max_y)` in the
@@ -309,16 +436,17 @@ impl GeoRaster {
     ) -> Result<PixelWindow> {
         let (level_w, level_h, level_gt) = self.level_geometry(overview)?;
         let (x0, y0, x1, y1) = bounds;
-        let prompt = Prompt::Box { x0, y0, x1, y1 };
-        let PixelPrompt::Box {
-            col_min,
-            row_min,
-            col_max,
-            row_max,
-        } = prompt.to_pixel(&level_gt)?
-        else {
-            unreachable!()
-        };
+        let mut col_min = f64::INFINITY;
+        let mut row_min = f64::INFINITY;
+        let mut col_max = f64::NEG_INFINITY;
+        let mut row_max = f64::NEG_INFINITY;
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let (c, r) = level_gt.map_to_pixel(x, y)?;
+            col_min = col_min.min(c);
+            row_min = row_min.min(r);
+            col_max = col_max.max(c);
+            row_max = row_max.max(r);
+        }
 
         let c0 = col_min.floor().clamp(0.0, level_w as f64) as usize;
         let r0 = row_min.floor().clamp(0.0, level_h as f64) as usize;
@@ -337,5 +465,82 @@ impl GeoRaster {
             width: c1 - c0,
             height: r1 - r0,
         })
+    }
+}
+
+fn validate_prompt_in_bounds(
+    prompt: &Prompt,
+    gt: &GeoTransform,
+    level_w: usize,
+    level_h: usize,
+    idx: usize,
+) -> Result<(f64, f64, f64, f64)> {
+    let w = level_w as f64;
+    let h = level_h as f64;
+    match prompt.to_pixel(gt)? {
+        PixelPrompt::Point { col, row, .. } => {
+            if col < 0.0 || row < 0.0 || col >= w || row >= h {
+                return Err(GeoAiError::InvalidInput(format!(
+                    "prompt {idx} falls outside raster pixel bounds ({level_w} x {level_h})"
+                )));
+            }
+            Ok((col, row, col, row))
+        }
+        PixelPrompt::Box {
+            col_min,
+            row_min,
+            col_max,
+            row_max,
+        } => {
+            if col_max < 0.0 || row_max < 0.0 || col_min >= w || row_min >= h {
+                return Err(GeoAiError::InvalidInput(format!(
+                    "box prompt {idx} falls outside raster pixel bounds ({level_w} x {level_h})"
+                )));
+            }
+            Ok((
+                col_min.clamp(0.0, w),
+                row_min.clamp(0.0, h),
+                col_max.clamp(0.0, w),
+                row_max.clamp(0.0, h),
+            ))
+        }
+    }
+}
+
+fn clamped_window_for_span(
+    col_min: f64,
+    row_min: f64,
+    col_max: f64,
+    row_max: f64,
+    tile_size: usize,
+    level_w: usize,
+    level_h: usize,
+) -> PixelWindow {
+    let span_w = (col_max - col_min).ceil().max(1.0) as usize;
+    let span_h = (row_max - row_min).ceil().max(1.0) as usize;
+    let target_w = span_w
+        .saturating_add(tile_size / 2)
+        .max(tile_size)
+        .min(level_w);
+    let target_h = span_h
+        .saturating_add(tile_size / 2)
+        .max(tile_size)
+        .min(level_h);
+
+    let center_c = 0.5 * (col_min + col_max);
+    let center_r = 0.5 * (row_min + row_max);
+
+    let col_off = (center_c - target_w as f64 / 2.0)
+        .round()
+        .clamp(0.0, (level_w - target_w) as f64) as usize;
+    let row_off = (center_r - target_h as f64 / 2.0)
+        .round()
+        .clamp(0.0, (level_h - target_h) as f64) as usize;
+
+    PixelWindow {
+        col_off,
+        row_off,
+        width: target_w,
+        height: target_h,
     }
 }

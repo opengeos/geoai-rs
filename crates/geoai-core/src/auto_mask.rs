@@ -75,11 +75,15 @@ pub fn build_point_grid(
 /// Greedy non-maximum suppression over masks sorted by descending score.
 ///
 /// Suppresses a lower-scoring mask when both its bounding-box IoU and pixel IoU
-/// (or box IoU alone when boxes match closely) exceed `iou_thresh`.
+/// meet or exceed `iou_thresh`.
 pub fn nms_masks(masks: Vec<Mask>, iou_thresh: f32) -> Vec<Mask> {
-    let mut indexed: Vec<(Mask, PixelBox)> = masks
+    let mut indexed: Vec<(Mask, PixelBox, usize)> = masks
         .into_iter()
-        .filter_map(|m| m.bbox().map(|b| (m, b)))
+        .filter_map(|m| {
+            let b = m.bbox()?;
+            let area = m.area();
+            Some((m, b, area))
+        })
         .collect();
     indexed.sort_by(|a, b| {
         b.0.score()
@@ -87,17 +91,19 @@ pub fn nms_masks(masks: Vec<Mask>, iou_thresh: f32) -> Vec<Mask> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut kept: Vec<(Mask, PixelBox)> = Vec::new();
-    for (candidate, cand_box) in indexed {
-        let duplicate = kept.iter().any(|(existing, ex_box)| {
+    let mut kept: Vec<(Mask, PixelBox, usize)> = Vec::new();
+    for (candidate, cand_box, cand_area) in indexed {
+        let duplicate = kept.iter().any(|(existing, ex_box, ex_area)| {
             let box_iou = cand_box.iou(ex_box);
-            box_iou >= iou_thresh && candidate.iou(existing) >= iou_thresh
+            box_iou >= iou_thresh
+                && candidate.iou_with_boxes(cand_box, cand_area, existing, *ex_box, *ex_area)
+                    >= iou_thresh
         });
         if !duplicate {
-            kept.push((candidate, cand_box));
+            kept.push((candidate, cand_box, cand_area));
         }
     }
-    kept.into_iter().map(|(m, _)| m).collect()
+    kept.into_iter().map(|(m, _, _)| m).collect()
 }
 
 /// Runs automatic mask generation over a single [`ImageTile`].

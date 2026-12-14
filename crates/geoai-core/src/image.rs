@@ -225,21 +225,62 @@ impl Mask {
         if self.width != other.width || self.height != other.height {
             return 0.0;
         }
+        let (Some(b1), Some(b2)) = (self.bbox(), other.bbox()) else {
+            return 0.0;
+        };
+        self.iou_with_boxes(b1, self.area(), other, b2, other.area())
+    }
+
+    /// Fast pixel-level intersection over union using precomputed bounding boxes
+    /// and pixel areas, scanning only the intersection of the two boxes.
+    pub fn iou_with_boxes(
+        &self,
+        self_box: PixelBox,
+        self_area: usize,
+        other: &Self,
+        other_box: PixelBox,
+        other_area: usize,
+    ) -> f32 {
+        if self.width != other.width || self.height != other.height {
+            return 0.0;
+        }
+        let c0 = self_box.col_min.max(other_box.col_min);
+        let r0 = self_box.row_min.max(other_box.row_min);
+        let c1 = self_box.col_max.min(other_box.col_max).min(self.width);
+        let r1 = self_box.row_max.min(other_box.row_max).min(self.height);
+        if c0 >= c1 || r0 >= r1 {
+            return 0.0;
+        }
         let mut inter = 0usize;
-        let mut union = 0usize;
-        for (&a, &b) in self.data.iter().zip(other.data.iter()) {
-            if a && b {
-                inter += 1;
-                union += 1;
-            } else if a || b {
-                union += 1;
+        for row in r0..r1 {
+            let row_off = row * self.width;
+            for col in c0..c1 {
+                let idx = row_off + col;
+                if self.data[idx] && other.data[idx] {
+                    inter += 1;
+                }
             }
         }
+        let union = self_area + other_area - inter;
         if union == 0 {
             0.0
         } else {
             inter as f32 / union as f32
         }
+    }
+
+    /// Extracts the mask cropped tightly to `bbox` in row-major order.
+    pub fn crop(&self, bbox: PixelBox) -> Vec<bool> {
+        let c1 = bbox.col_max.min(self.width);
+        let r1 = bbox.row_max.min(self.height);
+        let w = c1.saturating_sub(bbox.col_min);
+        let h = r1.saturating_sub(bbox.row_min);
+        let mut out = Vec::with_capacity(w * h);
+        for row in bbox.row_min..r1 {
+            let start = row * self.width + bbox.col_min;
+            out.extend_from_slice(&self.data[start..start + w]);
+        }
+        out
     }
 
     /// Clears mask pixels where `valid[i]` is `false` (for example raster NoData).

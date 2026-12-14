@@ -1,5 +1,5 @@
 use geo::{Area, BooleanOps, BoundingRect, Coord as GeoCoord, LineString, Polygon, Simplify};
-use geoai_core::{GeoTransform, Mask};
+use geoai_core::{GeoTransform, Mask, PixelBox};
 use terrio::crs::SpatialRef;
 use terrio::ops::polygonize::{PolygonizeOptions, polygonize};
 use terrio::ops::sieve::{SieveMask, SieveOptions, sieve};
@@ -44,13 +44,53 @@ impl Default for VectorizeOptions {
     }
 }
 
-/// A polygon extracted from one mask along with its model quality attributes.
+/// Compact bounding-box-cropped mask paired with the transform of its cropped origin.
+///
+/// Storing only the tight foreground bounding box instead of the full tile buffer
+/// keeps memory proportional to object area rather than `objects * tile_area`.
+#[derive(Debug, Clone)]
+pub struct CroppedMask {
+    /// Width of the cropped mask in pixels.
+    pub width: usize,
+    /// Height of the cropped mask in pixels.
+    pub height: usize,
+    /// Row-major foreground booleans of length `width * height`.
+    pub data: Vec<bool>,
+    /// Affine transform of pixel `(0, 0)` of this cropped mask.
+    pub transform: GeoTransform,
+}
+
+impl CroppedMask {
+    /// Crops `mask` to its tight bounding box, returning `None` when empty.
+    pub fn from_mask(mask: &Mask, tile_gt: &GeoTransform) -> Option<Self> {
+        let bbox = mask.bbox()?;
+        Some(Self::from_mask_box(mask, tile_gt, bbox))
+    }
+
+    fn from_mask_box(mask: &Mask, tile_gt: &GeoTransform, bbox: PixelBox) -> Self {
+        Self {
+            width: bbox.width(),
+            height: bbox.height(),
+            data: mask.crop(bbox),
+            transform: tile_gt.sub_transform(bbox.col_min, bbox.row_min),
+        }
+    }
+
+    /// Whether pixel `(col, row)` is foreground.
+    pub fn get(&self, col: usize, row: usize) -> bool {
+        col < self.width && row < self.height && self.data[row * self.width + col]
+    }
+}
+
+/// A polygon extracted from one mask along with its model quality attributes
+/// and its compact cropped pixel mask.
 #[derive(Debug, Clone)]
 pub(crate) struct ScoredPolygon {
     pub polygon: Polygon<f64>,
     pub score: f32,
     pub stability_score: Option<f32>,
     pub area_px: usize,
+    pub cropped_mask: CroppedMask,
 }
 
 /// Converts a single binary [`Mask`] into a georeferenced 1-band `UInt8`
@@ -94,9 +134,9 @@ pub(crate) fn extract_mask_polygons(
     crs: &SpatialRef,
     opts: &VectorizeOptions,
 ) -> Result<Vec<ScoredPolygon>> {
-    if mask.area() == 0 {
+    let Some(full_cropped) = CroppedMask::from_mask(mask, transform) else {
         return Ok(Vec::new());
-    }
+    };
 
     let mut ds = mask_to_raster_dataset(mask, transform, crs);
     if opts.sieve_threshold > 1 {
@@ -118,6 +158,7 @@ pub(crate) fn extract_mask_polygons(
         mask: None,
     };
     let raw_layer = polygonize(&ds, &poly_opts)?;
+    let px_area = transform.pixel_area();
 
     let mut out = Vec::new();
     for feat in raw_layer.features {
@@ -140,21 +181,76 @@ pub(crate) fn extract_mask_polygons(
             {
                 continue;
             }
+            let area_px = if px_area > 0.0 {
+                (area_map / px_area).round().max(1.0) as usize
+            } else {
+                mask.area()
+            };
+            // Crop mask to this polygon's own pixel bbox when the mask split into multiple blobs.
+            let cropped_mask = poly
+                .bounding_rect()
+                .and_then(|rect| polygon_pixel_box(rect, transform, mask.width(), mask.height()))
+                .map(|b| CroppedMask::from_mask_box(mask, transform, b))
+                .unwrap_or_else(|| full_cropped.clone());
             out.push(ScoredPolygon {
                 polygon: poly,
                 score: mask.score(),
                 stability_score: mask.stability_score(),
-                area_px: mask.area(),
+                area_px,
+                cropped_mask,
             });
         }
     }
     Ok(out)
 }
 
+fn polygon_pixel_box(
+    rect: geo::Rect<f64>,
+    transform: &GeoTransform,
+    width: usize,
+    height: usize,
+) -> Option<PixelBox> {
+    let min = rect.min();
+    let max = rect.max();
+    let mut c0 = f64::INFINITY;
+    let mut r0 = f64::INFINITY;
+    let mut c1 = f64::NEG_INFINITY;
+    let mut r1 = f64::NEG_INFINITY;
+    for (x, y) in [
+        (min.x, min.y),
+        (max.x, min.y),
+        (max.x, max.y),
+        (min.x, max.y),
+    ] {
+        let (c, r) = transform.map_to_pixel(x, y).ok()?;
+        c0 = c0.min(c);
+        r0 = r0.min(r);
+        c1 = c1.max(c);
+        r1 = r1.max(r);
+    }
+    let col_min = (c0.floor() as isize).clamp(0, width as isize) as usize;
+    let row_min = (r0.floor() as isize).clamp(0, height as isize) as usize;
+    let col_max = (c1.ceil() as isize).clamp(0, width as isize) as usize;
+    let row_max = (r1.ceil() as isize).clamp(0, height as isize) as usize;
+    if col_max > col_min && row_max > row_min {
+        Some(PixelBox {
+            col_min,
+            row_min,
+            col_max,
+            row_max,
+        })
+    } else {
+        None
+    }
+}
+
 /// Deduplicates polygons produced across overlapping tiles in map space.
 ///
 /// Sorts candidates by descending score and drops lower-scoring polygons whose
-/// overlap (`intersection_area / min(area_a, area_b)`) or IoU exceeds `iou_thresh`.
+/// IoU exceeds `iou_thresh`, or whose area is at least half the existing
+/// polygon's area while `>= 85%` contained within it (handling slightly clipped
+/// copies of the same object without suppressing smaller distinct objects inside
+/// a larger region).
 pub(crate) fn deduplicate_polygons(
     mut polys: Vec<ScoredPolygon>,
     iou_thresh: f64,
@@ -193,12 +289,18 @@ pub(crate) fn deduplicate_polygons(
                 0.0
             };
             let min_area = cand_area.min(*ex_area);
+            let max_area = cand_area.max(*ex_area);
+            let area_ratio = if max_area > 0.0 {
+                min_area / max_area
+            } else {
+                0.0
+            };
             let containment = if min_area > 0.0 {
                 inter_area / min_area
             } else {
                 0.0
             };
-            iou >= iou_thresh || containment >= 0.85
+            iou >= iou_thresh || (area_ratio >= 0.5 && containment >= 0.85)
         });
         if !duplicate {
             kept.push((cand, cand_rect, cand_area));
@@ -207,13 +309,14 @@ pub(crate) fn deduplicate_polygons(
     kept.into_iter().map(|(p, _, _)| p).collect()
 }
 
-/// Builds a georeferenced `terrio` [`Layer`] from extracted polygons, applying
-/// optional destination CRS reprojection.
-pub(crate) fn build_layer(
+/// Builds a georeferenced `terrio` [`Layer`] and matching ordered [`CroppedMask`]
+/// list from deduplicated polygons so vector `mask_id` (`1..=N`) matches the
+/// instance-ID GeoTIFF pixel values 1-to-1.
+pub(crate) fn build_layer_and_masks(
     polys: Vec<ScoredPolygon>,
     src_crs: &SpatialRef,
     opts: &VectorizeOptions,
-) -> Result<Layer> {
+) -> Result<(Layer, Vec<CroppedMask>)> {
     let mut layer = Layer::new(&opts.layer_name).with_geom_type(GeometryType::Polygon);
     if !src_crs.is_unknown() {
         src_crs.apply_to_layer(&mut layer);
@@ -224,6 +327,7 @@ pub(crate) fn build_layer(
     layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
 
+    let mut masks = Vec::with_capacity(polys.len());
     for (idx, item) in polys.into_iter().enumerate() {
         let area_map = item.polygon.unsigned_area();
         let geom = geo_polygon_to_terrio(&item.polygon);
@@ -241,6 +345,7 @@ pub(crate) fn build_layer(
             FieldValue::Float(area_map),
         ];
         layer.push(feat);
+        masks.push(item.cropped_mask);
     }
 
     if let Some(ref target_crs) = opts.dst_crs
@@ -251,7 +356,7 @@ pub(crate) fn build_layer(
         layer = terrio::vector::reproject_layer(&layer, target_crs)?;
     }
 
-    Ok(layer)
+    Ok((layer, masks))
 }
 
 /// Converts a slice of `(Mask, GeoTransform)` pairs directly into a georeferenced
@@ -270,17 +375,18 @@ pub fn masks_to_layer(
         polys.extend(extract_mask_polygons(mask, gt, crs, opts)?);
     }
     let polys = deduplicate_polygons(polys, opts.cross_tile_iou_thresh);
-    build_layer(polys, crs, opts)
+    let (layer, _) = build_layer_and_masks(polys, crs, opts)?;
+    Ok(layer)
 }
 
-/// Writes instance-ID masks (`0` = background, `1..=N` = mask ID) to a
+/// Writes instance-ID masks (`0` = background, `1..=N` = `mask_id`) to a
 /// georeferenced GeoTIFF aligned to the source raster grid.
 ///
 /// # Errors
 ///
 /// Returns an error if transforms cannot be inverted or writing fails.
 pub fn write_masks_raster(
-    masks: &[(Mask, GeoTransform)],
+    masks: &[CroppedMask],
     raster_width: usize,
     raster_height: usize,
     raster_gt: &GeoTransform,
@@ -288,20 +394,20 @@ pub fn write_masks_raster(
     path: &str,
 ) -> Result<()> {
     let mut buf = vec![0u32; raster_width * raster_height];
-    for (idx, (mask, tile_gt)) in masks.iter().enumerate() {
+    for (idx, mask) in masks.iter().enumerate() {
         let label = (idx + 1) as u32;
-        let (origin_x, origin_y) = tile_gt.pixel_to_map(0.0, 0.0);
+        let (origin_x, origin_y) = mask.transform.pixel_to_map(0.0, 0.0);
         let (col_off_f, row_off_f) = raster_gt.map_to_pixel(origin_x, origin_y)?;
         let col_off = col_off_f.round() as isize;
         let row_off = row_off_f.round() as isize;
 
-        for r in 0..mask.height() {
+        for r in 0..mask.height {
             let dst_r = row_off + r as isize;
             if dst_r < 0 || dst_r >= raster_height as isize {
                 continue;
             }
             let dst_row_start = dst_r as usize * raster_width;
-            for c in 0..mask.width() {
+            for c in 0..mask.width {
                 if !mask.get(c, r) {
                     continue;
                 }
@@ -409,5 +515,68 @@ fn geo_polygon_to_terrio(poly: &Polygon<f64>) -> Geometry {
     Geometry::Polygon {
         exterior,
         interiors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geo::polygon;
+
+    fn dummy_cropped() -> CroppedMask {
+        CroppedMask {
+            width: 1,
+            height: 1,
+            data: vec![true],
+            transform: GeoTransform::north_up(0.0, 1.0, 1.0, 1.0),
+        }
+    }
+
+    #[test]
+    fn dedup_preserves_small_object_inside_large_region() {
+        let large = ScoredPolygon {
+            polygon: polygon![
+                (x: 0.0, y: 0.0), (x: 100.0, y: 0.0), (x: 100.0, y: 100.0), (x: 0.0, y: 100.0), (x: 0.0, y: 0.0)
+            ],
+            score: 0.95,
+            stability_score: Some(0.95),
+            area_px: 10_000,
+            cropped_mask: dummy_cropped(),
+        };
+        let small_inside = ScoredPolygon {
+            polygon: polygon![
+                (x: 40.0, y: 40.0), (x: 50.0, y: 40.0), (x: 50.0, y: 50.0), (x: 40.0, y: 50.0), (x: 40.0, y: 40.0)
+            ],
+            score: 0.90,
+            stability_score: Some(0.95),
+            area_px: 100,
+            cropped_mask: dummy_cropped(),
+        };
+        let kept = deduplicate_polygons(vec![large, small_inside], 0.5);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn multi_component_mask_sets_per_polygon_area_px() {
+        let gt = GeoTransform::north_up(0.0, 10.0, 1.0, 1.0);
+        let crs = SpatialRef::from_epsg(32610).unwrap();
+        let mut data = vec![false; 10 * 10];
+        // Blob A: 2x2 = 4 px
+        for r in 1..3 {
+            for c in 1..3 {
+                data[r * 10 + c] = true;
+            }
+        }
+        // Blob B: 3x3 = 9 px
+        for r in 5..8 {
+            for c in 5..8 {
+                data[r * 10 + c] = true;
+            }
+        }
+        let mask = Mask::new(10, 10, data, 0.95).unwrap();
+        let polys = extract_mask_polygons(&mask, &gt, &crs, &VectorizeOptions::default()).unwrap();
+        let mut areas: Vec<usize> = polys.iter().map(|p| p.area_px).collect();
+        areas.sort_unstable();
+        assert_eq!(areas, vec![4, 9]);
     }
 }

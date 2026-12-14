@@ -13,7 +13,7 @@ authors.workspace = true
 
 [features]
 default = ["hub"]
-hub = ["dep:hf-hub"]
+hub = ["dep:hf-hub", "dep:sha2"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
@@ -27,3 +27,4 @@ candle-transformers.workspace = true
 safetensors.workspace = true
 thiserror.workspace = true
 hf-hub = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }

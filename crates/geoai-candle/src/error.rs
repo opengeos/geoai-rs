@@ -17,6 +17,13 @@ pub enum CandleError {
     /// Requested model cannot be downloaded automatically without a local weights file.
     #[error("no default hub weights for {model}; supply a local safetensors file with --weights")]
     NoHubWeights { model: String },
+    /// Downloaded weights did not match the expected SHA-256 digest.
+    #[error("checksum mismatch for {model}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        model: String,
+        expected: String,
+        actual: String,
+    },
     /// Invalid prompt or inference argument.
     #[error("invalid prompt: {0}")]
     InvalidPrompt(String),

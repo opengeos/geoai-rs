@@ -21,4 +21,6 @@ pub use pipeline::{
 pub use prompts::{load_prompts_from_vector, reproject_prompts};
 pub use raster::{GeoRaster, RasterInfo, RasterReadConfig};
 pub use terrio::crs::SpatialRef;
-pub use vectorize::{VectorizeOptions, mask_to_raster_dataset, masks_to_layer, write_masks_raster};
+pub use vectorize::{
+    CroppedMask, VectorizeOptions, mask_to_raster_dataset, masks_to_layer, write_masks_raster,
+};

@@ -1768,6 +1768,7 @@ dependencies = [
  "geoai-core",
  "hf-hub",
  "safetensors",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 

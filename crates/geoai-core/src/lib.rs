@@ -18,7 +18,7 @@ mod transform;
 pub use auto_mask::{AutoMaskConfig, auto_mask_tile, build_point_grid, nms_masks};
 pub use error::{Error, Result};
 pub use image::{ImageTile, Mask, PixelBox};
-pub use normalize::{BandStretch, normalize_rgb_f32};
+pub use normalize::{BandStretch, compute_rgb_ranges, normalize_rgb_f32};
 pub use prompt::{PixelPrompt, Prompt};
 pub use segmenter::{SegmentOptions, Segmenter};
 pub use tile_grid::{PixelWindow, TileGrid, TileGridConfig};
