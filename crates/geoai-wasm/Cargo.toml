@@ -24,5 +24,5 @@ serde_json.workspace = true
 terrio = { version = "0.13", default-features = false, features = ["geotiff"] }
 wasm-bindgen = "0.2"
 
-[package.metadata.wasm-pack.profile.wasm-release]
+[package.metadata.wasm-pack.profile.custom]
 wasm-opt = ["-Oz"]
