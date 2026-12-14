@@ -52,14 +52,62 @@ def test_version_and_list_models() -> None:
     assert "sam-vit-b" in names
 
 
-def test_inspect_raster(tmp_path: Path) -> None:
+def test_inspect_raster_accepts_pathlib_path(tmp_path: Path) -> None:
     tif = tmp_path / "sample.tif"
     _write_minimal_geotiff(tif, width=32, height=24)
-    info = geoai_rs.inspect_raster(str(tif), tile_size=16, overlap=4)
+    info = geoai_rs.inspect_raster(tif, tile_size=16, overlap=4)
     assert info["raster"]["width"] == 32
     assert info["raster"]["height"] == 24
     assert info["raster"]["bands"] == 3
     assert info["tile_plan"]["tile_count"] >= 4
+
+
+def test_typing_markers_present() -> None:
+    pkg_dir = Path(geoai_rs.__file__).resolve().parent
+    assert (pkg_dir / "py.typed").is_file()
+    assert (pkg_dir / "_geoai.pyi").is_file()
+
+
+def test_to_geodataframe_handles_feature_collection_and_result_dict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    captured: dict[str, object] = {}
+
+    class _FakeGeoDataFrame:
+        @classmethod
+        def from_features(cls, features: list[object], crs: str | None = None) -> dict[str, object]:
+            captured["features"] = features
+            captured["crs"] = crs
+            return {"count": len(features), "crs": crs}
+
+    fake_gpd = types.SimpleNamespace(GeoDataFrame=_FakeGeoDataFrame)
+    monkeypatch.setitem(sys.modules, "geopandas", fake_gpd)
+
+    fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+                },
+                "properties": {"score": 0.95},
+            }
+        ],
+    }
+    res = geoai_rs.to_geodataframe({"geojson": fc, "crs": "EPSG:4326"})
+    assert res == {"count": 1, "crs": "EPSG:4326"}
+    assert captured["crs"] == "EPSG:4326"
+
+    res_fc = geoai_rs.to_geodataframe(fc, crs="EPSG:3857")
+    assert res_fc == {"count": 1, "crs": "EPSG:3857"}
+
+    with pytest.raises(ValueError, match="FeatureCollection"):
+        geoai_rs.to_geodataframe({"feature_count": 1})
 
 
 def test_invalid_model_name_raises_value_error() -> None:

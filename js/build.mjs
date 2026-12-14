@@ -23,7 +23,7 @@ const args = [
   "geoai_wasm",
 ];
 if (profile === "dev") {
-  args.push("--dev");
+  args.push("--profile", "wasm-dev");
 } else {
   args.push("--profile", profile);
 }

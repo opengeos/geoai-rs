@@ -5,6 +5,7 @@
 //! (semantic segmentation), and [`CandleClip`] / [`CandleSigLip`] (zero-shot
 //! classification and text-guided ranking) using `huggingface/candle`.
 
+#[cfg(feature = "vision-text")]
 mod clip;
 mod device;
 mod dinov2;
@@ -14,6 +15,7 @@ mod prompt_encoder;
 mod sam;
 mod segformer;
 
+#[cfg(feature = "vision-text")]
 pub use clip::{CandleClip, CandleSigLip, ZeroShotModel};
 pub use device::{DevicePreference, resolve_device};
 pub use dinov2::{CandleDinoV2, DinoV2Model};

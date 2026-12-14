@@ -18,11 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, features: "" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, features: "" }
+          - { os: macos-latest, target: x86_64-apple-darwin, features: "" }
+          - { os: macos-latest, target: aarch64-apple-darwin, features: "--features accelerate" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, features: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,10 +31,13 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.platform.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cli-${{ matrix.platform.target }}
       - name: Build
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked -p geoai-cli --target ${{ matrix.platform.target }}
+        run: cargo build --release --locked -p geoai-cli ${{ matrix.platform.features }} --target ${{ matrix.platform.target }}
       - name: Check the binary runs
         if: matrix.platform.target != 'x86_64-apple-darwin'
         shell: bash
@@ -72,10 +75,10 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: auto }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: auto }
-          - { os: macos-latest, target: aarch64-apple-darwin, manylinux: "off" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, manylinux: "off" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: auto, features: "", test: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: auto, features: "", test: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, manylinux: "off", features: "--features accelerate", test: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, manylinux: "off", features: "", test: true }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,15 +86,25 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.platform.manylinux == 'off'
+        with:
+          key: wheel-${{ matrix.platform.target }}
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: python
           target: ${{ matrix.platform.target }}
-          args: --profile wheel --out dist
+          args: --profile wheel ${{ matrix.platform.features }} --out dist
           manylinux: ${{ matrix.platform.manylinux }}
       - name: Verify LICENSE is present in wheel
         shell: bash
         run: python .github/scripts/check-license-files.py python/dist/*.whl
+      - name: Smoke test built wheel
+        if: matrix.platform.test
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall pytest python/dist/*.whl
+          python -m pytest -q python/tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.platform.target }}
@@ -130,6 +143,9 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: wasm-npm
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
           tool: wasm-pack@0.15.1
