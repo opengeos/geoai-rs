@@ -8,6 +8,7 @@ from the sdist) and at the archive root ``LICENSE`` (where PyPI looks for Licens
 """
 
 import glob
+import os
 import sys
 import tarfile
 import zipfile
@@ -18,7 +19,7 @@ NAMES = ("LICENSE",)
 def expand_args(args: list[str]) -> list[str]:
     paths: list[str] = []
     for arg in args:
-        if any(ch in arg for ch in "*?["):
+        if not os.path.exists(arg) and any(ch in arg for ch in "*?["):
             matched = sorted(glob.glob(arg))
             if not matched:
                 print(f"no files matched pattern: {arg}", file=sys.stderr)
