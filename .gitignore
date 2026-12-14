@@ -10,6 +10,7 @@ site/
 dist/
 __pycache__/
 .DS_Store
+private/
 
 # Model weights are downloaded on first use, never committed
 *.onnx

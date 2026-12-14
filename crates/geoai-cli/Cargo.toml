@@ -1,0 +1,34 @@
+[package]
+name = "geoai-cli"
+description = "Command-line interface for pure-Rust GeoAI inference"
+readme = "../../README.md"
+keywords = ["gis", "geoai", "segment-anything", "cli", "remote-sensing"]
+categories = ["command-line-utilities", "science::geo"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "geoai"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["geoai/cuda"]
+metal = ["geoai/metal"]
+accelerate = ["geoai/accelerate"]
+mkl = ["geoai/mkl"]
+
+[dependencies]
+geoai.workspace = true
+geoai-core.workspace = true
+geoai-candle.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -41,6 +41,43 @@ impl GeoTransform {
         let dy = y - c[3];
         Ok(((dx * c[5] - dy * c[2]) / det, (dy * c[1] - dx * c[4]) / det))
     }
+
+    /// Returns the transform for a sub-window starting at `(col_off, row_off)`.
+    pub fn sub_transform(&self, col_off: usize, row_off: usize) -> Self {
+        let (origin_x, origin_y) = self.pixel_to_map(col_off as f64, row_off as f64);
+        let c = self.0;
+        Self([origin_x, c[1], c[2], origin_y, c[4], c[5]])
+    }
+
+    /// Returns the axis-aligned map bounds `(min_x, min_y, max_x, max_y)` of a
+    /// raster with the given pixel dimensions.
+    pub fn bounds(&self, width: usize, height: usize) -> (f64, f64, f64, f64) {
+        let w = width as f64;
+        let h = height as f64;
+        let corners = [
+            self.pixel_to_map(0.0, 0.0),
+            self.pixel_to_map(w, 0.0),
+            self.pixel_to_map(w, h),
+            self.pixel_to_map(0.0, h),
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    /// Area of a single pixel in squared map units.
+    pub fn pixel_area(&self) -> f64 {
+        let c = self.0;
+        (c[1] * c[5] - c[2] * c[4]).abs()
+    }
 }
 
 #[cfg(test)]
@@ -75,5 +112,22 @@ mod tests {
             gt.map_to_pixel(1.0, 1.0),
             Err(Error::SingularTransform)
         ));
+    }
+
+    #[test]
+    fn sub_transform_preserves_map_coordinates() {
+        let gt = GeoTransform([100.0, 2.0, 0.5, 200.0, 0.25, -3.0]);
+        let sub = gt.sub_transform(10, 20);
+        assert!(close(
+            sub.pixel_to_map(3.0, 4.0),
+            gt.pixel_to_map(13.0, 24.0)
+        ));
+    }
+
+    #[test]
+    fn bounds_and_pixel_area() {
+        let gt = GeoTransform::north_up(10.0, 50.0, 2.0, 5.0);
+        assert_eq!(gt.bounds(10, 4), (10.0, 30.0, 30.0, 50.0));
+        assert_eq!(gt.pixel_area(), 10.0);
     }
 }
