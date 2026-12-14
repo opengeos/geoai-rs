@@ -1,0 +1,332 @@
+use std::fmt;
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::str::FromStr;
+
+use candle_core::{DType, Device, Module, Tensor};
+use candle_nn::{Activation, VarBuilder};
+use candle_transformers::models::segformer::{Config as SegFormerConfig, SemanticSegmentationModel};
+use geoai_core::{ImageTile, SemanticMap, SemanticSegmenter};
+
+use crate::dinov2::preprocess_rgb_imagenet;
+use crate::{CandleError, DevicePreference, Result, resolve_device};
+
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+const DEFAULT_SEGFORMER_SIZE: usize = 512;
+
+/// Supported SegFormer MiT encoder presets (`B0` through `B5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SegFormerModel {
+    /// SegFormer MiT-B0 (lightweight default, 3.7M params).
+    #[default]
+    B0,
+    /// SegFormer MiT-B1.
+    B1,
+    /// SegFormer MiT-B2.
+    B2,
+    /// SegFormer MiT-B3.
+    B3,
+    /// SegFormer MiT-B4.
+    B4,
+    /// SegFormer MiT-B5.
+    B5,
+}
+
+impl SegFormerModel {
+    /// Canonical CLI/API slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::B0 => "segformer-b0",
+            Self::B1 => "segformer-b1",
+            Self::B2 => "segformer-b2",
+            Self::B3 => "segformer-b3",
+            Self::B4 => "segformer-b4",
+            Self::B5 => "segformer-b5",
+        }
+    }
+
+    /// Returns the standard Hugging Face MiT [`SegFormerConfig`] for this preset.
+    #[must_use]
+    pub fn config(self) -> SegFormerConfig {
+        let (depths, hidden_sizes, decoder_hidden_size) = match self {
+            Self::B0 => (vec![2, 2, 2, 2], vec![32, 64, 160, 256], 256),
+            Self::B1 => (vec![2, 2, 2, 2], vec![64, 128, 320, 512], 256),
+            Self::B2 => (vec![3, 4, 6, 3], vec![64, 128, 320, 512], 768),
+            Self::B3 => (vec![3, 4, 18, 3], vec![64, 128, 320, 512], 768),
+            Self::B4 => (vec![3, 8, 27, 3], vec![64, 128, 320, 512], 768),
+            Self::B5 => (vec![3, 6, 40, 3], vec![64, 128, 320, 512], 768),
+        };
+        SegFormerConfig {
+            id2label: Default::default(),
+            num_channels: 3,
+            num_encoder_blocks: 4,
+            depths,
+            sr_ratios: vec![8, 4, 2, 1],
+            hidden_sizes,
+            patch_sizes: vec![7, 3, 3, 3],
+            strides: vec![4, 2, 2, 2],
+            num_attention_heads: vec![1, 2, 5, 8],
+            mlp_ratios: vec![4, 4, 4, 4],
+            hidden_act: Activation::Gelu,
+            layer_norm_eps: 1e-6,
+            decoder_hidden_size,
+        }
+    }
+}
+
+impl fmt::Display for SegFormerModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl FromStr for SegFormerModel {
+    type Err = CandleError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "segformer-b0" | "mit-b0" | "b0" => Ok(Self::B0),
+            "segformer-b1" | "mit-b1" | "b1" => Ok(Self::B1),
+            "segformer-b2" | "mit-b2" | "b2" => Ok(Self::B2),
+            "segformer-b3" | "mit-b3" | "b3" => Ok(Self::B3),
+            "segformer-b4" | "mit-b4" | "b4" => Ok(Self::B4),
+            "segformer-b5" | "mit-b5" | "b5" => Ok(Self::B5),
+            _ => Err(CandleError::InvalidConfig(format!(
+                "unknown SegFormer variant `{s}` (expected segformer-b0 through segformer-b5)"
+            ))),
+        }
+    }
+}
+
+/// Pure-Rust Candle SegFormer backend implementing [`SemanticSegmenter`].
+pub struct CandleSegFormer {
+    model: SemanticSegmentationModel,
+    num_labels: usize,
+    class_names: Vec<String>,
+    device: Device,
+    input_size: usize,
+}
+
+impl CandleSegFormer {
+    /// Loads a SegFormer semantic segmentation checkpoint from a local `.safetensors` file
+    /// and a Hugging Face `config.json` file (which supplies architecture hyperparameters and `id2label`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn from_files(
+        weights_path: &Path,
+        config_path: &Path,
+        device: DevicePreference,
+    ) -> Result<Self> {
+        let cfg_text = std::fs::read_to_string(config_path)?;
+        let cfg: SegFormerConfig = serde_json::from_str(&cfg_text)
+            .map_err(|e| CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}")))?;
+        let num_labels = cfg.id2label.len().max(1);
+        let class_names = extract_class_names(&cfg, num_labels);
+        let dev = resolve_device(device)?;
+        // SAFETY: Read-only mmap of safetensors weights.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], DType::F32, &dev)? };
+        Self::from_var_builder(&cfg, num_labels, class_names, vb, dev)
+    }
+
+    /// Loads SegFormer weights from a local `.safetensors` file using a named [`SegFormerModel`] preset.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn from_preset_file(
+        preset: SegFormerModel,
+        num_labels: usize,
+        class_names: Vec<String>,
+        weights_path: &Path,
+        device: DevicePreference,
+    ) -> Result<Self> {
+        let dev = resolve_device(device)?;
+        // SAFETY: Read-only mmap of safetensors weights.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], DType::F32, &dev)? };
+        Self::from_var_builder(&preset.config(), num_labels, class_names, vb, dev)
+    }
+
+    /// Loads SegFormer weights from in-memory `.safetensors` bytes (works on WASM).
+    pub fn from_safetensors_bytes(
+        config: &SegFormerConfig,
+        num_labels: usize,
+        class_names: Vec<String>,
+        bytes: &[u8],
+        device: DevicePreference,
+    ) -> Result<Self> {
+        let dev = resolve_device(device)?;
+        let vb = VarBuilder::from_buffered_safetensors(bytes.to_vec(), DType::F32, &dev)?;
+        Self::from_var_builder(config, num_labels, class_names, vb, dev)
+    }
+
+    /// Constructs [`CandleSegFormer`] from a Candle [`VarBuilder`].
+    pub fn from_var_builder(
+        config: &SegFormerConfig,
+        num_labels: usize,
+        class_names: Vec<String>,
+        vb: VarBuilder,
+        device: Device,
+    ) -> Result<Self> {
+        if num_labels == 0 {
+            return Err(CandleError::InvalidConfig(
+                "SegFormer num_labels must be at least 1".into(),
+            ));
+        }
+        let model = SemanticSegmentationModel::new(config, num_labels, vb)?;
+        let names = if class_names.is_empty() {
+            extract_class_names(config, num_labels)
+        } else {
+            class_names
+        };
+        Ok(Self {
+            model,
+            num_labels,
+            class_names: names,
+            device,
+            input_size: DEFAULT_SEGFORMER_SIZE,
+        })
+    }
+
+    /// Overrides the square model input resolution (rounded to a multiple of 32).
+    #[must_use]
+    pub fn with_input_size(mut self, size: usize) -> Self {
+        let rounded = size.max(32).div_ceil(32) * 32;
+        self.input_size = rounded;
+        self
+    }
+
+    /// Active compute device.
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Number of semantic output classes.
+    #[must_use]
+    pub fn num_labels(&self) -> usize {
+        self.num_labels
+    }
+}
+
+fn extract_class_names(cfg: &SegFormerConfig, num_labels: usize) -> Vec<String> {
+    (0..num_labels)
+        .map(|i| {
+            cfg.id2label
+                .get(&i.to_string())
+                .cloned()
+                .unwrap_or_else(|| format!("class_{i}"))
+        })
+        .collect()
+}
+
+impl SemanticSegmenter for CandleSegFormer {
+    fn segment_semantic(&mut self, tile: &ImageTile) -> geoai_core::Result<SemanticMap> {
+        let input = preprocess_rgb_imagenet(
+            tile,
+            self.input_size,
+            self.input_size,
+            IMAGENET_MEAN,
+            IMAGENET_STD,
+            &self.device,
+        )
+        .map_err(CandleError::into_core)?;
+
+        // Output logits shape: [1, num_labels, H_out, W_out] (typically H/4, W/4).
+        let logits = self
+            .model
+            .forward(&input)
+            .map_err(|e| CandleError::Candle(e).into_core())?;
+        let upsampled = logits
+            .contiguous()
+            .and_then(|t| t.upsample_bilinear2d(tile.height(), tile.width(), false))
+            .map_err(|e| CandleError::Candle(e).into_core())?;
+
+        logits_to_semantic_map(
+            &upsampled,
+            tile.width(),
+            tile.height(),
+            self.num_labels,
+            self.class_names.clone(),
+        )
+        .map_err(CandleError::into_core)
+    }
+}
+
+fn logits_to_semantic_map(
+    logits: &Tensor,
+    width: usize,
+    height: usize,
+    num_classes: usize,
+    class_names: Vec<String>,
+) -> Result<SemanticMap> {
+    // logits: [1, C, H, W] -> softmax over dim 1 -> [C, H, W]
+    let probs = candle_nn::ops::softmax(logits, 1)?.squeeze(0)?;
+    let flat = probs.flatten_all()?.to_vec1::<f32>()?;
+    let hw = width * height;
+    let mut class_ids = vec![0u16; hw];
+    let mut confidences = vec![0.0f32; hw];
+
+    for px in 0..hw {
+        let mut best_c = 0usize;
+        let mut best_p = f32::NEG_INFINITY;
+        for c in 0..num_classes {
+            let p = flat[c * hw + px];
+            if p > best_p {
+                best_p = p;
+                best_c = c;
+            }
+        }
+        class_ids[px] = best_c as u16;
+        confidences[px] = best_p.clamp(0.0, 1.0);
+    }
+
+    SemanticMap::new(
+        width,
+        height,
+        num_classes,
+        class_ids,
+        confidences,
+        class_names,
+    )
+    .map_err(|e| CandleError::InvalidConfig(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geoai_core::GeoTransform;
+
+    #[test]
+    fn segformer_presets_and_forward_pass() {
+        assert_eq!(
+            "segformer-b0".parse::<SegFormerModel>().unwrap(),
+            SegFormerModel::B0
+        );
+        assert_eq!(
+            "mit-b5".parse::<SegFormerModel>().unwrap(),
+            SegFormerModel::B5
+        );
+
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let cfg = SegFormerModel::B0.config();
+        let mut seg = CandleSegFormer::from_var_builder(
+            &cfg,
+            3,
+            vec!["background".into(), "building".into(), "road".into()],
+            vb,
+            Device::Cpu,
+        )
+        .unwrap()
+        .with_input_size(64);
+
+        let tile = ImageTile::new(
+            48,
+            40,
+            vec![100u8; 48 * 40 * 3],
+            GeoTransform::north_up(0.0, 40.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let map = seg.segment_semantic(&tile).unwrap();
+        assert_eq!((map.width, map.height, map.num_classes), (48, 40, 3));
+        assert_eq!(map.class_ids.len(), 48 * 40);
+        assert_eq!(map.class_name(1), "building");
+    }
+}

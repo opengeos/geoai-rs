@@ -27,6 +27,9 @@ pub enum CandleError {
     /// Invalid prompt or inference argument.
     #[error("invalid prompt: {0}")]
     InvalidPrompt(String),
+    /// Invalid model configuration or tokenizer error.
+    #[error("invalid model configuration: {0}")]
+    InvalidConfig(String),
 }
 
 /// Result type for `geoai-candle`.

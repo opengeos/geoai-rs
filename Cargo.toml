@@ -26,6 +26,7 @@ thiserror = "2"
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
 safetensors = "0.8"
 sha2 = "0.11"

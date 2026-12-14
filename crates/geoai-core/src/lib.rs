@@ -14,6 +14,7 @@ mod prompt;
 mod segmenter;
 mod tile_grid;
 mod transform;
+mod vision;
 
 pub use auto_mask::{
     AutoMaskConfig, auto_mask_tile, auto_mask_tile_with_valid, build_point_grid, nms_masks,
@@ -25,3 +26,7 @@ pub use prompt::{PixelPrompt, Prompt};
 pub use segmenter::{SegmentOptions, Segmenter};
 pub use tile_grid::{PixelWindow, TileGrid, TileGridConfig};
 pub use transform::GeoTransform;
+pub use vision::{
+    ClassificationScore, Detection, Detector, ImageEmbedder, PatchGrid, SemanticMap,
+    SemanticSegmenter, TileEmbedding, ZeroShotClassifier, cosine_sim,
+};
