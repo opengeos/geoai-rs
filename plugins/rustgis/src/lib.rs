@@ -142,11 +142,20 @@ fn segment_point(req: &Request) -> Result<Value, String> {
         req.params.get("y").and_then(Value::as_f64),
     ) {
         (Some(x), Some(y)) => (x, y),
-        _ => {
+        (None, None) => {
             let view = host::view()?;
-            let cx = view["center"][0].as_f64().unwrap_or(0.0);
-            let cy = view["center"][1].as_f64().unwrap_or(0.0);
+            let cx = view["center"][0]
+                .as_f64()
+                .ok_or("host view has no center x")?;
+            let cy = view["center"][1]
+                .as_f64()
+                .ok_or("host view has no center y")?;
             (cx, cy)
+        }
+        _ => {
+            return Err(
+                "segment-point needs both 'x' and 'y', or neither to use the view center".into(),
+            );
         }
     };
     let layer_name = req.str("layer").unwrap_or("GeoAI Mask");
