@@ -77,7 +77,17 @@ impl TileEmbedding {
     #[must_use]
     pub fn patch_change_map(&self, other: &Self) -> Option<(usize, usize, Vec<f32>)> {
         let (a, b) = (self.patch_grid.as_ref()?, other.patch_grid.as_ref()?);
-        if a.rows != b.rows || a.cols != b.cols || a.dim != b.dim {
+        if a.rows == 0
+            || a.cols == 0
+            || a.dim == 0
+            || a.rows != b.rows
+            || a.cols != b.cols
+            || a.dim != b.dim
+        {
+            return None;
+        }
+        let expected = a.rows.checked_mul(a.cols)?.checked_mul(a.dim)?;
+        if a.data.len() != expected || b.data.len() != expected {
             return None;
         }
         let mut out = Vec::with_capacity(a.rows * a.cols);
@@ -284,14 +294,23 @@ impl Detection {
     /// enabling two-stage `Detector` -> `Segmenter` workflows (such as GroundingDINO + SAM).
     #[must_use]
     pub fn to_prompt(&self, transform: &GeoTransform) -> Prompt {
-        let (x0, y0) = transform.pixel_to_map(self.bbox.col_min as f64, self.bbox.row_min as f64);
-        let (x1, y1) = transform.pixel_to_map(self.bbox.col_max as f64, self.bbox.row_max as f64);
-        Prompt::Box {
-            x0: x0.min(x1),
-            y0: y0.min(y1),
-            x1: x0.max(x1),
-            y1: y0.max(y1),
-        }
+        let corners = [
+            transform.pixel_to_map(self.bbox.col_min as f64, self.bbox.row_min as f64),
+            transform.pixel_to_map(self.bbox.col_max as f64, self.bbox.row_min as f64),
+            transform.pixel_to_map(self.bbox.col_max as f64, self.bbox.row_max as f64),
+            transform.pixel_to_map(self.bbox.col_min as f64, self.bbox.row_max as f64),
+        ];
+        let x0 = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        let y0 = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+        let x1 = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let y1 = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        Prompt::Box { x0, y0, x1, y1 }
     }
 }
 

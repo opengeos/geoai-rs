@@ -174,6 +174,8 @@ impl CandleClip {
             labels,
             self.pad_id,
             self.max_seq_len,
+            false,
+            true,
             &self.device,
         )
     }
@@ -322,11 +324,15 @@ impl ZeroShotClassifier for CandleSigLip {
             &self.device,
         )
         .map_err(CandleError::into_core)?;
+        // HF SigLIP uses padding="max_length" and unmasked final-token pooling, so every
+        // sequence is padded to `self.max_seq_len` for batch-independent scores.
         let input_ids = tokenize_padded(
             &self.tokenizer,
             labels,
             self.pad_id,
             self.max_seq_len,
+            true,
+            false,
             &self.device,
         )
         .map_err(CandleError::into_core)?;
@@ -352,10 +358,21 @@ fn tokenize_padded(
     labels: &[&str],
     pad_id: u32,
     max_seq_len: usize,
+    pad_to_max_length: bool,
+    preserve_terminal_token: bool,
     device: &Device,
 ) -> Result<Tensor> {
+    if max_seq_len == 0 {
+        return Err(CandleError::InvalidConfig(
+            "max_seq_len must be at least 1".into(),
+        ));
+    }
     let mut encoded: Vec<Vec<u32>> = Vec::with_capacity(labels.len());
-    let mut max_len = 1usize;
+    let mut target_len = if pad_to_max_length {
+        max_seq_len
+    } else {
+        1usize
+    };
     for &label in labels {
         let enc = tokenizer
             .encode(label, true)
@@ -365,18 +382,27 @@ fn tokenize_padded(
             ids.push(pad_id);
         }
         if ids.len() > max_seq_len {
+            let terminal = ids.last().copied();
             ids.truncate(max_seq_len);
+            if preserve_terminal_token
+                && let Some(eos) = terminal
+                && let Some(last) = ids.last_mut()
+            {
+                *last = eos;
+            }
         }
-        max_len = max_len.max(ids.len());
+        if !pad_to_max_length {
+            target_len = target_len.max(ids.len());
+        }
         encoded.push(ids);
     }
 
-    let mut flat = Vec::with_capacity(labels.len() * max_len);
+    let mut flat = Vec::with_capacity(labels.len() * target_len);
     for mut ids in encoded {
-        ids.resize(max_len, pad_id);
+        ids.resize(target_len, pad_id);
         flat.extend(ids);
     }
-    Ok(Tensor::from_vec(flat, (labels.len(), max_len), device)?)
+    Ok(Tensor::from_vec(flat, (labels.len(), target_len), device)?)
 }
 
 fn softmax_slice(logits: &[f32]) -> Vec<f32> {
@@ -512,5 +538,21 @@ mod tests {
             .unwrap();
         assert_eq!(sig_scores.len(), 2);
         assert!(sig_scores.iter().all(|s| (0.0..=1.0).contains(&s.score)));
+
+        // SigLIP pads to max_seq_len so adding a longer sibling label must not alter scores.
+        let sig_scores_extra = siglip
+            .classify_tile(&tile, &["buildings", "forest water buildings"])
+            .unwrap();
+        let b1 = sig_scores
+            .iter()
+            .find(|s| s.label == "buildings")
+            .unwrap()
+            .score;
+        let b2 = sig_scores_extra
+            .iter()
+            .find(|s| s.label == "buildings")
+            .unwrap()
+            .score;
+        assert!((b1 - b2).abs() < 1e-5, "SigLIP score shifted: {b1} vs {b2}");
     }
 }

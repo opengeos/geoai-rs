@@ -11,11 +11,13 @@ use terrio::{
     RasterWriteOptions, VectorWriteOptions,
 };
 
-use crate::vectorize::{VectorizeOptions, masks_to_layer};
+use crate::vectorize::{VectorizeOptions, build_layer_and_masks, extract_mask_polygons};
 use crate::{GeoAiError, GeoRaster, RasterInfo, RasterReadConfig, Result};
 
 /// Safety limit on full-raster dense outputs (`256M` pixels).
 const MAX_VISION_RASTER_PIXELS: usize = 256 * 1024 * 1024;
+/// Safety limit on tile windows processed in a single tiled vision call.
+const MAX_VISION_TILES: usize = 4096;
 
 /// Request for dense patch-embedding change detection between two co-registered rasters.
 #[derive(Debug, Clone)]
@@ -144,11 +146,43 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
     let mut before = GeoRaster::open(&req.before_path)?;
     let mut after = GeoRaster::open(&req.after_path)?;
 
+    if let Some(thresh) = req.threshold
+        && !(thresh.is_finite() && (0.0..=1.0).contains(&thresh))
+    {
+        return Err(GeoAiError::InvalidInput(format!(
+            "change threshold must be finite and within 0.0..=1.0, got {thresh}"
+        )));
+    }
+
     let (bw, bh, b_gt) = before.level_geometry(req.read.overview)?;
-    let (aw, ah, _) = after.level_geometry(req.read.overview)?;
+    let (aw, ah, a_gt) = after.level_geometry(req.read.overview)?;
     if bw != aw || bh != ah {
         return Err(GeoAiError::InvalidInput(format!(
             "before ({bw}x{bh}) and after ({aw}x{ah}) rasters must have identical dimensions"
+        )));
+    }
+    let gt_scale = b_gt.0[1]
+        .hypot(b_gt.0[4])
+        .max(b_gt.0[2].hypot(b_gt.0[5]))
+        .max(1.0);
+    let gt_tol = 1e-4 * gt_scale;
+    if b_gt
+        .0
+        .iter()
+        .zip(a_gt.0.iter())
+        .any(|(x, y)| (x - y).abs() > gt_tol)
+    {
+        return Err(GeoAiError::InvalidInput(
+            "before and after rasters must share the same pixel grid (geotransforms differ)".into(),
+        ));
+    }
+    let before_crs = before.crs();
+    let after_crs = after.crs();
+    if !before_crs.is_unknown() && !after_crs.is_unknown() && !before_crs.same_as(&after_crs) {
+        return Err(GeoAiError::InvalidInput(format!(
+            "before ({}) and after ({}) rasters have different CRSs",
+            before_crs.label(),
+            after_crs.label()
         )));
     }
     let total_px = bw
@@ -160,25 +194,27 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
         )));
     }
 
-    let before_stretch = before.resolve_global_stretch(&req.read)?;
-    let after_stretch = after.resolve_global_stretch(&req.read)?;
-    let before_cfg = RasterReadConfig {
-        stretch: Some(before_stretch),
-        ..req.read.clone()
-    };
-    let after_cfg = RasterReadConfig {
-        stretch: Some(after_stretch),
+    // Derive one shared stretch so identical radiometry maps to identical RGB across both dates.
+    let shared_stretch = before.resolve_global_stretch(&req.read)?;
+    let shared_cfg = RasterReadConfig {
+        stretch: Some(shared_stretch),
         ..req.read.clone()
     };
 
     let grid = TileGrid::new(bw, bh, req.tile_grid)?;
+    if grid.windows().len() > MAX_VISION_TILES {
+        return Err(GeoAiError::InvalidInput(format!(
+            "tile grid has {} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap",
+            grid.windows().len()
+        )));
+    }
     let mut sum_buf = vec![0.0f32; total_px];
     let mut count_buf = vec![0u32; total_px];
     let mut sim_sum = 0.0f64;
 
     for win in grid.windows() {
-        let (b_tile, b_valid) = before.read_tile(win, &before_cfg)?;
-        let (a_tile, a_valid) = after.read_tile(win, &after_cfg)?;
+        let (b_tile, b_valid) = before.read_tile(win, &shared_cfg)?;
+        let (a_tile, a_valid) = after.read_tile(win, &shared_cfg)?;
         let b_emb = embedder.embed_tile(&b_tile)?;
         let a_emb = embedder.embed_tile(&a_tile)?;
         sim_sum += f64::from(b_emb.cosine_similarity(&a_emb));
@@ -188,6 +224,12 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
                 "embedder did not return matching dense patch grids for change detection".into(),
             )
         })?;
+        if gh == 0 || gw == 0 || patch_diff.len() != gh * gw {
+            return Err(GeoAiError::InvalidInput(format!(
+                "invalid patch change map shape ({gh}x{gw}, len={})",
+                patch_diff.len()
+            )));
+        }
 
         for row in 0..win.height {
             let pr = ((row * gh) / win.height).min(gh - 1);
@@ -232,11 +274,19 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
         0.0
     };
 
-    let crs = before.crs();
+    let crs = before_crs;
     let layer = if let Some(thresh) = req.threshold {
-        let bin: Vec<bool> = change_map.iter().map(|&v| v >= thresh).collect();
+        let valid_mask: Vec<bool> = count_buf.iter().map(|&c| c > 0).collect();
+        let bin: Vec<bool> = change_map
+            .iter()
+            .zip(valid_mask.iter())
+            .map(|(&v, &ok)| ok && v >= thresh)
+            .collect();
         let mask = Mask::new(bw, bh, bin, max_change)?;
-        Some(masks_to_layer(&[(mask, b_gt)], &crs, &req.vectorize)?)
+        let polys =
+            extract_mask_polygons(&mask, &b_gt, &crs, Some(&valid_mask), 0, &req.vectorize)?;
+        let (built, _) = build_layer_and_masks(polys, &crs, &req.vectorize)?;
+        Some(built)
     } else {
         None
     };
@@ -269,6 +319,9 @@ pub struct SemanticSegmentRequest {
     pub background_class: Option<u16>,
     /// Optional human-readable class labels (`id -> name`) overriding model defaults.
     pub class_labels: HashMap<u16, String>,
+    /// Whether to polygonize classes into `SemanticSegmentOutput::layer` (set `false` when only
+    /// writing a `UInt16` class GeoTIFF).
+    pub polygonize: bool,
     /// Vectorization options when exporting semantic polygons.
     pub vectorize: VectorizeOptions,
 }
@@ -285,6 +338,7 @@ impl SemanticSegmentRequest {
             },
             background_class: Some(0),
             class_labels: HashMap::new(),
+            polygonize: true,
             vectorize: VectorizeOptions {
                 layer_name: "semantic".into(),
                 ..VectorizeOptions::default()
@@ -386,6 +440,12 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     };
 
     let grid = TileGrid::new(w, h, req.tile_grid)?;
+    if grid.windows().len() > MAX_VISION_TILES {
+        return Err(GeoAiError::InvalidInput(format!(
+            "tile grid has {} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap",
+            grid.windows().len()
+        )));
+    }
     let mut class_ids = vec![u16::MAX; total_px];
     let mut best_dist = vec![f32::INFINITY; total_px];
     let mut model_class_names: Vec<String> = Vec::new();
@@ -393,6 +453,18 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     for win in grid.windows() {
         let (tile, valid) = raster.read_tile(win, &read_cfg)?;
         let map = segmenter.segment_semantic(&tile)?;
+        let expected_len = win.width * win.height;
+        if map.width != win.width || map.height != win.height || map.class_ids.len() != expected_len
+        {
+            return Err(GeoAiError::InvalidInput(format!(
+                "segmenter returned {}x{} (len={}) for {}x{} tile",
+                map.width,
+                map.height,
+                map.class_ids.len(),
+                win.width,
+                win.height
+            )));
+        }
         if model_class_names.is_empty() && !map.class_names.is_empty() {
             model_class_names = map.class_names;
         }
@@ -404,13 +476,19 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
                 if !valid[local] {
                     continue;
                 }
+                let cid = map.class_ids[local];
+                if cid == u16::MAX {
+                    return Err(GeoAiError::InvalidInput(
+                        "semantic class ID 65535 collides with the UInt16 NoData sentinel".into(),
+                    ));
+                }
                 let dst = (win.row_off + row) * w + (win.col_off + col);
                 let dx = col as f32 - cx;
                 let dy = row as f32 - cy;
                 let dist = dx * dx + dy * dy;
                 if dist < best_dist[dst] {
                     best_dist[dst] = dist;
-                    class_ids[dst] = map.class_ids[local];
+                    class_ids[dst] = cid;
                 }
             }
         }
@@ -433,61 +511,65 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
 
-    let mut sorted_classes: Vec<u16> = class_histogram.keys().copied().collect();
-    sorted_classes.sort_unstable();
-    let mut fid = 0u64;
-    for cid in sorted_classes {
-        if req.background_class == Some(cid) {
-            continue;
-        }
-        let bin: Vec<bool> = class_ids.iter().map(|&v| v == cid).collect();
-        let mask = Mask::new(w, h, bin, 1.0)?;
-        let mut class_opts = req.vectorize.clone();
-        class_opts.dst_crs = None;
-        let class_layer = masks_to_layer(&[(mask, gt)], &crs, &class_opts)?;
-        let label = req
-            .class_labels
-            .get(&cid)
-            .cloned()
-            .or_else(|| model_class_names.get(usize::from(cid)).cloned())
-            .unwrap_or_else(|| format!("class_{cid}"));
-
-        for feat in class_layer.features {
-            fid += 1;
-            let area_px = feat
-                .attributes
-                .get(3)
+    if req.polygonize {
+        let valid_mask: Vec<bool> = class_ids.iter().map(|&v| v != u16::MAX).collect();
+        let mut sorted_classes: Vec<u16> = class_histogram.keys().copied().collect();
+        sorted_classes.sort_unstable();
+        let mut fid = 0u64;
+        for cid in sorted_classes {
+            if req.background_class == Some(cid) {
+                continue;
+            }
+            let bin: Vec<bool> = class_ids.iter().map(|&v| v == cid).collect();
+            let mask = Mask::new(w, h, bin, 1.0)?;
+            let mut class_opts = req.vectorize.clone();
+            class_opts.dst_crs = None;
+            let polys = extract_mask_polygons(&mask, &gt, &crs, Some(&valid_mask), 0, &class_opts)?;
+            let (class_layer, _) = build_layer_and_masks(polys, &crs, &class_opts)?;
+            let label = req
+                .class_labels
+                .get(&cid)
                 .cloned()
-                .unwrap_or(FieldValue::Integer(0));
-            let area_map = feat
-                .attributes
-                .get(4)
-                .cloned()
-                .unwrap_or(FieldValue::Float(0.0));
-            let mut out_feat = Feature::new();
-            out_feat.fid = fid;
-            out_feat.geometry = feat.geometry;
-            out_feat.attributes = vec![
-                FieldValue::Integer(i64::from(cid)),
-                FieldValue::Text(label.clone()),
-                area_px,
-                area_map,
-            ];
-            layer.push(out_feat);
-        }
-    }
+                .or_else(|| model_class_names.get(usize::from(cid)).cloned())
+                .unwrap_or_else(|| format!("class_{cid}"));
 
-    if let Some(ref target_crs) = req.vectorize.dst_crs
-        && !target_crs.is_unknown()
-    {
-        if crs.is_unknown() {
-            return Err(GeoAiError::InvalidInput(
-                "cannot reproject output to dst_crs because the source raster CRS is unknown"
-                    .into(),
-            ));
+            for feat in class_layer.features {
+                fid += 1;
+                let area_px = feat
+                    .attributes
+                    .get(3)
+                    .cloned()
+                    .unwrap_or(FieldValue::Integer(0));
+                let area_map = feat
+                    .attributes
+                    .get(4)
+                    .cloned()
+                    .unwrap_or(FieldValue::Float(0.0));
+                let mut out_feat = Feature::new();
+                out_feat.fid = fid;
+                out_feat.geometry = feat.geometry;
+                out_feat.attributes = vec![
+                    FieldValue::Integer(i64::from(cid)),
+                    FieldValue::Text(label.clone()),
+                    area_px,
+                    area_map,
+                ];
+                layer.push(out_feat);
+            }
         }
-        if !target_crs.same_as(&crs) {
-            layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+
+        if let Some(ref target_crs) = req.vectorize.dst_crs
+            && !target_crs.is_unknown()
+        {
+            if crs.is_unknown() {
+                return Err(GeoAiError::InvalidInput(
+                    "cannot reproject output to dst_crs because the source raster CRS is unknown"
+                        .into(),
+                ));
+            }
+            if !target_crs.same_as(&crs) {
+                layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+            }
         }
     }
 
@@ -572,7 +654,7 @@ pub fn classify_raster<C: ZeroShotClassifier>(
     let win_h = h.min(req.max_size);
     let col_off = (w - win_w) / 2;
     let row_off = (h - win_h) / 2;
-    let (tile, _) = raster.read_tile(
+    let (tile, valid) = raster.read_tile(
         PixelWindow {
             col_off,
             row_off,
@@ -581,6 +663,11 @@ pub fn classify_raster<C: ZeroShotClassifier>(
         },
         &cfg,
     )?;
+    if !valid.iter().any(|&v| v) {
+        return Err(GeoAiError::InvalidInput(
+            "selected raster window contains only NoData pixels".into(),
+        ));
+    }
 
     let label_refs: Vec<&str> = req.labels.iter().map(String::as_str).collect();
     let scores = classifier.classify_tile(&tile, &label_refs)?;

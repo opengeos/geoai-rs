@@ -187,6 +187,7 @@ impl CandleSegFormer {
                 "SegFormer num_labels must be at least 1".into(),
             ));
         }
+        validate_segformer_config(config)?;
         let model = SemanticSegmentationModel::new(config, num_labels, vb)?;
         let names = if class_names.is_empty() {
             extract_class_names(config, num_labels)
@@ -265,6 +266,37 @@ impl SemanticSegmenter for CandleSegFormer {
         )
         .map_err(CandleError::into_core)
     }
+}
+
+fn validate_segformer_config(config: &SegFormerConfig) -> Result<()> {
+    let blocks = config.num_encoder_blocks;
+    if blocks == 0 {
+        return Err(CandleError::InvalidConfig(
+            "SegFormer num_encoder_blocks must be at least 1".into(),
+        ));
+    }
+    let checks: [(&str, usize); 7] = [
+        ("depths", config.depths.len()),
+        ("sr_ratios", config.sr_ratios.len()),
+        ("hidden_sizes", config.hidden_sizes.len()),
+        ("patch_sizes", config.patch_sizes.len()),
+        ("strides", config.strides.len()),
+        ("num_attention_heads", config.num_attention_heads.len()),
+        ("mlp_ratios", config.mlp_ratios.len()),
+    ];
+    for (name, len) in checks {
+        if len < blocks {
+            return Err(CandleError::InvalidConfig(format!(
+                "SegFormer config.{name} has length {len}, expected at least {blocks}"
+            )));
+        }
+    }
+    if config.num_channels == 0 || config.decoder_hidden_size == 0 {
+        return Err(CandleError::InvalidConfig(
+            "SegFormer num_channels and decoder_hidden_size must be non-zero".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn logits_to_semantic_map(
