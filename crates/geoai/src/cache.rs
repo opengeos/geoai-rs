@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use geoai_core::{BandStretch, GeoTransform, PixelWindow};
@@ -155,6 +155,35 @@ struct CacheEntry<E> {
     tile: CachedTile<E>,
 }
 
+/// Key for caching a resolved global stretch across repeated multi-tile calls.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StretchCacheKey {
+    raster_path: String,
+    file_fingerprint: Option<(u64, u128)>,
+    bands: [usize; 3],
+    overview: Option<usize>,
+    requested_stretch: String,
+}
+
+impl StretchCacheKey {
+    pub(crate) fn new(
+        raster_path: impl Into<String>,
+        bands: [usize; 3],
+        overview: Option<usize>,
+        requested_stretch: BandStretch,
+    ) -> Self {
+        let raster_path = raster_path.into();
+        let file_fingerprint = local_file_fingerprint(&raster_path);
+        Self {
+            raster_path,
+            file_fingerprint,
+            bands,
+            overview,
+            requested_stretch: canonical_stretch_key(requested_stretch),
+        }
+    }
+}
+
 /// Bounded LRU cache of encoded tile embeddings for interactive segmentation sessions.
 ///
 /// Reuses cached image embeddings across follow-up prompt calls (such as adding
@@ -163,6 +192,7 @@ struct CacheEntry<E> {
 pub struct TileEmbeddingCache<E> {
     max_entries: usize,
     entries: VecDeque<CacheEntry<E>>,
+    global_stretches: HashMap<StretchCacheKey, BandStretch>,
 }
 
 impl<E> std::fmt::Debug for TileEmbeddingCache<E> {
@@ -189,6 +219,7 @@ impl<E> TileEmbeddingCache<E> {
         Self {
             max_entries,
             entries: VecDeque::with_capacity(max_entries.min(64)),
+            global_stretches: HashMap::new(),
         }
     }
 
@@ -210,9 +241,24 @@ impl<E> TileEmbeddingCache<E> {
         self.max_entries
     }
 
-    /// Removes all cached tile embeddings.
+    /// Removes all cached tile embeddings and cached global stretches.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.global_stretches.clear();
+    }
+
+    pub(crate) fn cached_global_stretch(&self, key: &StretchCacheKey) -> Option<BandStretch> {
+        self.global_stretches.get(key).copied()
+    }
+
+    pub(crate) fn insert_global_stretch(&mut self, key: StretchCacheKey, stretch: BandStretch) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if self.global_stretches.len() >= self.max_entries.max(8) {
+            self.global_stretches.clear();
+        }
+        self.global_stretches.insert(key, stretch);
     }
 
     /// Finds the most recently used cached tile matching `key` whose window contains

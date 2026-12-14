@@ -788,18 +788,14 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 validate_output_path(out_path, allowed_output_dir)?;
             }
 
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
-            let (model_key, segmenter) = provider.load_segmenter(
-                &args.model,
-                weights_path.as_deref(),
-                args.device.as_deref(),
-            )?;
+            let stretch = parse_stretch(args.stretch.as_deref())?;
+            let dst_crs = parse_crs(args.dst_crs.as_deref())?;
 
             let mut req = SegmentRequest::new(args.raster_path, prompts);
             req.prompt_crs = prompt_crs;
             req.read = RasterReadConfig {
                 bands: args.bands,
-                stretch: parse_stretch(args.stretch.as_deref())?,
+                stretch,
                 overview: args.overview,
             };
             req.tile_size = args.tile_size;
@@ -813,9 +809,16 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 simplify_tolerance: args.simplify,
                 sieve_threshold: args.sieve,
                 min_area_map: args.min_area,
-                dst_crs: parse_crs(args.dst_crs.as_deref())?,
+                dst_crs,
                 ..VectorizeOptions::default()
             };
+
+            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let (model_key, segmenter) = provider.load_segmenter(
+                &args.model,
+                weights_path.as_deref(),
+                args.device.as_deref(),
+            )?;
 
             let cached_out = segment_raster_cached(segmenter, tile_cache, &model_key, &req)
                 .map_err(|e| format!("segmentation failed: {e}"))?;
@@ -853,19 +856,16 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 .map_err(|e| format!("invalid auto_mask_raster arguments: {e}"))?;
             validate_output_path(&args.output_path, allowed_output_dir)?;
 
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
-            let (_model_key, segmenter) = provider.load_segmenter(
-                &args.model,
-                weights_path.as_deref(),
-                args.device.as_deref(),
-            )?;
+            let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
+            let stretch = parse_stretch(args.stretch.as_deref())?;
+            let dst_crs = parse_crs(args.dst_crs.as_deref())?;
 
             let mut req = AutoMaskRequest::new(args.raster_path);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
-            req.aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
+            req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
                 bands: args.bands,
-                stretch: parse_stretch(args.stretch.as_deref())?,
+                stretch,
                 overview: args.overview,
             };
             req.tile_grid = TileGridConfig {
@@ -885,9 +885,16 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 simplify_tolerance: args.simplify,
                 sieve_threshold: args.sieve,
                 min_area_map: args.min_area,
-                dst_crs: parse_crs(args.dst_crs.as_deref())?,
+                dst_crs,
                 ..VectorizeOptions::default()
             };
+
+            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let (_model_key, segmenter) = provider.load_segmenter(
+                &args.model,
+                weights_path.as_deref(),
+                args.device.as_deref(),
+            )?;
 
             let output =
                 auto_mask_raster(segmenter, &req).map_err(|e| format!("auto-mask failed: {e}"))?;

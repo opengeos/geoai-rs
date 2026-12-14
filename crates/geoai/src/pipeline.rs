@@ -7,7 +7,7 @@ use geoai_core::{
 use terrio::crs::{SpatialRef, Transformer};
 use terrio::{Layer, VectorWriteOptions};
 
-use crate::cache::{CachedTile, TileCacheKey, TileEmbeddingCache};
+use crate::cache::{CachedTile, StretchCacheKey, TileCacheKey, TileEmbeddingCache};
 use crate::prompts::reproject_prompts;
 use crate::vectorize::{
     CroppedMask, VectorizeOptions, build_layer_and_masks, deduplicate_polygons,
@@ -285,7 +285,17 @@ pub fn segment_raster_cached<S: Segmenter>(
 
     let mut read_cfg = req.read.clone();
     if tile_count > 1 {
-        read_cfg.stretch = Some(raster.resolve_global_stretch(&req.read)?);
+        let (req_bands, req_stretch) = raster.resolved_bands_and_stretch(&req.read)?;
+        let skey =
+            StretchCacheKey::new(&req.raster_path, req_bands, req.read.overview, req_stretch);
+        let resolved = if let Some(cached) = cache.cached_global_stretch(&skey) {
+            cached
+        } else {
+            let computed = raster.resolve_global_stretch(&req.read)?;
+            cache.insert_global_stretch(skey, computed);
+            computed
+        };
+        read_cfg.stretch = Some(resolved);
     }
 
     let (resolved_bands, resolved_stretch) = raster.resolved_bands_and_stretch(&read_cfg)?;

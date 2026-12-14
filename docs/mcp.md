@@ -49,3 +49,5 @@ Add `geoai` to your MCP client configuration (for example `.mcp.json` or Claude 
 ## Embedding Cache Behavior
 
 `segment_prompts` caches both loaded model weights and encoded tile embeddings in memory. When an agent refines a mask by adding foreground points, background exclusion points, or additional boxes within an already-encoded tile, the server reuses the cached tile embedding and skips re-running the image encoder. Each `segment_prompts` response includes `cache_hits`, `cache_misses`, and `cached_tiles` fields.
+
+For 8-bit (`u8`) rasters and fixed stretches, containment reuse preserves the previously encoded tile framing for interactive speed, so a refinement can differ slightly from a fresh call re-centered on the updated prompts (`cache_hits > 0` indicates when an existing tile embedding was reused). For window-dependent stretches (`minmax`, `percentile`), cached tiles are only reused on an exact window match.

@@ -315,12 +315,14 @@ pub fn serve_io<P: ModelProvider, R: BufRead, W: Write>(
             break;
         }
         if buf.len() > MAX_MESSAGE_BYTES {
-            // Drain the remainder of the oversized line until newline or EOF.
+            // Drain the remainder of the oversized line in bounded chunks until newline or EOF.
             if !buf.ends_with(b"\n") {
                 let mut discard = Vec::new();
                 loop {
                     discard.clear();
-                    let n = reader.read_until(b'\n', &mut discard)?;
+                    let n = (&mut reader)
+                        .take((MAX_MESSAGE_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut discard)?;
                     if n == 0 || discard.ends_with(b"\n") {
                         break;
                     }

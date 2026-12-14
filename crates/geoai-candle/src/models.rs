@@ -162,10 +162,14 @@ pub fn cached_model_path(model: SamModel) -> Option<PathBuf> {
 
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
 fn hf_hub_cache_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("HF_HUB_CACHE")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
+    // Matches hf-hub 1.0.0 (`constants.rs`):
+    // HF_HUB_CACHE -> HUGGINGFACE_HUB_CACHE -> $HF_HOME/hub -> $XDG_CACHE_HOME/huggingface/hub -> ~/.cache/huggingface/hub
+    for var in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
+        if let Ok(dir) = std::env::var(var)
+            && !dir.is_empty()
+        {
+            return Some(PathBuf::from(dir));
+        }
     }
     if let Ok(home) = std::env::var("HF_HOME")
         && !home.is_empty()
