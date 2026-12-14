@@ -78,7 +78,9 @@ def to_geodataframe(result: dict[str, Any], *, crs: str | None = None) -> Any:
     """Convert a ``segment()`` / ``auto_mask()`` result dict or GeoJSON FeatureCollection
     into a :class:`geopandas.GeoDataFrame`.
 
-    Requires the optional ``geopandas`` package (``pip install "geoai-rs[geo]"``).
+    If ``crs`` is provided, it overrides any CRS metadata inferred from ``result`` without
+    reprojecting feature coordinates. Requires the optional ``geopandas`` package
+    (``pip install "geoai-rs[geo]"``).
     """
     try:
         import geopandas as gpd
@@ -93,7 +95,7 @@ def to_geodataframe(result: dict[str, Any], *, crs: str | None = None) -> Any:
         inferred_crs = crs or _extract_fc_crs(fc)
     elif "geojson" in result and isinstance(result["geojson"], dict):
         fc = result["geojson"]
-        inferred_crs = crs or result.get("crs") or result.get("dst_crs") or _extract_fc_crs(fc)
+        inferred_crs = crs or result.get("crs") or _extract_fc_crs(fc)
     else:
         raise ValueError(
             "expected a GeoJSON FeatureCollection or a result dict containing a 'geojson' key "

@@ -46,6 +46,16 @@ fn parse_crs(raw: Option<&str>) -> PyResult<Option<SpatialRef>> {
         .transpose()
 }
 
+fn resolve_output_crs(out: &geoai::PipelineOutput, dst_crs: Option<&SpatialRef>) -> Option<String> {
+    out.layer
+        .crs_epsg()
+        .map(|e| format!("EPSG:{e}"))
+        .or_else(|| match dst_crs.filter(|c| !c.is_unknown()) {
+            Some(dst) => dst.authority_code(),
+            None => out.raster_crs.authority_code(),
+        })
+}
+
 /// Lists available SAM presets and their local Hugging Face cache status as a JSON string.
 #[pyfunction]
 fn list_models_json() -> PyResult<String> {
@@ -372,17 +382,7 @@ impl PySegmenter {
                 out.write_output(path).map_err(|e| (false, e.to_string()))?;
             }
 
-            let output_crs = out
-                .layer
-                .crs_epsg()
-                .map(|e| format!("EPSG:{e}"))
-                .or_else(|| {
-                    req.vectorize
-                        .dst_crs
-                        .as_ref()
-                        .and_then(|c| c.authority_code())
-                })
-                .or_else(|| out.raster_crs.authority_code());
+            let output_crs = resolve_output_crs(&out, req.vectorize.dst_crs.as_ref());
             let mut resp = serde_json::json!({
                 "feature_count": out.layer.features.len(),
                 "tile_count": out.tile_count,
@@ -492,17 +492,7 @@ impl PySegmenter {
                 out.write_output(path).map_err(|e| e.to_string())?;
             }
 
-            let output_crs = out
-                .layer
-                .crs_epsg()
-                .map(|e| format!("EPSG:{e}"))
-                .or_else(|| {
-                    req.vectorize
-                        .dst_crs
-                        .as_ref()
-                        .and_then(|c| c.authority_code())
-                })
-                .or_else(|| out.raster_crs.authority_code());
+            let output_crs = resolve_output_crs(&out, req.vectorize.dst_crs.as_ref());
             let mut resp = serde_json::json!({
                 "feature_count": out.layer.features.len(),
                 "tile_count": out.tile_count,
