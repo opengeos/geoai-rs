@@ -29,6 +29,32 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude geoai-py --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude geoai-py
+
+  python:
+    name: Python (maturin + pytest + LICENSE)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install maturin, numpy, and pytest
+        run: python -m pip install --upgrade pip "maturin>=1.9,<2" "numpy>=1.21" "pytest>=7"
+      - name: Build wheel and sdist
+        working-directory: python
+        run: |
+          maturin build --out dist
+          maturin sdist --out dist
+      - name: Verify LICENSE is present in wheel and sdist
+        run: python .github/scripts/check-license-files.py python/dist/*.whl python/dist/*.tar.gz
+      - name: Install wheel and run pytest
+        run: |
+          python -m pip install --force-reinstall python/dist/*.whl
+          pytest python/tests

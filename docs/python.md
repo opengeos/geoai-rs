@@ -1,0 +1,72 @@
+# Python Bindings (`geoai-rs`)
+
+`geoai-rs` ships pure-Rust Python bindings built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/) (`geoai-rs` on PyPI, imported as `geoai_rs`), delivering Segment Anything inference on local GeoTIFFs, remote Cloud Optimized GeoTIFFs (COGs), and NumPy arrays with zero PyTorch or GDAL dependencies.
+
+## Installation
+
+```bash
+pip install geoai-rs
+```
+
+Or build locally from source with `maturin`:
+
+```bash
+cd python
+maturin develop --release
+```
+
+## Prompted Segmentation on Remote COGs
+
+`Segmenter` keeps loaded Candle weights and an in-memory LRU tile embedding cache across calls:
+
+```python
+import geoai_rs
+
+url = "https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif"
+info = geoai_rs.inspect_raster(url)
+print(info["raster"]["crs_authority"], info["raster"]["width"], info["raster"]["height"])
+
+seg = geoai_rs.Segmenter(model="mobile-sam", cache_size=8)
+
+# First call encodes the tile once (cache_misses=1)
+r1 = seg.segment(
+    url,
+    boxes=[(-117.5995, 47.6518, -117.5988, 47.6520)],
+    prompt_crs="EPSG:4326",
+    dst_crs="EPSG:4326",
+    output_path="building1.gpkg",
+)
+
+# Follow-up prompts inside the same tile reuse the cached embedding (cache_hits=1)
+r2 = seg.segment(
+    url,
+    boxes=[(-117.5991, 47.6514, -117.5984, 47.6516)],
+    prompt_crs="EPSG:4326",
+    dst_crs="EPSG:4326",
+)
+print(r2["feature_count"], r2["cache_hits"])
+```
+
+## NumPy Array Interop
+
+Pass any `(H, W, 3)` `uint8` NumPy RGB image directly into `Segmenter.segment_array`:
+
+```python
+import numpy as np
+import geoai_rs
+
+seg = geoai_rs.Segmenter(model="mobile-sam")
+masks, scores = seg.segment_array(rgb_array, points=[(128.0, 128.0)])
+# masks has shape (N, H, W) and dtype bool
+```
+
+## Tiled Automatic Mask Generation
+
+```python
+result = seg.auto_mask(
+    "https://huggingface.co/datasets/giswqs/geospatial/resolve/main/uc_berkeley.tif",
+    output_path="uc_berkeley_masks.gpkg",
+    points_per_side=16,
+)
+print(result["feature_count"], result["tile_count"])
+```
