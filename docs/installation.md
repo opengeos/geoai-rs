@@ -4,6 +4,30 @@
 
 ## Command-Line Interface (`geoai`)
 
+### Prebuilt Binary (One-Line Installer)
+
+Install the latest prebuilt release binary with SHA-256 checksum verification (no Rust toolchain required):
+
+=== "Linux & macOS"
+
+    ```bash
+    curl -LsSf https://rust.opengeoai.org/install.sh | sh
+    ```
+
+=== "Windows (PowerShell)"
+
+    ```powershell
+    powershell -ExecutionPolicy ByPass -c "irm https://rust.opengeoai.org/install.ps1 | iex"
+    ```
+
+=== "cargo-binstall"
+
+    ```bash
+    cargo binstall geoai-cli
+    ```
+
+You can also download prebuilt archives directly from [GitHub Releases](https://github.com/opengeos/geoai-rs/releases).
+
 ### From crates.io
 
 Requires Rust 1.95 or newer (edition 2024):
@@ -11,10 +35,6 @@ Requires Rust 1.95 or newer (edition 2024):
 ```bash
 cargo install geoai-cli
 ```
-
-### Prebuilt Binaries
-
-Download prebuilt archives for Linux, macOS, and Windows from [GitHub Releases](https://github.com/opengeos/geoai-rs/releases).
 
 ### Build from Source with Hardware Acceleration
 

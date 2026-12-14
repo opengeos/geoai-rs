@@ -17,9 +17,11 @@ nav = [
     { "Python Library" = "python.md" },
     { "MCP Server" = "mcp.md" },
     { "WebAssembly & Plugins" = "wasm.md" },
+    { "Live WASM Playground" = "https://rust.opengeoai.org/demo/" },
   ] },
   { "Reference" = [
     { "Models & Backends" = "models.md" },
+    { "Benchmarks" = "benchmarks.md" },
     { "Architecture & Roadmap" = "architecture.md" },
     { "Changelog" = "https://github.com/opengeos/geoai-rs/blob/main/CHANGELOG.md" },
     { "GitHub Releases" = "https://github.com/opengeos/geoai-rs/releases" },

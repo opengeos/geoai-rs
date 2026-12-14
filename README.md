@@ -4,7 +4,7 @@
 
 Pure-Rust GeoAI inference: run Segment Anything, DINOv2 change detection, SegFormer semantic segmentation, CLIP/SigLIP zero-shot classification, and optional ONNX Runtime models on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs), and write georeferenced vectors or rasters back in the source CRS with zero Python, PyTorch, or GDAL dependencies.
 
-Documentation: <https://rust.opengeoai.org>
+Documentation: <https://rust.opengeoai.org> | Live WASM Playground: <https://rust.opengeoai.org/demo/> | Benchmarks: <https://rust.opengeoai.org/benchmarks/>
 
 ![geoai-rs real-data showcase](https://raw.githubusercontent.com/opengeos/geoai-rs/main/docs/assets/geoai_showcase.png)
 
@@ -20,14 +20,18 @@ Documentation: <https://rust.opengeoai.org>
 
 ## Installation
 
-### CLI (Rust / Prebuilt Binaries)
+### CLI (Prebuilt Binaries / Rust)
 
 ```bash
-# Install from crates.io (requires Rust 1.95+)
-cargo install geoai-cli
+# Linux & macOS one-line installer
+curl -LsSf https://rust.opengeoai.org/install.sh | sh
 
-# Or download a prebuilt binary from GitHub Releases:
-# https://github.com/opengeos/geoai-rs/releases
+# Windows PowerShell one-line installer
+powershell -ExecutionPolicy ByPass -c "irm https://rust.opengeoai.org/install.ps1 | iex"
+
+# Or via cargo-binstall / crates.io (Rust 1.95+)
+cargo binstall geoai-cli
+cargo install geoai-cli
 ```
 
 For Apple Silicon GPU (`--features metal`), macOS Accelerate (`--features accelerate`), NVIDIA CUDA (`--features cuda`), or Intel MKL (`--features mkl`), see the [Installation Guide](https://rust.opengeoai.org/installation/).

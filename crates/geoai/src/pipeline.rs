@@ -9,6 +9,7 @@ use terrio::{Layer, VectorWriteOptions};
 
 use crate::cache::{CachedTile, StretchCacheKey, TileCacheKey, TileEmbeddingCache};
 use crate::prompts::reproject_prompts;
+use crate::raster::for_each_prefetched_tile;
 use crate::vectorize::{
     CroppedMask, VectorizeOptions, build_layer_and_masks, deduplicate_polygons,
     extract_mask_polygons, write_masks_raster,
@@ -470,46 +471,51 @@ pub fn auto_mask_raster<S: Segmenter>(
     let mut all_polys = Vec::new();
     let mut processed_tiles = 0usize;
 
-    for (tile_idx, window) in windows.into_iter().enumerate() {
-        let (tile, valid) = raster.read_tile(window, &read_cfg)?;
-        if !valid.iter().any(|&v| v) {
-            continue;
-        }
-        let tile_gt = *tile.transform();
-        let masks = auto_mask_tile_with_valid(segmenter, &tile, Some(&valid), &req.auto_mask)?;
-        processed_tiles += 1;
-
-        let check_left = window.col_off > aoi.col_off;
-        let check_top = window.row_off > aoi.row_off;
-        let check_right = window.end_col() < aoi.end_col();
-        let check_bottom = window.end_row() < aoi.end_row();
-
-        for mask in masks {
-            if req.drop_border_margin > 0
-                && planned_tiles > 1
-                && should_drop_clipped_seam_mask(
-                    &mask,
-                    req.drop_border_margin,
-                    overlap,
-                    check_left,
-                    check_top,
-                    check_right,
-                    check_bottom,
-                )
-            {
-                continue;
+    for_each_prefetched_tile(
+        &mut raster,
+        &windows,
+        &read_cfg,
+        |tile_idx, window, tile, valid| {
+            if !valid.iter().any(|&v| v) {
+                return Ok(());
             }
-            let extracted = extract_mask_polygons(
-                &mask,
-                &tile_gt,
-                &raster_crs,
-                Some(&valid),
-                tile_idx,
-                &req.vectorize,
-            )?;
-            all_polys.extend(extracted);
-        }
-    }
+            let tile_gt = *tile.transform();
+            let masks = auto_mask_tile_with_valid(segmenter, &tile, Some(&valid), &req.auto_mask)?;
+            processed_tiles += 1;
+
+            let check_left = window.col_off > aoi.col_off;
+            let check_top = window.row_off > aoi.row_off;
+            let check_right = window.end_col() < aoi.end_col();
+            let check_bottom = window.end_row() < aoi.end_row();
+
+            for mask in masks {
+                if req.drop_border_margin > 0
+                    && planned_tiles > 1
+                    && should_drop_clipped_seam_mask(
+                        &mask,
+                        req.drop_border_margin,
+                        overlap,
+                        check_left,
+                        check_top,
+                        check_right,
+                        check_bottom,
+                    )
+                {
+                    continue;
+                }
+                let extracted = extract_mask_polygons(
+                    &mask,
+                    &tile_gt,
+                    &raster_crs,
+                    Some(&valid),
+                    tile_idx,
+                    &req.vectorize,
+                )?;
+                all_polys.extend(extracted);
+            }
+            Ok(())
+        },
+    )?;
 
     let deduped = deduplicate_polygons(all_polys, req.vectorize.cross_tile_iou_thresh);
     let (layer, masks) = build_layer_and_masks(deduped, &raster_crs, &req.vectorize)?;

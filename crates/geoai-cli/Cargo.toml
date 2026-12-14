@@ -16,6 +16,15 @@ authors.workspace = true
 name = "geoai"
 path = "src/main.rs"
 
+# `cargo binstall geoai-cli` installs prebuilt archives attached to GitHub Releases.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/geoai-cli-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "geoai-cli-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [features]
 default = []
 cuda = ["geoai/cuda", "geoai-mcp/cuda"]

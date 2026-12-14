@@ -566,3 +566,228 @@ fn clamped_window_for_span(
         height: target_h,
     }
 }
+
+/// Number of tiles buffered ahead by the background prefetch thread.
+const TILE_PREFETCH_DEPTH: usize = 2;
+
+type TileItem = Result<(usize, PixelWindow, ImageTile, Vec<bool>)>;
+type TilePairItem = Result<(
+    usize,
+    PixelWindow,
+    ImageTile,
+    Vec<bool>,
+    ImageTile,
+    Vec<bool>,
+)>;
+
+/// Reads `windows` from `raster` in deterministic order, overlapping disk or remote COG
+/// I/O on a scoped background thread (bounded to [`TILE_PREFETCH_DEPTH`] buffered tiles)
+/// with the caller's inference callback `f`.
+pub(crate) fn for_each_prefetched_tile<F>(
+    raster: &mut GeoRaster,
+    windows: &[PixelWindow],
+    config: &RasterReadConfig,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(usize, PixelWindow, ImageTile, Vec<bool>) -> Result<()>,
+{
+    if windows.len() <= 1 {
+        for (tile_idx, &window) in windows.iter().enumerate() {
+            let (tile, valid) = raster.read_tile(window, config)?;
+            f(tile_idx, window, tile, valid)?;
+        }
+        return Ok(());
+    }
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TileItem>(TILE_PREFETCH_DEPTH);
+        scope.spawn(move || {
+            for (tile_idx, &window) in windows.iter().enumerate() {
+                let item = raster
+                    .read_tile(window, config)
+                    .map(|(tile, valid)| (tile_idx, window, tile, valid));
+                let is_err = item.is_err();
+                if tx.send(item).is_err() || is_err {
+                    break;
+                }
+            }
+        });
+
+        let mut outcome = Ok(());
+        for item in &rx {
+            match item.and_then(|(tile_idx, window, tile, valid)| f(tile_idx, window, tile, valid))
+            {
+                Ok(()) => {}
+                Err(err) => {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+        }
+        // Drop the receiver before exiting the scope so the prefetch thread wakes and
+        // terminates immediately if `outcome` broke early while the channel was full.
+        drop(rx);
+        outcome
+    })
+}
+
+/// Reads matching `windows` from `before` and `after` rasters in deterministic order,
+/// overlapping tile I/O on a scoped background thread with the caller's inference callback.
+pub(crate) fn for_each_prefetched_tile_pair<F>(
+    before: &mut GeoRaster,
+    after: &mut GeoRaster,
+    windows: &[PixelWindow],
+    config: &RasterReadConfig,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(usize, PixelWindow, ImageTile, Vec<bool>, ImageTile, Vec<bool>) -> Result<()>,
+{
+    if windows.len() <= 1 {
+        for (tile_idx, &window) in windows.iter().enumerate() {
+            let (b_tile, b_valid) = before.read_tile(window, config)?;
+            let (a_tile, a_valid) = after.read_tile(window, config)?;
+            f(tile_idx, window, b_tile, b_valid, a_tile, a_valid)?;
+        }
+        return Ok(());
+    }
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TilePairItem>(TILE_PREFETCH_DEPTH);
+        scope.spawn(move || {
+            for (tile_idx, &window) in windows.iter().enumerate() {
+                let item = before.read_tile(window, config).and_then(|(bt, bv)| {
+                    after
+                        .read_tile(window, config)
+                        .map(|(at, av)| (tile_idx, window, bt, bv, at, av))
+                });
+                let is_err = item.is_err();
+                if tx.send(item).is_err() || is_err {
+                    break;
+                }
+            }
+        });
+
+        let mut outcome = Ok(());
+        for item in &rx {
+            match item
+                .and_then(|(tile_idx, window, bt, bv, at, av)| f(tile_idx, window, bt, bv, at, av))
+            {
+                Ok(()) => {}
+                Err(err) => {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        outcome
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geoai_core::{TileGrid, TileGridConfig};
+    use terrio::crs::SpatialRef;
+    use terrio::raster::{DataType, Raster, RasterData};
+    use terrio::{RasterDataset, RasterWriteOptions};
+
+    #[test]
+    fn prefetched_tile_reads_match_sequential_order_and_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi_tile.tif");
+        let (w, h) = (32usize, 32usize);
+        let mut data = vec![0u8; w * h * 3];
+        for b in 0..3 {
+            for r in 0..h {
+                for c in 0..w {
+                    data[b * w * h + r * w + c] = ((r * 7 + c * 3 + b * 41) % 251) as u8;
+                }
+            }
+        }
+        let crs = SpatialRef::from_epsg(32610).unwrap();
+        let raster = Raster {
+            cols: w,
+            rows: h,
+            bands: 3,
+            x_min: 500_000.0,
+            y_min: 4_199_968.0,
+            cell_size_x: 1.0,
+            cell_size_y: 1.0,
+            nodata: f64::NAN,
+            data_type: DataType::U8,
+            crs: crs.to_crs_info(),
+            metadata: Vec::new(),
+            data: RasterData::U8(data),
+        };
+        let mut ds = RasterDataset::new(raster, true);
+        ds.set_geo_transform([500_000.0, 1.0, 0.0, 4_200_000.0, 0.0, -1.0]);
+        terrio::write_raster_dataset(&ds, path.to_str().unwrap(), &RasterWriteOptions::default())
+            .unwrap();
+
+        let grid = TileGrid::new(
+            w,
+            h,
+            TileGridConfig {
+                tile_size: 16,
+                overlap: 4,
+            },
+        )
+        .unwrap();
+        let windows = grid.windows();
+        assert!(windows.len() >= 4);
+
+        let cfg = RasterReadConfig::default();
+        let mut seq_raster = GeoRaster::open(path.to_str().unwrap()).unwrap();
+        let mut expected = Vec::new();
+        for (idx, &win) in windows.iter().enumerate() {
+            let (tile, valid) = seq_raster.read_tile(win, &cfg).unwrap();
+            expected.push((idx, win, tile.rgb().to_vec(), valid));
+        }
+
+        let mut pre_raster = GeoRaster::open(path.to_str().unwrap()).unwrap();
+        let mut actual = Vec::new();
+        for_each_prefetched_tile(&mut pre_raster, &windows, &cfg, |idx, win, tile, valid| {
+            actual.push((idx, win, tile.rgb().to_vec(), valid));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(actual, expected);
+
+        // Verify paired prefetch (`change_detect_rasters`) matches sequential order too.
+        let mut pre_before = GeoRaster::open(path.to_str().unwrap()).unwrap();
+        let mut pre_after = GeoRaster::open(path.to_str().unwrap()).unwrap();
+        let mut pair_actual = Vec::new();
+        for_each_prefetched_tile_pair(
+            &mut pre_before,
+            &mut pre_after,
+            &windows,
+            &cfg,
+            |idx, win, bt, bv, at, av| {
+                assert_eq!(bt.rgb(), at.rgb());
+                assert_eq!(bv, av);
+                pair_actual.push((idx, win, bt.rgb().to_vec(), bv));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(pair_actual, expected);
+
+        // Verify early consumer error terminates cleanly without hanging.
+        let mut err_raster = GeoRaster::open(path.to_str().unwrap()).unwrap();
+        let mut seen = 0usize;
+        let err = for_each_prefetched_tile(&mut err_raster, &windows, &cfg, |idx, _, _, _| {
+            seen += 1;
+            if idx == 1 {
+                return Err(GeoAiError::InvalidInput("stop early".into()));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("stop early"));
+        assert_eq!(seen, 2);
+    }
+}

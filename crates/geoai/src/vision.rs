@@ -11,6 +11,7 @@ use terrio::{
     RasterWriteOptions, VectorWriteOptions,
 };
 
+use crate::raster::{for_each_prefetched_tile, for_each_prefetched_tile_pair};
 use crate::vectorize::{VectorizeOptions, build_layer_and_masks, extract_mask_polygons};
 use crate::{GeoAiError, GeoRaster, RasterInfo, RasterReadConfig, Result};
 
@@ -212,40 +213,48 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
     let mut count_buf = vec![0u32; total_px];
     let mut sim_sum = 0.0f64;
 
-    for win in grid.windows() {
-        let (b_tile, b_valid) = before.read_tile(win, &shared_cfg)?;
-        let (a_tile, a_valid) = after.read_tile(win, &shared_cfg)?;
-        let b_emb = embedder.embed_tile(&b_tile)?;
-        let a_emb = embedder.embed_tile(&a_tile)?;
-        sim_sum += f64::from(b_emb.cosine_similarity(&a_emb));
+    let windows = grid.windows();
+    let tile_count = windows.len();
+    for_each_prefetched_tile_pair(
+        &mut before,
+        &mut after,
+        &windows,
+        &shared_cfg,
+        |_tile_idx, win, b_tile, b_valid, a_tile, a_valid| {
+            let b_emb = embedder.embed_tile(&b_tile)?;
+            let a_emb = embedder.embed_tile(&a_tile)?;
+            sim_sum += f64::from(b_emb.cosine_similarity(&a_emb));
 
-        let (gh, gw, patch_diff) = b_emb.patch_change_map(&a_emb).ok_or_else(|| {
-            GeoAiError::InvalidInput(
-                "embedder did not return matching dense patch grids for change detection".into(),
-            )
-        })?;
-        if gh == 0 || gw == 0 || patch_diff.len() != gh * gw {
-            return Err(GeoAiError::InvalidInput(format!(
-                "invalid patch change map shape ({gh}x{gw}, len={})",
-                patch_diff.len()
-            )));
-        }
-
-        for row in 0..win.height {
-            let pr = ((row * gh) / win.height).min(gh - 1);
-            for col in 0..win.width {
-                let local = row * win.width + col;
-                if !b_valid[local] || !a_valid[local] {
-                    continue;
-                }
-                let pc = ((col * gw) / win.width).min(gw - 1);
-                let val = patch_diff[pr * gw + pc];
-                let dst = (win.row_off + row) * bw + (win.col_off + col);
-                sum_buf[dst] += val;
-                count_buf[dst] += 1;
+            let (gh, gw, patch_diff) = b_emb.patch_change_map(&a_emb).ok_or_else(|| {
+                GeoAiError::InvalidInput(
+                    "embedder did not return matching dense patch grids for change detection"
+                        .into(),
+                )
+            })?;
+            if gh == 0 || gw == 0 || patch_diff.len() != gh * gw {
+                return Err(GeoAiError::InvalidInput(format!(
+                    "invalid patch change map shape ({gh}x{gw}, len={})",
+                    patch_diff.len()
+                )));
             }
-        }
-    }
+
+            for row in 0..win.height {
+                let pr = ((row * gh) / win.height).min(gh - 1);
+                for col in 0..win.width {
+                    let local = row * win.width + col;
+                    if !b_valid[local] || !a_valid[local] {
+                        continue;
+                    }
+                    let pc = ((col * gw) / win.width).min(gw - 1);
+                    let val = patch_diff[pr * gw + pc];
+                    let dst = (win.row_off + row) * bw + (win.col_off + col);
+                    sum_buf[dst] += val;
+                    count_buf[dst] += 1;
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     let mut change_map = vec![-1.0f32; total_px];
     let mut valid_count = 0usize;
@@ -267,7 +276,6 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
     } else {
         0.0
     };
-    let tile_count = grid.windows().len();
     let global_similarity = if tile_count > 0 {
         (sim_sum / tile_count as f64) as f32
     } else {
@@ -450,49 +458,58 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     let mut best_dist = vec![f32::INFINITY; total_px];
     let mut model_class_names: Vec<String> = Vec::new();
 
-    for win in grid.windows() {
-        let (tile, valid) = raster.read_tile(win, &read_cfg)?;
-        let map = segmenter.segment_semantic(&tile)?;
-        let expected_len = win.width * win.height;
-        if map.width != win.width || map.height != win.height || map.class_ids.len() != expected_len
-        {
-            return Err(GeoAiError::InvalidInput(format!(
-                "segmenter returned {}x{} (len={}) for {}x{} tile",
-                map.width,
-                map.height,
-                map.class_ids.len(),
-                win.width,
-                win.height
-            )));
-        }
-        if model_class_names.is_empty() && !map.class_names.is_empty() {
-            model_class_names = map.class_names;
-        }
-        let cx = (win.width as f32 - 1.0) * 0.5;
-        let cy = (win.height as f32 - 1.0) * 0.5;
-        for row in 0..win.height {
-            for col in 0..win.width {
-                let local = row * win.width + col;
-                if !valid[local] {
-                    continue;
-                }
-                let cid = map.class_ids[local];
-                if cid == u16::MAX {
-                    return Err(GeoAiError::InvalidInput(
-                        "semantic class ID 65535 collides with the UInt16 NoData sentinel".into(),
-                    ));
-                }
-                let dst = (win.row_off + row) * w + (win.col_off + col);
-                let dx = col as f32 - cx;
-                let dy = row as f32 - cy;
-                let dist = dx * dx + dy * dy;
-                if dist < best_dist[dst] {
-                    best_dist[dst] = dist;
-                    class_ids[dst] = cid;
+    let windows = grid.windows();
+    for_each_prefetched_tile(
+        &mut raster,
+        &windows,
+        &read_cfg,
+        |_tile_idx, win, tile, valid| {
+            let map = segmenter.segment_semantic(&tile)?;
+            let expected_len = win.width * win.height;
+            if map.width != win.width
+                || map.height != win.height
+                || map.class_ids.len() != expected_len
+            {
+                return Err(GeoAiError::InvalidInput(format!(
+                    "segmenter returned {}x{} (len={}) for {}x{} tile",
+                    map.width,
+                    map.height,
+                    map.class_ids.len(),
+                    win.width,
+                    win.height
+                )));
+            }
+            if model_class_names.is_empty() && !map.class_names.is_empty() {
+                model_class_names = map.class_names;
+            }
+            let cx = (win.width as f32 - 1.0) * 0.5;
+            let cy = (win.height as f32 - 1.0) * 0.5;
+            for row in 0..win.height {
+                for col in 0..win.width {
+                    let local = row * win.width + col;
+                    if !valid[local] {
+                        continue;
+                    }
+                    let cid = map.class_ids[local];
+                    if cid == u16::MAX {
+                        return Err(GeoAiError::InvalidInput(
+                            "semantic class ID 65535 collides with the UInt16 NoData sentinel"
+                                .into(),
+                        ));
+                    }
+                    let dst = (win.row_off + row) * w + (win.col_off + col);
+                    let dx = col as f32 - cx;
+                    let dy = row as f32 - cy;
+                    let dist = dx * dx + dy * dy;
+                    if dist < best_dist[dst] {
+                        best_dist[dst] = dist;
+                        class_ids[dst] = cid;
+                    }
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     let mut class_histogram: HashMap<u16, usize> = HashMap::new();
     for &cid in &class_ids {
