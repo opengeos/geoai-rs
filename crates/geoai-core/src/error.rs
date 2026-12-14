@@ -10,6 +10,9 @@ pub enum Error {
     /// The buffer size implied by the dimensions does not fit in `usize`.
     #[error("dimensions {width} x {height} are too large")]
     DimensionOverflow { width: usize, height: usize },
+    /// A configuration parameter is invalid.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     /// A model backend failed; the backend's own error is kept as the source.
     #[error("model backend failed")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),

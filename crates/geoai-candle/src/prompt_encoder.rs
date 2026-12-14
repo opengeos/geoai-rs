@@ -1,0 +1,277 @@
+//! SAM prompt encoder supporting both point and bounding-box prompts.
+//!
+//! `candle-transformers` 0.11's `PromptEncoder::embed_boxes` concatenates corner
+//! embeddings along dim 1 of 2D `[B, C]` tensors, producing `[B, 2C]` instead of
+//! `[B, 2, C]`. This module loads the exact same `prompt_encoder.*` weights while
+//! preserving the 3D `[B, 2, C]` shape expected by `MaskDecoder`.
+
+use candle_core::{D, DType, IndexOp, Result, Tensor};
+use candle_nn::VarBuilder;
+use candle_transformers::models::segment_anything::LayerNorm2d;
+
+#[derive(Debug)]
+struct PositionEmbeddingRandom {
+    positional_encoding_gaussian_matrix: Tensor,
+}
+
+impl PositionEmbeddingRandom {
+    fn new(num_pos_feats: usize, vb: VarBuilder) -> Result<Self> {
+        let positional_encoding_gaussian_matrix =
+            vb.get((2, num_pos_feats), "positional_encoding_gaussian_matrix")?;
+        Ok(Self {
+            positional_encoding_gaussian_matrix,
+        })
+    }
+
+    fn pe_encoding(&self, coords: &Tensor) -> Result<Tensor> {
+        let coords = coords.affine(2.0, -1.0)?;
+        let coords = coords.broadcast_matmul(&self.positional_encoding_gaussian_matrix)?;
+        let coords = (coords * (2.0 * std::f64::consts::PI))?;
+        Tensor::cat(&[coords.sin()?, coords.cos()?], D::Minus1)
+    }
+
+    fn forward(&self, h: usize, w: usize) -> Result<Tensor> {
+        let device = self.positional_encoding_gaussian_matrix.device();
+        let x_embed = (Tensor::arange(0u32, w as u32, device)?.to_dtype(DType::F32)? + 0.5)?;
+        let y_embed = (Tensor::arange(0u32, h as u32, device)?.to_dtype(DType::F32)? + 0.5)?;
+        let x_embed = (x_embed / w as f64)?
+            .reshape((1, ()))?
+            .broadcast_as((h, w))?;
+        let y_embed = (y_embed / h as f64)?
+            .reshape(((), 1))?
+            .broadcast_as((h, w))?;
+        let coords = Tensor::stack(&[&x_embed, &y_embed], D::Minus1)?;
+        self.pe_encoding(&coords)?.permute((2, 0, 1))
+    }
+
+    fn forward_with_coords(
+        &self,
+        coords_input: &Tensor,
+        image_size: (usize, usize),
+    ) -> Result<Tensor> {
+        let coords0 = (coords_input.narrow(D::Minus1, 0, 1)? / image_size.1 as f64)?;
+        let coords1 = (coords_input.narrow(D::Minus1, 1, 1)? / image_size.0 as f64)?;
+        let coords = Tensor::cat(&[&coords0, &coords1], D::Minus1)?;
+        self.pe_encoding(&coords)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SamPromptEncoder {
+    pe_layer: PositionEmbeddingRandom,
+    point_embeddings: Vec<candle_nn::Embedding>,
+    not_a_point_embed: candle_nn::Embedding,
+    mask_downscaling_conv1: candle_nn::Conv2d,
+    mask_downscaling_ln1: LayerNorm2d,
+    mask_downscaling_conv2: candle_nn::Conv2d,
+    mask_downscaling_ln2: LayerNorm2d,
+    mask_downscaling_conv3: candle_nn::Conv2d,
+    no_mask_embed: candle_nn::Embedding,
+    image_embedding_size: (usize, usize),
+    input_image_size: (usize, usize),
+    embed_dim: usize,
+}
+
+impl SamPromptEncoder {
+    pub(crate) fn new(
+        embed_dim: usize,
+        image_embedding_size: (usize, usize),
+        input_image_size: (usize, usize),
+        mask_in_chans: usize,
+        vb: VarBuilder,
+    ) -> Result<Self> {
+        let pe_layer = PositionEmbeddingRandom::new(embed_dim / 2, vb.pp("pe_layer"))?;
+        let not_a_point_embed = candle_nn::embedding(1, embed_dim, vb.pp("not_a_point_embed"))?;
+        let no_mask_embed = candle_nn::embedding(1, embed_dim, vb.pp("no_mask_embed"))?;
+
+        let cfg = candle_nn::Conv2dConfig {
+            stride: 2,
+            ..Default::default()
+        };
+        let mask_downscaling_conv1 =
+            candle_nn::conv2d(1, mask_in_chans / 4, 2, cfg, vb.pp("mask_downscaling.0"))?;
+        let mask_downscaling_ln1 =
+            LayerNorm2d::new(mask_in_chans / 4, 1e-6, vb.pp("mask_downscaling.1"))?;
+        let mask_downscaling_conv2 = candle_nn::conv2d(
+            mask_in_chans / 4,
+            mask_in_chans,
+            2,
+            cfg,
+            vb.pp("mask_downscaling.3"),
+        )?;
+        let mask_downscaling_ln2 =
+            LayerNorm2d::new(mask_in_chans, 1e-6, vb.pp("mask_downscaling.4"))?;
+        let mask_downscaling_conv3 = candle_nn::conv2d(
+            mask_in_chans,
+            embed_dim,
+            1,
+            Default::default(),
+            vb.pp("mask_downscaling.6"),
+        )?;
+
+        let mut point_embeddings = Vec::with_capacity(4);
+        let vb_e = vb.pp("point_embeddings");
+        for i in 0..4 {
+            point_embeddings.push(candle_nn::embedding(1, embed_dim, vb_e.pp(i))?);
+        }
+
+        Ok(Self {
+            pe_layer,
+            point_embeddings,
+            not_a_point_embed,
+            mask_downscaling_conv1,
+            mask_downscaling_ln1,
+            mask_downscaling_conv2,
+            mask_downscaling_ln2,
+            mask_downscaling_conv3,
+            no_mask_embed,
+            image_embedding_size,
+            input_image_size,
+            embed_dim,
+        })
+    }
+
+    pub(crate) fn get_dense_pe(&self) -> Result<Tensor> {
+        self.pe_layer
+            .forward(self.image_embedding_size.0, self.image_embedding_size.1)?
+            .unsqueeze(0)
+    }
+
+    fn embed_masks(&self, masks: &Tensor) -> Result<Tensor> {
+        masks
+            .apply(&self.mask_downscaling_conv1)?
+            .apply(&self.mask_downscaling_ln1)?
+            .gelu()?
+            .apply(&self.mask_downscaling_conv2)?
+            .apply(&self.mask_downscaling_ln2)?
+            .gelu()?
+            .apply(&self.mask_downscaling_conv3)
+    }
+
+    fn embed_points(&self, points: &Tensor, labels: &Tensor, pad: bool) -> Result<Tensor> {
+        let points = (points + 0.5)?;
+        let dev = points.device();
+        let (points, labels) = if pad {
+            let padding_point = Tensor::zeros((points.dim(0)?, 1, 2), DType::F32, dev)?;
+            let padding_label = (Tensor::ones((labels.dim(0)?, 1), DType::F32, dev)? * (-1.0))?;
+            let points = Tensor::cat(&[&points, &padding_point], 1)?;
+            let labels = Tensor::cat(&[labels, &padding_label], 1)?;
+            (points, labels)
+        } else {
+            (points, labels.clone())
+        };
+        let point_embedding = self
+            .pe_layer
+            .forward_with_coords(&points, self.input_image_size)?;
+        let labels = labels.unsqueeze(2)?.broadcast_as(point_embedding.shape())?;
+        let zeros = point_embedding.zeros_like()?;
+        let point_embedding = labels.lt(0f32)?.where_cond(
+            &self
+                .not_a_point_embed
+                .embeddings()
+                .broadcast_as(zeros.shape())?,
+            &point_embedding,
+        )?;
+        let labels0 = labels.eq(0f32)?.where_cond(
+            &self.point_embeddings[0]
+                .embeddings()
+                .broadcast_as(zeros.shape())?,
+            &zeros,
+        )?;
+        let point_embedding = (point_embedding + labels0)?;
+        let labels1 = labels.eq(1f32)?.where_cond(
+            &self.point_embeddings[1]
+                .embeddings()
+                .broadcast_as(zeros.shape())?,
+            &zeros,
+        )?;
+        point_embedding + labels1
+    }
+
+    fn embed_boxes(&self, boxes: &Tensor) -> Result<Tensor> {
+        let boxes = (boxes + 0.5)?;
+        let coords = boxes.reshape(((), 2, 2))?;
+        let corner_embedding = self
+            .pe_layer
+            .forward_with_coords(&coords, self.input_image_size)?;
+        let ce1 = corner_embedding
+            .i((.., 0..1, ..))?
+            .broadcast_add(&self.point_embeddings[2].embeddings().unsqueeze(0)?)?;
+        let ce2 = corner_embedding
+            .i((.., 1..2, ..))?
+            .broadcast_add(&self.point_embeddings[3].embeddings().unsqueeze(0)?)?;
+        Tensor::cat(&[&ce1, &ce2], 1)
+    }
+
+    pub(crate) fn forward(
+        &self,
+        points: Option<(&Tensor, &Tensor)>,
+        boxes: Option<&Tensor>,
+        masks: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        let se_points = match points {
+            Some((coords, labels)) => Some(self.embed_points(coords, labels, boxes.is_none())?),
+            None => None,
+        };
+        let se_boxes = match boxes {
+            Some(boxes) => Some(self.embed_boxes(boxes)?),
+            None => None,
+        };
+        let sparse_embeddings = match (se_points, se_boxes) {
+            (Some(se_points), Some(se_boxes)) => Tensor::cat(&[se_points, se_boxes], 1)?,
+            (Some(se_points), None) => se_points,
+            (None, Some(se_boxes)) => se_boxes,
+            (None, None) => {
+                let dev = self.no_mask_embed.embeddings().device();
+                Tensor::zeros((1, 0, self.embed_dim), DType::F32, dev)?
+            }
+        };
+
+        let batch_size = sparse_embeddings.dim(0)?;
+        let dense_embeddings = match masks {
+            None => {
+                let emb = self.no_mask_embed.embeddings();
+                emb.reshape((1, (), 1, 1))?.expand((
+                    batch_size,
+                    emb.elem_count(),
+                    self.image_embedding_size.0,
+                    self.image_embedding_size.1,
+                ))?
+            }
+            Some(masks) => self.embed_masks(masks)?,
+        };
+        Ok((sparse_embeddings, dense_embeddings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+    use candle_nn::VarMap;
+
+    #[test]
+    fn box_and_point_embeddings_have_expected_3d_shapes() {
+        let dev = Device::Cpu;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let encoder = SamPromptEncoder::new(256, (64, 64), (1024, 1024), 16, vb).unwrap();
+
+        let boxes = Tensor::from_vec(vec![10.0f32, 20.0, 200.0, 300.0], (1, 4), &dev).unwrap();
+        let (sparse, dense) = encoder.forward(None, Some(&boxes), None).unwrap();
+        assert_eq!(sparse.dims(), &[1, 2, 256]);
+        assert_eq!(dense.dims(), &[1, 256, 64, 64]);
+
+        let pts = Tensor::from_vec(vec![50.0f32, 60.0], (1, 1, 2), &dev).unwrap();
+        let lbls = Tensor::from_vec(vec![1.0f32], (1, 1), &dev).unwrap();
+        let (sparse_both, dense_both) = encoder
+            .forward(Some((&pts, &lbls)), Some(&boxes), None)
+            .unwrap();
+        assert_eq!(sparse_both.dims(), &[1, 3, 256]);
+        assert_eq!(dense_both.dims(), &[1, 256, 64, 64]);
+
+        // Points without box add the padding token.
+        let (sparse_pts, _) = encoder.forward(Some((&pts, &lbls)), None, None).unwrap();
+        assert_eq!(sparse_pts.dims(), &[1, 2, 256]);
+    }
+}

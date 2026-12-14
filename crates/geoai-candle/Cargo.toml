@@ -1,0 +1,30 @@
+[package]
+name = "geoai-candle"
+description = "Pure-Rust Candle backend for geoai-rs (MobileSAM and Segment Anything)"
+readme = "../../README.md"
+keywords = ["gis", "geoai", "segment-anything", "candle", "remote-sensing"]
+categories = ["science::geo", "computer-vision"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["hub"]
+hub = ["dep:hf-hub", "dep:sha2"]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
+mkl = ["candle-core/mkl", "candle-nn/mkl", "candle-transformers/mkl"]
+
+[dependencies]
+geoai-core.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
+candle-transformers.workspace = true
+safetensors.workspace = true
+thiserror.workspace = true
+hf-hub = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }

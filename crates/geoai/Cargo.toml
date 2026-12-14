@@ -1,0 +1,32 @@
+[package]
+name = "geoai"
+description = "Pure-Rust GeoAI inference pipeline built on terrio and Candle"
+readme = "../../README.md"
+keywords = ["gis", "geoai", "segment-anything", "cog", "remote-sensing"]
+categories = ["science::geo", "computer-vision"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["candle"]
+candle = ["dep:geoai-candle"]
+cuda = ["geoai-candle?/cuda"]
+metal = ["geoai-candle?/metal"]
+accelerate = ["geoai-candle?/accelerate"]
+mkl = ["geoai-candle?/mkl"]
+
+[dependencies]
+geoai-core.workspace = true
+geoai-candle = { workspace = true, optional = true }
+terrio.workspace = true
+geo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

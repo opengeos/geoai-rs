@@ -62,6 +62,59 @@ impl ImageTile {
     }
 }
 
+/// Half-open pixel bounding box `[col_min, col_max) x [row_min, row_max)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelBox {
+    /// Inclusive left column.
+    pub col_min: usize,
+    /// Inclusive top row.
+    pub row_min: usize,
+    /// Exclusive right column.
+    pub col_max: usize,
+    /// Exclusive bottom row.
+    pub row_max: usize,
+}
+
+impl PixelBox {
+    /// Width of the box in pixels.
+    pub fn width(&self) -> usize {
+        self.col_max.saturating_sub(self.col_min)
+    }
+
+    /// Height of the box in pixels.
+    pub fn height(&self) -> usize {
+        self.row_max.saturating_sub(self.row_min)
+    }
+
+    /// Area of the box in pixels.
+    pub fn area(&self) -> usize {
+        self.width().saturating_mul(self.height())
+    }
+
+    /// Intersection over union with `other`.
+    pub fn iou(&self, other: &Self) -> f32 {
+        let inter_col_min = self.col_min.max(other.col_min);
+        let inter_row_min = self.row_min.max(other.row_min);
+        let inter_col_max = self.col_max.min(other.col_max);
+        let inter_row_max = self.row_max.min(other.row_max);
+
+        let inter_w = inter_col_max.saturating_sub(inter_col_min) as u128;
+        let inter_h = inter_row_max.saturating_sub(inter_row_min) as u128;
+        let inter = inter_w * inter_h;
+        if inter == 0 {
+            return 0.0;
+        }
+        let area_a = self.width() as u128 * self.height() as u128;
+        let area_b = other.width() as u128 * other.height() as u128;
+        let union = area_a + area_b - inter;
+        if union == 0 {
+            0.0
+        } else {
+            (inter as f64 / union as f64) as f32
+        }
+    }
+}
+
 /// A binary mask returned by a model for one tile, with its quality score.
 #[derive(Debug, Clone)]
 pub struct Mask {
@@ -69,6 +122,7 @@ pub struct Mask {
     height: usize,
     data: Vec<bool>,
     score: f32,
+    stability_score: Option<f32>,
 }
 
 impl Mask {
@@ -92,7 +146,14 @@ impl Mask {
             height,
             data,
             score,
+            stability_score: None,
         })
+    }
+
+    /// Attaches a SAM-style mask stability score to this mask.
+    pub fn with_stability_score(mut self, stability_score: f32) -> Self {
+        self.stability_score = Some(stability_score);
+        self
     }
 
     /// Width in pixels.
@@ -103,6 +164,11 @@ impl Mask {
     /// Height in pixels.
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Row-major boolean mask buffer.
+    pub fn data(&self) -> &[bool] {
+        &self.data
     }
 
     /// Whether the pixel at (column, row) is inside the mask.
@@ -117,9 +183,154 @@ impl Mask {
         self.score
     }
 
+    /// Optional stability score computed from raw mask logits.
+    pub fn stability_score(&self) -> Option<f32> {
+        self.stability_score
+    }
+
     /// Number of pixels inside the mask.
     pub fn area(&self) -> usize {
         self.data.iter().filter(|&&v| v).count()
+    }
+
+    /// Tight bounding box of foreground pixels, or `None` when the mask is empty.
+    pub fn bbox(&self) -> Option<PixelBox> {
+        let mut col_min = usize::MAX;
+        let mut row_min = usize::MAX;
+        let mut col_max = 0;
+        let mut row_max = 0;
+        let mut any = false;
+        for row in 0..self.height {
+            let row_start = row * self.width;
+            for col in 0..self.width {
+                if self.data[row_start + col] {
+                    any = true;
+                    col_min = col_min.min(col);
+                    row_min = row_min.min(row);
+                    col_max = col_max.max(col + 1);
+                    row_max = row_max.max(row + 1);
+                }
+            }
+        }
+        any.then_some(PixelBox {
+            col_min,
+            row_min,
+            col_max,
+            row_max,
+        })
+    }
+
+    /// Pixel-level intersection over union with another mask of the same shape.
+    ///
+    /// Returns `0.0` when the masks have different dimensions or both are empty.
+    pub fn iou(&self, other: &Self) -> f32 {
+        if self.width != other.width || self.height != other.height {
+            return 0.0;
+        }
+        let (Some(b1), Some(b2)) = (self.bbox(), other.bbox()) else {
+            return 0.0;
+        };
+        self.iou_with_boxes(b1, self.area(), other, b2, other.area())
+    }
+
+    /// Fast pixel-level intersection over union using precomputed bounding boxes
+    /// and pixel areas, scanning only the intersection of the two boxes.
+    pub fn iou_with_boxes(
+        &self,
+        self_box: PixelBox,
+        self_area: usize,
+        other: &Self,
+        other_box: PixelBox,
+        other_area: usize,
+    ) -> f32 {
+        if self.width != other.width || self.height != other.height {
+            return 0.0;
+        }
+        let c0 = self_box.col_min.max(other_box.col_min);
+        let r0 = self_box.row_min.max(other_box.row_min);
+        let c1 = self_box.col_max.min(other_box.col_max).min(self.width);
+        let r1 = self_box.row_max.min(other_box.row_max).min(self.height);
+        if c0 >= c1 || r0 >= r1 {
+            return 0.0;
+        }
+        let mut inter = 0usize;
+        for row in r0..r1 {
+            let row_off = row * self.width;
+            for col in c0..c1 {
+                let idx = row_off + col;
+                if self.data[idx] && other.data[idx] {
+                    inter += 1;
+                }
+            }
+        }
+        let union = self_area + other_area - inter;
+        if union == 0 {
+            0.0
+        } else {
+            inter as f32 / union as f32
+        }
+    }
+
+    /// Extracts the mask cropped tightly to `bbox` in row-major order.
+    pub fn crop(&self, bbox: PixelBox) -> Vec<bool> {
+        let c1 = bbox.col_max.min(self.width);
+        let r1 = bbox.row_max.min(self.height);
+        let w = c1.saturating_sub(bbox.col_min);
+        let h = r1.saturating_sub(bbox.row_min);
+        let mut out = Vec::with_capacity(w * h);
+        for row in bbox.row_min..r1 {
+            let start = row * self.width + bbox.col_min;
+            out.extend_from_slice(&self.data[start..start + w]);
+        }
+        out
+    }
+
+    /// Clears mask pixels where `valid[i]` is `false` (for example raster NoData).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BufferSize`] when `valid.len() != width * height`.
+    pub fn apply_valid_mask(&mut self, valid: &[bool]) -> Result<()> {
+        if valid.len() != self.data.len() {
+            return Err(Error::BufferSize {
+                expected: self.data.len(),
+                actual: valid.len(),
+            });
+        }
+        for (m, &ok) in self.data.iter_mut().zip(valid.iter()) {
+            if !ok {
+                *m = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if any foreground pixel lies within `margin` pixels of any
+    /// enabled edge (used to suppress objects clipped by internal tile seams).
+    pub fn touches_border(
+        &self,
+        margin: usize,
+        check_left: bool,
+        check_top: bool,
+        check_right: bool,
+        check_bottom: bool,
+    ) -> bool {
+        let Some(bbox) = self.bbox() else {
+            return false;
+        };
+        if check_left && bbox.col_min <= margin {
+            return true;
+        }
+        if check_top && bbox.row_min <= margin {
+            return true;
+        }
+        if check_right && bbox.col_max >= self.width.saturating_sub(margin) {
+            return true;
+        }
+        if check_bottom && bbox.row_max >= self.height.saturating_sub(margin) {
+            return true;
+        }
+        false
     }
 }
 
@@ -155,12 +366,44 @@ mod tests {
     }
 
     #[test]
-    fn mask_lookup_and_area() {
-        let mask = Mask::new(2, 2, vec![true, false, false, true], 0.9).unwrap();
-        assert!(mask.get(0, 0));
-        assert!(!mask.get(1, 0));
+    fn mask_lookup_area_bbox_and_iou() {
+        let mask = Mask::new(
+            3,
+            3,
+            vec![false, false, false, false, true, true, false, true, false],
+            0.9,
+        )
+        .unwrap()
+        .with_stability_score(0.95);
         assert!(mask.get(1, 1));
+        assert!(!mask.get(0, 0));
         assert!(!mask.get(5, 5));
-        assert_eq!(mask.area(), 2);
+        assert_eq!(mask.area(), 3);
+        assert_eq!(mask.stability_score(), Some(0.95));
+        assert_eq!(
+            mask.bbox(),
+            Some(PixelBox {
+                col_min: 1,
+                row_min: 1,
+                col_max: 3,
+                row_max: 3,
+            })
+        );
+
+        let other = Mask::new(
+            3,
+            3,
+            vec![false, false, false, false, true, false, false, true, true],
+            0.8,
+        )
+        .unwrap();
+        assert!((mask.iou(&other) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mask_apply_valid_mask_clears_nodata() {
+        let mut mask = Mask::new(2, 2, vec![true, true, true, false], 0.9).unwrap();
+        mask.apply_valid_mask(&[true, false, true, true]).unwrap();
+        assert_eq!(mask.data(), &[true, false, true, false]);
     }
 }

@@ -1,14 +1,34 @@
 [workspace]
 resolver = "3"
-members = ["crates/geoai-core"]
+members = [
+    "crates/geoai-core",
+    "crates/geoai-candle",
+    "crates/geoai",
+    "crates/geoai-cli",
+]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
 license = "MIT"
-rust-version = "1.90"
+rust-version = "1.95"
 repository = "https://github.com/opengeos/geoai-rs"
 authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 
 [workspace.dependencies]
+geoai-core = { path = "crates/geoai-core", version = "0.0.1" }
+geoai-candle = { path = "crates/geoai-candle", version = "0.0.1" }
+geoai = { path = "crates/geoai", version = "0.0.1" }
 thiserror = "2"
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
+safetensors = "0.8"
+sha2 = "0.11"
+terrio = { version = "0.13", default-features = false, features = ["geotiff", "remote", "sqlite", "flatgeobuf", "parquet", "jp2"] }
+geo = "0.34"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
