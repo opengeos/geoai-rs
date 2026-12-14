@@ -1,14 +1,10 @@
 name: Release
 
-# On version tags (v*), builds cross-platform `geoai` CLI archives via release-build.yml,
-# publishes `geoai-core`, `geoai-candle`, `geoai`, and `geoai-cli` to crates.io via
-# Trusted Publishing (environment `crates-io`), and attaches the CLI archives and checksums
-# to the GitHub release.
-#
-# When `python/` (`geoai-rs` on PyPI, environment `pypi`) and `js/` (`geoai-wasm` on npm,
-# environment `npm`) land in M3/M4, their publishing jobs will be added to this workflow under
-# the same trusted-publisher environments. The PyPI sdist (.tar.gz) and wheel build jobs must
-# include and verify `LICENSE` inside both archives (matching terrio's release-build.yml).
+# On version tags (v*), builds cross-platform `geoai` CLI archives, Python `geoai-rs`
+# wheels/sdist, and the `geoai-wasm` npm tarball via release-build.yml, publishes
+# `geoai-core`, `geoai-candle`, `geoai`, and `geoai-cli` to crates.io (environment `crates-io`),
+# `geoai-rs` to PyPI (environment `pypi`), and `geoai-wasm` to npm (environment `npm`) via
+# OIDC Trusted Publishing, and attaches the CLI archives and checksums to the GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -190,8 +186,70 @@ jobs:
           packages-dir: dist
           skip-existing: true
 
+  npm:
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: dist
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing on npm requires npm 11.5.1 or later; pin explicitly.
+      - run: npm install -g npm@12.2.2
+      # Trusted publishing on npm requires the package to be bootstrapped once before its
+      # trusted publisher can be attached on npmjs.com (environment: npm).
+      - name: Verify geoai-wasm has been bootstrapped on npm
+        run: |
+          set -euo pipefail
+          if out=$(npm view geoai-wasm name 2>&1); then
+            echo "geoai-wasm exists on npm"
+          elif grep -q E404 <<< "$out"; then
+            echo "::error::Publish geoai-wasm manually once and configure its Trusted Publisher on npmjs.com (environment: npm) before tagging a release."
+            exit 1
+          else
+            echo "$out" >&2
+            echo "::error::npm could not be queried for geoai-wasm. Nothing was published."
+            exit 1
+          fi
+      - name: Publish geoai-wasm unless this version is already on npm
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          shopt -s nullglob
+          tarballs=(dist/geoai-wasm-*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 geoai-wasm tarball in dist/, found ${#tarballs[@]}."
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          version=$(tar -xOf "$tarball" package/package.json | jq -r '.version')
+          if [ "$version" != "$tag_version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match geoai-wasm tarball version $version."
+            exit 1
+          fi
+          if out=$(npm view "geoai-wasm@$version" version 2>&1); then
+            echo "geoai-wasm $version is already on npm"
+          elif ! grep -q E404 <<< "$out"; then
+            echo "$out" >&2
+            echo "::error::npm could not be queried for geoai-wasm@$version. Nothing was published."
+            exit 1
+          elif [[ "$version" == *-* ]]; then
+            npm publish "$tarball" --access public --tag next
+          else
+            npm publish "$tarball" --access public
+          fi
+
   github-release:
-    needs: [build, crates, pypi]
+    needs: [build, crates, pypi, npm]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

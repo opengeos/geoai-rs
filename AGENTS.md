@@ -52,6 +52,6 @@ Opt-in MobileSAM parity test (downloads weights, run in release mode): `cargo te
 
 - **Merge queue**: `main` uses a GitHub merge queue; merge approved green PRs with `gh pr merge <N> --squash` (omit `--delete-branch`).
 - **Context pointers**:
-  - Release workflow and Trusted Publishing (crates.io, PyPI, GitHub Releases): read `.github/workflows/release.yml` and `.github/workflows/release-build.yml` before bumping versions, adding crates/packages, or cutting tags.
+  - Release workflow and Trusted Publishing (crates.io, PyPI, npm, GitHub Releases): read `.github/workflows/release.yml` and `.github/workflows/release-build.yml` before bumping versions, adding crates/packages, or cutting tags.
   - Documentation navigation and Zensical extensions (including Mermaid `custom_fences`): read `zensical.toml` and `docs/` when adding CLI subcommands, models, or public APIs.
   - Design principles and crate boundaries: read `docs/architecture.md` when introducing new crates or traits.

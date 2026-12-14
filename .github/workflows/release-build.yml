@@ -1,7 +1,7 @@
 name: Release build
 
 # Builds the release artifacts (cross-platform `geoai` CLI archives, Python `geoai-rs`
-# wheels, and PyPI sdist with LICENSE verification).
+# wheels and sdist with LICENSE verification, and the `geoai-wasm` npm tarball).
 # Called by release.yml (which publishes on v* tags) and release-dry-run.yml (which
 # verifies every artifact on demand without publishing).
 on:
@@ -117,3 +117,75 @@ jobs:
         with:
           name: sdist
           path: python/dist/*.tar.gz
+
+  npm:
+    name: npm (geoai-wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: wasm-pack@0.15.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Verify js/package.json matches geoai-wasm crate version
+        run: |
+          set -euo pipefail
+          crate_ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "geoai-wasm") | .version')
+          pkg_ver=$(node -p "require('./js/package.json').version")
+          if [ "$crate_ver" != "$pkg_ver" ]; then
+            echo "::error::js/package.json version ($pkg_ver) does not match geoai-wasm crate version ($crate_ver)."
+            exit 1
+          fi
+      - name: Build WebAssembly and TypeScript wrapper
+        run: |
+          set -euo pipefail
+          node js/build.mjs web wasm-release
+          npm --prefix js ci
+          npm --prefix js run typecheck
+          npm --prefix js run build
+      - name: Pack and verify npm tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd js && npm pack --pack-destination ../dist)
+          shopt -s nullglob
+          tarballs=(dist/geoai-wasm-*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 geoai-wasm tarball in dist/, found ${#tarballs[@]}."
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          entries=$(tar -tzf "$tarball")
+          for required in \
+            package/LICENSE \
+            package/README.md \
+            package/package.json \
+            package/dist/index.js \
+            package/dist/index.d.ts \
+            package/dist/worker.js \
+            package/pkg/geoai_wasm.js \
+            package/pkg/geoai_wasm.d.ts \
+            package/pkg/geoai_wasm_bg.wasm; do
+            if ! grep -qx "$required" <<< "$entries"; then
+              echo "::error::Expected $required inside $tarball"
+              echo "$entries"
+              exit 1
+            fi
+          done
+          if grep -Eq '^package/pkg/(\.gitignore|package\.json)$' <<< "$entries"; then
+            echo "::error::Unexpected wasm-pack metadata file inside $tarball"
+            exit 1
+          fi
+          ls -lh "$tarball"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: dist/geoai-wasm-*.tgz

@@ -1,8 +1,8 @@
 name: Release dry run
 
 # Builds and checks everything a release publishes, without publishing: the cross-platform
-# command-line binaries (release-build.yml, as the release builds them) and the crates as
-# `cargo publish` packages and verifies them.
+# command-line binaries, Python wheels and sdist, and `geoai-wasm` npm tarball (via
+# release-build.yml) plus the crates as `cargo publish --dry-run` packages and verifies them.
 # Run by hand before tagging a release (Actions > Release dry run > Run workflow).
 on:
   workflow_dispatch:
