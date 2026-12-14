@@ -29,8 +29,10 @@ curl -LsSf https://rust.opengeoai.org/install.sh | sh
 # Windows PowerShell one-line installer
 powershell -ExecutionPolicy ByPass -c "irm https://rust.opengeoai.org/install.ps1 | iex"
 
-# Or via cargo-binstall / crates.io (Rust 1.95+)
+# Or install prebuilt binaries via cargo-binstall (no compile):
 cargo binstall geoai-cli
+
+# Or build from source via crates.io (Rust 1.95+):
 cargo install geoai-cli
 ```
 

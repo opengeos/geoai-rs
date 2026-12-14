@@ -381,6 +381,7 @@
       dragCurrent: null,
       geojson: null,
       lastSegmentPayload: null,
+      lastAutoMaskPayload: null,
     };
 
     function setStatus(el, text, cls = "") {
@@ -480,7 +481,15 @@
         else entry.reject(new Error(error));
       };
       worker.onerror = (ev) => {
-        setStatus(modelStatus, "Worker error: " + (ev.message || "failed to start Web Worker"), "err");
+        const msg = ev.message || "failed to start Web Worker";
+        setStatus(modelStatus, "Worker error: " + msg, "err");
+        const err = new Error(msg);
+        for (const entry of state.pending.values()) {
+          entry.reject(err);
+        }
+        state.pending.clear();
+        try { worker.terminate(); } catch {}
+        state.worker = null;
       };
       state.worker = worker;
       return worker;
@@ -623,15 +632,27 @@
 
     async function exportGeoJson() {
       if (!state.geojson) return null;
-      if (state.crs && state.lastSegmentPayload && state.modelReady && state.tileEncoded) {
-        try {
-          const res = await callWorker("segment", {
-            ...state.lastSegmentPayload,
-            dst_crs: "EPSG:4326",
-          });
-          return res.geojson;
-        } catch {
-          // Fall back to local conversion or native CRS if reprojection is unavailable.
+      if (state.crs && state.modelReady && state.tileEncoded) {
+        if (state.lastSegmentPayload) {
+          try {
+            const res = await callWorker("segment", {
+              ...state.lastSegmentPayload,
+              dst_crs: "EPSG:4326",
+            });
+            return res.geojson;
+          } catch {
+            // Fall back to local conversion or native CRS if reprojection is unavailable.
+          }
+        } else if (state.lastAutoMaskPayload && !/^(epsg:)?3857$/i.test(String(state.crs).trim())) {
+          try {
+            const res = await callWorker("autoMask", {
+              ...state.lastAutoMaskPayload,
+              dst_crs: "EPSG:4326",
+            });
+            return res.geojson;
+          } catch {
+            // Fall back to native CRS if reprojection is unavailable.
+          }
         }
       }
       if (state.crs && /^(epsg:)?3857$/i.test(String(state.crs).trim())) {
@@ -842,6 +863,7 @@
         const res = await callWorker("segment", payload);
         state.geojson = res.geojson;
         state.lastSegmentPayload = payload;
+        state.lastAutoMaskPayload = null;
         const count = res.geojson.features ? res.geojson.features.length : 0;
         const topScore = count > 0 && res.geojson.features[0].properties
           ? Number(res.geojson.features[0].properties.score).toFixed(3)
@@ -978,6 +1000,8 @@
         off.getContext("2d").drawImage(img, 0, 0, w, h);
         setVisualTile(off, [0, 1, 0, h, 0, -1], null, null, file.name);
         if (state.modelReady) await encodeActiveTile();
+      } catch (err) {
+        runStatus.textContent = "Failed to load image: " + (err instanceof Error ? err.message : String(err));
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -1072,17 +1096,19 @@
       updateButtons();
       runStatus.textContent = "Running automatic mask generation across tile (this takes a few seconds in WASM)...";
       try {
-        const res = await callWorker("autoMask", {
+        const autoPayload = {
           points_per_side: 8,
           pred_iou_thresh: 0.84,
           stability_score_thresh: 0.88,
           min_mask_region_area: 100,
-        });
+        };
+        const res = await callWorker("autoMask", autoPayload);
         state.points = [];
         state.bgPoints = [];
         state.boxes = [];
         state.geojson = res.geojson;
         state.lastSegmentPayload = null;
+        state.lastAutoMaskPayload = autoPayload;
         const count = res.geojson.features ? res.geojson.features.length : 0;
         metaBox.textContent = `Auto-mask produced ${count} polygon(s) in ${res.ms} ms\nCRS: ${state.crs || "pixel coordinates"}`;
         runStatus.textContent = `Auto-mask finished in ${res.ms} ms (${count} masks).`;
@@ -1107,10 +1133,14 @@
     });
 
     copyBtn.addEventListener("click", async () => {
-      const exported = await exportGeoJson();
-      if (!exported) return;
-      await navigator.clipboard.writeText(JSON.stringify(exported, null, 2));
-      runStatus.textContent = "Copied GeoJSON FeatureCollection to clipboard.";
+      try {
+        const exported = await exportGeoJson();
+        if (!exported) return;
+        await navigator.clipboard.writeText(JSON.stringify(exported, null, 2));
+        runStatus.textContent = "Copied GeoJSON FeatureCollection to clipboard.";
+      } catch (err) {
+        runStatus.textContent = "Could not copy to clipboard: " + (err instanceof Error ? err.message : String(err));
+      }
     });
 
     canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());

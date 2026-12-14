@@ -6,7 +6,7 @@
 
 ### Prebuilt Binary (One-Line Installer)
 
-Install the latest prebuilt release binary with SHA-256 checksum verification (no Rust toolchain required):
+Install the latest prebuilt release binary with SHA-256 download integrity checking (no Rust toolchain required):
 
 === "Linux & macOS"
 
