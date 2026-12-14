@@ -56,13 +56,13 @@ fn refine<S: Segmenter>(
 }
 ```
 
-For raster-level interactive workflows, `segment_raster_cached` wraps an LRU `TileEmbeddingCache` automatically.
+For raster-level interactive workflows, retain a caller-owned nonzero-capacity `TileEmbeddingCache` across requests and pass it (along with a model cache key) to `segment_raster_cached`.
 
 ## DINOv2 Change Detection, SegFormer, and CLIP/SigLIP
 
 ```rust
 use geoai::candle::{
-    CandleClip, CandleDinoV2, CandleSegFormer, DevicePreference, DinoV2Model, ZeroShotModel,
+    CandleClip, CandleDinoV2, CandleSegFormer, DevicePreference, DinoV2Model,
 };
 use geoai::{
     ChangeDetectRequest, ClassifyRequest, SemanticSegmentRequest, change_detect_rasters,
@@ -72,20 +72,20 @@ use geoai::{
 // 1. Dense DINOv2 patch-embedding change detection
 let mut dino = CandleDinoV2::from_hub(DinoV2Model::Small, DevicePreference::Auto)?;
 let mut cd_req = ChangeDetectRequest::new("before.tif", "after.tif");
-cd_req.threshold = 0.35;
+cd_req.threshold = Some(0.35);
 let cd_out = change_detect_rasters(&mut dino, &cd_req)?;
-cd_out.write_raster("change_map.tif")?;
+cd_out.write_change_raster("change_map.tif")?;
 
 // 2. Tiled SegFormer semantic segmentation
-let mut segformer = CandleSegFormer::from_hub(
+let mut segformer = CandleSegFormer::from_hf_repo(
     "nvidia/segformer-b0-finetuned-ade-512-512",
     DevicePreference::Auto,
 )?;
 let sem_out = semantic_segment_raster(&mut segformer, &SemanticSegmentRequest::new("scene.tif"))?;
 sem_out.write_output("landcover.tif")?;
 
-// 3. Zero-shot aerial classification with CLIP
-let mut clip = CandleClip::from_hub(ZeroShotModel::ClipVitBasePatch32, DevicePreference::Auto)?;
+// 3. Zero-shot aerial classification with CLIP (ViT-B/32)
+let mut clip = CandleClip::from_hub(DevicePreference::Auto)?;
 let cls_out = classify_raster(
     &mut clip,
     &ClassifyRequest::new(
@@ -109,6 +109,10 @@ use geoai::{SemanticSegmentRequest, semantic_segment_raster};
 let mut seg = OrtSemanticSegmenter::from_file(Path::new("model.onnx"))?;
 let mut req = SemanticSegmentRequest::new("scene.tif");
 req.polygonize = true;
+req.background_class = seg
+    .metadata()
+    .has_background_class
+    .and_then(|b| b.then_some(0));
 
 let out = semantic_segment_raster(&mut seg, &req)?;
 out.write_output("classes.tif")?;

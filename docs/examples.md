@@ -40,7 +40,8 @@ geoai auto-mask \
 Classify pixels across a raster with any Hugging Face SegFormer checkpoint, exporting either a `UInt16` class GeoTIFF or polygonized vector layers:
 
 ```bash
-geoai semantic-segment wa_building_image.tif \
+geoai semantic-segment \
+  https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif \
   --repo nvidia/segformer-b0-finetuned-ade-512-512 \
   --tile-size 512 \
   --overlap 64 \
@@ -64,7 +65,8 @@ geoai change-detect before.tif after.tif \
 Rank arbitrary candidate text descriptions against a raster tile:
 
 ```bash
-geoai classify wa_building_image.tif \
+geoai classify \
+  https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif \
   --model clip-vit-b-32 \
   --label "residential buildings and suburban roads" \
   --label "dense forest canopy" \
@@ -72,12 +74,15 @@ geoai classify wa_building_image.tif \
   --json
 ```
 
-## 6. Python `geoai` ONNX Export with `geoai-ort`
+## 6. Python `geoai` ONNX Semantic Segmentation with `geoai-ort`
 
-Run models exported from Python `geoai.export_pytorch_to_onnx` with automatic `<model>.onnx.json` sidecar discovery (honoring normalization, `input_shape`, `id2label`, and `box_format`):
+Run semantic segmentation models exported from Python `geoai.export_pytorch_to_onnx` with automatic `<model>.onnx.json` sidecar discovery (honoring normalization, `input_shape`, `id2label`, and `has_background_class`):
 
 ```bash
 ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
   cargo run -p geoai --features ort --example ort_sidecar_segment -- \
-  model.onnx wa_building_image.tif out_classes.tif out_polygons.geojson
+  model.onnx \
+  https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif \
+  out_classes.tif \
+  out_polygons.geojson
 ```

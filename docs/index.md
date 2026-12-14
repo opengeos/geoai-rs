@@ -78,6 +78,9 @@ Pure-Rust GeoAI inference: run Segment Anything (MobileSAM and SAM ViT-B/L/H), D
     await client.initFromUrl(
       "https://huggingface.co/lmz/candle-sam/resolve/8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97/mobile_sam-tiny-vitt.safetensors",
     );
+    const cogUrl =
+      "https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif";
+    const cogUint8Array = new Uint8Array(await (await fetch(cogUrl)).arrayBuffer());
     await client.setCogBytes(cogUint8Array);
     const geojson = await client.segment({
       points: [[-117.5991, 47.6519]],

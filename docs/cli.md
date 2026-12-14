@@ -61,7 +61,8 @@ geoai segment \
 - `--overview`: Optional 0-based overview level to read instead of full resolution.
 - `-o, --output`: Output format is detected from the extension (`.gpkg`, `.geojson`, `.fgb`, `.parquet`, `.shp`, or `.tif` for a raster output).
 - `--layer`: Output vector layer name (default: `masks`).
-- `--simplify`, `--sieve`, `--min-area`, `--eight-connected`, `--dst-crs`: Vectorization, filtering, and reprojection controls.
+- `--simplify`, `--sieve`, `--min-area`, `--eight-connected`: Vectorization and filtering controls.
+- `--dst-crs`: Reproject vector outputs to a target CRS (for example `EPSG:4326`); `.tif` raster outputs remain in the source raster CRS.
 - `--json`: Print a machine-readable JSON summary to stdout.
 
 ## `geoai auto-mask`
@@ -109,10 +110,9 @@ geoai semantic-segment scene.tif \
   --overlap 64 \
   -o classes.tif
 
-# Vectorize non-background classes to GeoPackage
+# Vectorize all predicted classes to GeoPackage (omit --background-class for ADE20K where class 0 is "wall")
 geoai semantic-segment scene.tif \
   --repo nvidia/segformer-b0-finetuned-ade-512-512 \
-  --background-class 0 \
   --sieve 16 \
   -o classes.gpkg
 ```

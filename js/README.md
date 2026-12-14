@@ -10,7 +10,7 @@ npm install geoai-wasm
 
 ## Quick Example (Browser Web Worker)
 
-Use `GeoAiWorkerClient` to keep MobileSAM image encoding and prompt decoding off the browser UI thread:
+Use `GeoAiWorkerClient` to keep MobileSAM image encoding and prompt decoding off the browser UI thread. Copy or serve `node_modules/geoai-wasm/pkg/` from your static public directory (for example `/pkg/geoai_wasm.js` alongside `/pkg/geoai_wasm_bg.wasm`), or pass a bundler-resolved asset URL (such as `new URL("geoai-wasm/wasm", import.meta.url).href`):
 
 ```ts
 import { GeoAiWorkerClient } from "geoai-wasm";
@@ -42,6 +42,7 @@ Requires the `wasm32-unknown-unknown` target and [`wasm-pack`](https://rustwasm.
 
 ```bash
 rustup target add wasm32-unknown-unknown
+cd js
 node build.mjs web wasm-release
 npm install
 npm run build

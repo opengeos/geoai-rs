@@ -48,28 +48,39 @@ To enable the optional ONNX Runtime backend (`geoai-ort`) for SAM 2/2.1/3, DETR/
 geoai = { version = "0.1", features = ["ort"] }
 ```
 
-By default `geoai-ort` uses dynamic loading (`load-dynamic`), looking up `libonnxruntime` via `ORT_DYLIB_PATH` or standard system library paths. To download and link prebuilt ONNX Runtime binaries automatically instead, depend on `geoai-ort` with `default-features = false, features = ["download-binaries"]`.
+By default `geoai` with `features = ["ort"]` enables `geoai-ort`'s `load-dynamic` feature, loading `libonnxruntime` at runtime via `ORT_DYLIB_PATH` or standard system library paths. Because Cargo unifies features across dependencies, adding `download-binaries` alongside `geoai/ort` will not disable `load-dynamic`; to bundle prebuilt ONNX Runtime binaries automatically instead, depend on `geoai` without the `ort` feature and add `geoai-ort` directly with `default-features = false, features = ["download-binaries"]`:
+
+```toml
+geoai = "0.1"
+geoai-ort = { version = "0.1", default-features = false, features = ["download-binaries"] }
+```
 
 ## Python Package (`geoai-rs`)
+
+Once published to PyPI (starting with the next release):
 
 ```bash
 pip install geoai-rs
 ```
 
-Or build from source in `python/` using `maturin`:
+Until then (or for development), build from source in `python/` using `maturin`:
 
 ```bash
 cd python
+python3 -m venv .venv && source .venv/bin/activate
+pip install maturin pytest
 maturin develop --release
 ```
 
 ## JavaScript / WebAssembly (`geoai-wasm`)
 
+Once published to npm (starting with the next release):
+
 ```bash
 npm install geoai-wasm
 ```
 
-See [WebAssembly & Plugins](wasm.md) for building `crates/geoai-wasm`, configuring the Web Worker, and integrating the GeoLibre and RustGIS plugins.
+See [WebAssembly & Plugins](wasm.md) for building `crates/geoai-wasm` from source, configuring the Web Worker, and integrating the GeoLibre and RustGIS plugins.
 
 ## Model Weights & Offline Cache
 
@@ -77,7 +88,7 @@ On first run, `geoai` automatically downloads safetensors weights from Hugging F
 
 - **SAM**: `lmz/candle-sam` (`mobile-sam`, `sam-vit-b`)
 - **DINOv2**: `lmz/candle-dino-v2` (`dinov2-small`)
-- **SegFormer**: any Hugging Face repo passed via `--repo` (for example `nvidia/segformer-b0-finetuned-ade-512-512`)
+- **SegFormer**: Hugging Face repos containing root-level `config.json` and a single `model.safetensors` file passed via `--repo` (for example `nvidia/segformer-b0-finetuned-ade-512-512`)
 - **CLIP / SigLIP**: `sentence-transformers/clip-ViT-B-32` + `openai/clip-vit-base-patch32` (`clip-vit-b-32`), `google/siglip-base-patch16-224` (`siglip-base-224`)
 
 You can pre-download SAM weights, inspect cached file paths, or pass local `.safetensors` files for fully offline runs:

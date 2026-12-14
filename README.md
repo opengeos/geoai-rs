@@ -150,7 +150,10 @@ cargo check --target wasm32-unknown-unknown -p geoai-wasm
 npm --prefix js run typecheck && npm --prefix js run build
 
 # Build and test Python bindings
-cd python && maturin develop && pytest tests
+cd python
+python3 -m venv .venv && source .venv/bin/activate
+pip install maturin pytest
+maturin develop && pytest tests
 ```
 
 Build the documentation site locally with [Zensical](https://zensical.org):

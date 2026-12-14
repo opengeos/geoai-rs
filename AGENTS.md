@@ -31,7 +31,7 @@ npm --prefix js run typecheck && npm --prefix js run build
 npm --prefix plugins/geolibre run typecheck && npm --prefix plugins/geolibre run build
 
 # Python bindings (run when editing python/)
-(cd python && maturin develop && pytest tests)
+(cd python && maturin build --out dist && maturin sdist --out dist && maturin develop && pytest tests)
 python3 .github/scripts/check-license-files.py python/dist/*.whl python/dist/*.tar.gz
 
 # Docs site (run when editing docs/ or zensical.toml)
