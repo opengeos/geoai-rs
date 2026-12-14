@@ -1,0 +1,223 @@
+name: Release
+
+# On version tags (v*), builds cross-platform `geoai` CLI archives, publishes the Rust crates
+# (`geoai-core`, `geoai-candle`, `geoai`, `geoai-cli`) to crates.io via Trusted Publishing
+# (environment `crates-io`), and attaches the CLI archives and checksums to the GitHub release.
+#
+# When `python/` (`geoai-rs` on PyPI, environment `pypi`) and `js/` (`geoai-wasm` on npm,
+# environment `npm`) land in M3/M4, their publishing jobs will be added to this workflow under
+# the same trusted-publisher environments.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    name: cli (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: stable
+          targets: ${{ matrix.platform.target }}
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked -p geoai-cli --target ${{ matrix.platform.target }}
+      - name: Check the binary runs
+        if: matrix.platform.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.platform.target }}/release/geoai"
+          "$bin" --version
+          "$bin" models list > /dev/null
+      - name: Package
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "geoai-cli") | .version')
+          name="geoai-cli-v$version-${{ matrix.platform.target }}"
+          mkdir -p "dist/$name"
+          cp LICENSE README.md "dist/$name/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "../target/${{ matrix.platform.target }}/release/geoai.exe" "$name/"
+            7z a -tzip -bd "$name.zip" "$name" > /dev/null
+            sha256sum "$name.zip" > "$name.zip.sha256"
+          else
+            cp "../target/${{ matrix.platform.target }}/release/geoai" "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          rm -r "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.platform.target }}
+          path: dist/*
+
+  crates:
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: crates-io
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: stable
+      # Trusted publishing on crates.io requires each crate to be bootstrapped once before
+      # its trusted publisher can be attached. Verify all four crates exist in the sparse
+      # index before uploading any crate in this job.
+      - name: Verify crates have been bootstrapped
+        run: |
+          set -euo pipefail
+          sparse_index_url() {
+            local lower="${1,,}"
+            printf 'https://index.crates.io/%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower"
+          }
+          for crate in geoai-core geoai-candle geoai geoai-cli; do
+            status=$(curl --silent --show-error --retry 5 --retry-delay 5 --max-time 60 \
+              -A "geoai-rs release (https://github.com/opengeos/geoai-rs)" \
+              -o /dev/null -w '%{http_code}' \
+              "$(sparse_index_url "$crate")")
+            if [ "$status" = "404" ]; then
+              echo "::error::Publish $crate manually and configure its trusted publisher on crates.io before tagging a release."
+              exit 1
+            elif [ "$status" != "200" ]; then
+              echo "::error::crates.io sparse index returned HTTP $status while checking $crate."
+              exit 1
+            fi
+          done
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish geoai-core, geoai-candle, geoai, and geoai-cli
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          curl_index() {
+            local budget="${1:-60}"
+            shift
+            local max_time=$(( budget < 60 ? budget : 60 ))
+            timeout "$budget" curl --silent --show-error --retry 5 --retry-delay 5 \
+              --max-time "$max_time" --retry-max-time "$budget" \
+              -A "geoai-rs release (https://github.com/opengeos/geoai-rs)" "$@"
+          }
+          sparse_index_url() {
+            local lower="${1,,}"
+            printf 'https://index.crates.io/%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower"
+          }
+          crate_version_in_index() {
+            local crate="$1"
+            local version="$2"
+            local budget="${3:-60}"
+            local url tmp status
+            url=$(sparse_index_url "$crate")
+            tmp=$(mktemp)
+            status=$(curl_index "$budget" -o "$tmp" -w '%{http_code}' "$url") || {
+              echo "crates.io sparse index request failed while checking $crate $version" >&2
+              rm -f "$tmp"
+              return 2
+            }
+            if [ "$status" = "404" ]; then
+              rm -f "$tmp"
+              return 1
+            elif [ "$status" != "200" ]; then
+              echo "crates.io sparse index returned HTTP $status while checking $crate $version" >&2
+              rm -f "$tmp"
+              return 2
+            fi
+            local jq_rc=0
+            jq -s -e --arg v "$version" 'any(.[]; .vers == $v)' "$tmp" > /dev/null || jq_rc=$?
+            rm -f "$tmp"
+            if [ "$jq_rc" -eq 0 ]; then
+              return 0
+            elif [ "$jq_rc" -eq 1 ]; then
+              return 1
+            fi
+            echo "::error::Failed to parse crates.io sparse index entry for $crate $version (jq exit $jq_rc)"
+            return 3
+          }
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          for crate in geoai-core geoai-candle geoai geoai-cli; do
+            version=$(echo "$metadata" | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+            rc=0
+            crate_version_in_index "$crate" "$version" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "$crate $version is already on crates.io"
+              continue
+            elif [ "$rc" -ne 1 ]; then
+              exit 1
+            fi
+            publish_log=$(mktemp)
+            if cargo publish -p "$crate" --locked 2>&1 | tee "$publish_log"; then
+              rm -f "$publish_log"
+            elif grep -Eq 'already uploaded|already exists on crates\.io index' "$publish_log" \
+              || crate_version_in_index "$crate" "$version"; then
+              rm -f "$publish_log"
+              echo "$crate $version is already uploaded to crates.io; waiting for index visibility"
+            else
+              rm -f "$publish_log"
+              exit 1
+            fi
+            if [ "$crate" != "geoai-cli" ]; then
+              deadline=$((SECONDS + 300))
+              while true; do
+                remaining=$((deadline - SECONDS))
+                if [ "$remaining" -gt 0 ]; then
+                  rc=0
+                  crate_version_in_index "$crate" "$version" "$remaining" || rc=$?
+                  if [ "$rc" -eq 0 ]; then
+                    echo "$crate $version is visible in the crates.io sparse index"
+                    break
+                  elif [ "$rc" -eq 3 ]; then
+                    exit 1
+                  fi
+                  remaining=$((deadline - SECONDS))
+                fi
+                if [ "$remaining" -le 0 ]; then
+                  echo "::error::Timed out after 300s waiting for $crate $version in the crates.io sparse index."
+                  exit 1
+                fi
+                sleep_for=$(( remaining < 10 ? remaining : 10 ))
+                echo "Waiting for $crate $version in crates.io sparse index (${remaining}s remaining)..."
+                sleep "$sleep_for"
+              done
+            fi
+          done
+
+  github-release:
+    needs: [cli, crates]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Attach the CLI binaries to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          gh release view "$tag" > /dev/null 2>&1 || gh release create "$tag" --verify-tag --generate-notes
+          gh release upload "$tag" dist/geoai-cli-* --clobber
