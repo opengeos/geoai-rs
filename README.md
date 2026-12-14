@@ -37,6 +37,9 @@ stack.
   `mkl` features).
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
 - `crates/geoai-mcp`: Model Context Protocol (MCP) stdio server with cached tile embeddings.
+- `crates/geoai-wasm` + `js/`: WebAssembly (`wasm32-unknown-unknown`) bindings and `geoai-wasm` Web Worker package.
+- `plugins/geolibre/` and `plugins/rustgis/`: GeoLibre MapLibre control and RustGIS WASM plugin.
+- `python/`: PyO3 + maturin Python bindings (`geoai-rs` on PyPI, `import geoai_rs`).
 - `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `info`, `models`, `mcp`).
 
 ## Development

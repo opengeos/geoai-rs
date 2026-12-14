@@ -1,0 +1,41 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "geoai-rs"
+dynamic = ["version"]
+description = "Pure-Rust GeoAI inference (Segment Anything with Candle and terrio) with zero PyTorch or GDAL dependencies"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Qiusheng Wu", email = "giswqs@gmail.com" }]
+keywords = ["geoai", "gis", "segment-anything", "mobilesam", "geotiff", "cog", "candle"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = ["numpy>=1.21"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://rust.opengeoai.org"
+Repository = "https://github.com/opengeos/geoai-rs"
+Issues = "https://github.com/opengeos/geoai-rs/issues"
+
+[tool.maturin]
+module-name = "geoai_rs._geoai"
+python-source = "python"
+manifest-path = "Cargo.toml"
+include = [
+    { path = "LICENSE", format = "sdist" },
+]
+exclude = ["dist/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

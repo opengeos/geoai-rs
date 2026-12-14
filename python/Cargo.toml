@@ -1,0 +1,32 @@
+[package]
+name = "geoai-py"
+description = "Python bindings for geoai-rs (pure-Rust GeoAI inference with Candle and terrio)"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+name = "_geoai"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = []
+cuda = ["geoai/cuda", "geoai-candle/cuda"]
+metal = ["geoai/metal", "geoai-candle/metal"]
+accelerate = ["geoai/accelerate", "geoai-candle/accelerate"]
+mkl = ["geoai/mkl", "geoai-candle/mkl"]
+
+[dependencies]
+geoai.workspace = true
+geoai-candle.workspace = true
+geoai-core.workspace = true
+numpy = "0.29"
+pyo3 = { version = "0.29", features = ["abi3-py310", "extension-module"] }
+serde_json.workspace = true
