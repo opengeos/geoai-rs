@@ -1692,8 +1692,10 @@ dependencies = [
  "getrandom 0.4.4",
  "hf-hub",
  "safetensors",
+ "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+ "tokenizers",
 ]
 
 [[package]]

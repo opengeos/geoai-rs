@@ -11,6 +11,7 @@ mod pipeline;
 mod prompts;
 mod raster;
 mod vectorize;
+mod vision;
 
 pub use cache::{CachedTile, TileCacheKey, TileEmbeddingCache};
 pub use error::{GeoAiError, Result};
@@ -26,4 +27,9 @@ pub use raster::{GeoRaster, RasterInfo, RasterReadConfig};
 pub use terrio::crs::SpatialRef;
 pub use vectorize::{
     CroppedMask, VectorizeOptions, mask_to_raster_dataset, masks_to_layer, write_masks_raster,
+};
+pub use vision::{
+    ChangeDetectOutput, ChangeDetectRequest, ClassifyOutput, ClassifyRequest,
+    SemanticSegmentOutput, SemanticSegmentRequest, change_detect_rasters, classify_raster,
+    semantic_segment_raster,
 };

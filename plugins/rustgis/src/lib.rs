@@ -137,16 +137,25 @@ fn encode_tile(req: &Request) -> Result<Value, String> {
 }
 
 fn segment_point(req: &Request) -> Result<Value, String> {
-    let (x, y) = match (
-        req.params.get("x").and_then(Value::as_f64),
-        req.params.get("y").and_then(Value::as_f64),
-    ) {
-        (Some(x), Some(y)) => (x, y),
-        _ => {
+    let (x, y) = match (req.params.get("x"), req.params.get("y")) {
+        (Some(xv), Some(yv)) => (
+            xv.as_f64().ok_or("'x' must be a number")?,
+            yv.as_f64().ok_or("'y' must be a number")?,
+        ),
+        (None, None) => {
             let view = host::view()?;
-            let cx = view["center"][0].as_f64().unwrap_or(0.0);
-            let cy = view["center"][1].as_f64().unwrap_or(0.0);
+            let cx = view["center"][0]
+                .as_f64()
+                .ok_or("host view has no center x")?;
+            let cy = view["center"][1]
+                .as_f64()
+                .ok_or("host view has no center y")?;
             (cx, cy)
+        }
+        _ => {
+            return Err(
+                "segment-point needs both 'x' and 'y', or neither to use the view center".into(),
+            );
         }
     };
     let layer_name = req.str("layer").unwrap_or("GeoAI Mask");

@@ -1,17 +1,25 @@
 //! Pure-Rust Candle inference backend for geoai-rs.
 //!
-//! Provides [`CandleSam`], implementing [`geoai_core::Segmenter`] for MobileSAM
-//! (TinyViT-5M) and SAM ViT-B/L/H using `huggingface/candle`.
+//! Provides [`CandleSam`] (MobileSAM and SAM ViT-B/L/H), [`CandleDinoV2`]
+//! (feature extraction and embedding change detection), [`CandleSegFormer`]
+//! (semantic segmentation), and [`CandleClip`] / [`CandleSigLip`] (zero-shot
+//! classification and text-guided ranking) using `huggingface/candle`.
 
+mod clip;
 mod device;
+mod dinov2;
 mod error;
 mod models;
 mod prompt_encoder;
 mod sam;
+mod segformer;
 
+pub use clip::{CandleClip, CandleSigLip, ZeroShotModel};
 pub use device::{DevicePreference, resolve_device};
+pub use dinov2::{CandleDinoV2, DinoV2Model};
 pub use error::{CandleError, Result};
 pub use models::{ModelSpec, SamModel};
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
 pub use models::{cached_model_path, download_hf_file, download_model};
 pub use sam::{CandleSam, SamEmbeddings};
+pub use segformer::{CandleSegFormer, SegFormerModel};
