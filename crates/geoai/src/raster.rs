@@ -625,8 +625,8 @@ where
                 }
             }
         }
-        // Drop the receiver before exiting the scope so the prefetch thread wakes and
-        // terminates immediately if `outcome` broke early while the channel was full.
+        // Drop the receiver before exiting the scope so the prefetch thread exits at its
+        // next send (after any in-flight tile read completes) if `outcome` broke early.
         drop(rx);
         outcome
     })

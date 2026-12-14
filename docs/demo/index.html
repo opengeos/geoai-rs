@@ -324,8 +324,10 @@
   </main>
 
   <script type="module">
-    const WASM_CDN = "https://cdn.jsdelivr.net/npm/geoai-wasm@latest/pkg/geoai_wasm.js";
-    const MODEL_URL = "https://huggingface.co/lmz/candle-sam/resolve/main/mobile_sam-tiny-vitt.safetensors";
+    const WASM_CDN = "https://cdn.jsdelivr.net/npm/geoai-wasm@0.2.0/pkg/geoai_wasm.js";
+    const MODEL_REVISION = "8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97";
+    const MODEL_URL = `https://huggingface.co/lmz/candle-sam/resolve/${MODEL_REVISION}/mobile_sam-tiny-vitt.safetensors`;
+    const MODEL_SHA256 = "5ad43a841b57cc798e2837e251c15aa9f602868a1780d195459383d117784cf7";
     const MODEL_CACHE_NAME = "geoai-wasm-models-v1";
     const MAX_EDGE = 512;
 
@@ -363,6 +365,7 @@
       modelReady: false,
       tileEncoded: false,
       busy: false,
+      encodeGen: 0,
       mode: "point",
       baseImage: null,       // Offscreen canvas holding current visual tile
       width: 512,
@@ -733,8 +736,22 @@
       }
     }
 
-    async function encodeActiveTile() {
+    async function verifySha256(buffer, expectedHex) {
+      if (!crypto || !crypto.subtle) return;
+      const digest = await crypto.subtle.digest("SHA-256", buffer);
+      const actualHex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      if (actualHex !== expectedHex) {
+        throw new Error(`MobileSAM weights SHA-256 mismatch (expected ${expectedHex.slice(0, 12)}..., got ${actualHex.slice(0, 12)}...)`);
+      }
+    }
+
+    async function encodeActiveTile(allowWhileBusy = false) {
       if (!state.modelReady) return;
+      if (state.busy && !allowWhileBusy) return;
+      const gen = ++state.encodeGen;
+      const prevBusy = state.busy;
       state.busy = true;
       updateButtons();
       try {
@@ -742,6 +759,7 @@
           runStatus.textContent = "Decoding GeoTIFF and encoding tile embedding in WebAssembly...";
           const copy = state.pendingCogBytes.slice();
           const res = await callWorker("setCogBytes", { bytes: copy.buffer }, [copy.buffer]);
+          if (gen !== state.encodeGen) return;
           state.width = res.info.width;
           state.height = res.info.height;
           state.gt = res.info.geotransform;
@@ -767,16 +785,21 @@
             { rgb: rgb.buffer, width: state.width, height: state.height, gt: state.gt, crs: state.crs },
             [rgb.buffer]
           );
+          if (gen !== state.encodeGen) return;
           state.tileEncoded = true;
           metaBox.textContent = `Tile encoded in ${res.ms} ms\nSize: ${state.width} x ${state.height} px\nCRS:  ${state.crs || "pixel coordinates"}\nPrompt decode reuses this embedding.`;
           runStatus.textContent = `Tile encoded in ${res.ms} ms! Click any object to decode a mask.`;
         }
         render();
       } catch (err) {
-        runStatus.textContent = "Encode failed: " + err.message;
+        if (gen === state.encodeGen) {
+          runStatus.textContent = "Encode failed: " + err.message;
+        }
       } finally {
-        state.busy = false;
-        updateButtons();
+        if (gen === state.encodeGen && !prevBusy) {
+          state.busy = false;
+          updateButtons();
+        }
       }
     }
 
@@ -822,9 +845,15 @@
           const cache = await caches.open(MODEL_CACHE_NAME);
           const cached = await cache.match(url);
           if (cached) {
-            progressBar.style.width = "100%";
-            setStatus(modelStatus, "Loaded MobileSAM weights from browser cache.", "ok");
-            return await cached.arrayBuffer();
+            const buf = await cached.arrayBuffer();
+            try {
+              await verifySha256(buf, MODEL_SHA256);
+              progressBar.style.width = "100%";
+              setStatus(modelStatus, "Loaded verified MobileSAM weights from browser cache.", "ok");
+              return buf;
+            } catch {
+              await cache.delete(url);
+            }
           }
         }
       } catch {
@@ -834,42 +863,46 @@
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} while downloading MobileSAM weights`);
       const total = Number(resp.headers.get("content-length") || 0);
+      let outBuf;
       if (!resp.body || !total) {
-        const buf = await resp.arrayBuffer();
-        progressBar.style.width = "100%";
-        return buf;
+        outBuf = await resp.arrayBuffer();
+      } else {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.byteLength;
+          const pct = Math.min(99, Math.round((received / total) * 100));
+          progressBar.style.width = `${pct}%`;
+          setStatus(modelStatus, `Downloading MobileSAM weights: ${(received / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB (${pct}%)`);
+        }
+        const out = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        outBuf = out.buffer;
       }
-      const reader = resp.body.getReader();
-      const chunks = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        received += value.byteLength;
-        const pct = Math.min(99, Math.round((received / total) * 100));
-        progressBar.style.width = `${pct}%`;
-        setStatus(modelStatus, `Downloading MobileSAM weights: ${(received / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB (${pct}%)`);
-      }
-      const out = new Uint8Array(received);
-      let offset = 0;
-      for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
+      setStatus(modelStatus, "Verifying SHA-256 checksum of MobileSAM weights...");
+      await verifySha256(outBuf, MODEL_SHA256);
       try {
         if ("caches" in window) {
           const cache = await caches.open(MODEL_CACHE_NAME);
-          await cache.put(url, new Response(out.buffer, { headers: { "content-type": "application/octet-stream" } }));
+          await cache.put(url, new Response(outBuf.slice(0), { headers: { "content-type": "application/octet-stream" } }));
         }
       } catch {
         // Ignore cache write quota errors.
       }
       progressBar.style.width = "100%";
-      return out.buffer;
+      return outBuf;
     }
 
     async function initModelFromBuffer(buffer) {
+      if (state.busy) return;
       state.busy = true;
       updateButtons();
       try {
@@ -877,7 +910,7 @@
         const res = await callWorker("init", { wasmUrl: WASM_CDN, weights: buffer }, [buffer]);
         state.modelReady = true;
         setStatus(modelStatus, `MobileSAM ready (geoai-wasm v${res.version}).`, "ok");
-        await encodeActiveTile();
+        await encodeActiveTile(true);
       } catch (err) {
         setStatus(modelStatus, "Failed to load model: " + err.message, "err");
       } finally {
@@ -889,6 +922,10 @@
 
     async function handleFile(file) {
       if (!file) return;
+      if (state.busy) {
+        runStatus.textContent = "Wait for the current operation to finish before loading another file.";
+        return;
+      }
       const lower = file.name.toLowerCase();
       if (lower.endsWith(".tif") || lower.endsWith(".tiff")) {
         const bytes = new Uint8Array(await file.arrayBuffer());

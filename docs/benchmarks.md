@@ -6,7 +6,7 @@ This page reports measured baseline numbers for `geoai-rs` on real public Cloud 
 
 - **CPU**: Intel Xeon w7-3445 (40 logical CPUs, pure-Rust CPU backend, no BLAS or GPU feature enabled)
 - **OS**: Linux `x86_64`
-- **Build profile**: `cargo build --release -p geoai-cli` (symbols stripped) and `wasm-release` (`wasm-opt -Os`)
+- **Build profile**: `cargo build --release -p geoai-cli` (symbols stripped) and `node js/build.mjs web release` (`--profile release` + `wasm-opt -Os`; see `wasm-release` for size-optimized fat-LTO builds)
 - **Dataset**: [`wa_building_image.tif`](https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif) (public remote COG)
 - **Model**: `mobile-sam` (`mobile_sam-tiny-vitt.safetensors`, ~40.6 MB)
 
@@ -34,7 +34,7 @@ This page reports measured baseline numbers for `geoai-rs` on real public Cloud 
 
 ```bash
 cargo build --release -p geoai-cli
-hyperfine --warmup 2 "./target/release/geoai --version"
+hyperfine --warmup 2 --runs 5 "./target/release/geoai --version"
 ./target/release/geoai info \
   https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif \
   --json
