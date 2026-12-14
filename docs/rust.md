@@ -98,7 +98,7 @@ println!("Top class: {} ({:.3})", cls_out.scores[0].label, cls_out.scores[0].sco
 
 ## Optional ONNX Runtime Backend (`--features ort`)
 
-Enable `geoai = { version = "0.1", features = ["ort"] }` to run SAM 2/2.1/3 ONNX pairs, DETR/RT-DETR detectors, and Python `geoai` models exported with `<model>.onnx.json` sidecar metadata through the exact same `geoai` geospatial pipeline:
+Enable `geoai = { version = "0.2", features = ["ort"] }` to run SAM 2/2.1/3 ONNX pairs, DETR/RT-DETR detectors, and Python `geoai` models exported with `<model>.onnx.json` sidecar metadata through the exact same `geoai` geospatial pipeline:
 
 ```rust
 use std::path::Path;

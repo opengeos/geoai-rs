@@ -68,5 +68,5 @@ plugins/
 All milestones in the initial roadmap ([GitHub Issue #4](https://github.com/opengeos/geoai-rs/issues/4)) are complete:
 
 - [x] **M1 & M2**: Core pipeline (`geoai-core`), Candle SAM backend (`geoai-candle`), `terrio` COG/vector pipeline (`geoai`), and `geoai-cli` (published as `v0.1.0` on crates.io).
-- [x] **M3**: Stdio MCP server (`geoai-mcp`) with cached tile embeddings, `geoai-wasm` + Web Worker JS wrapper (`js/`, targeting `geoai-wasm` on npm) for GeoLibre, and a `wasm32-unknown-unknown` plugin for RustGIS.
-- [x] **M4**: Python wheels (`python/`, `pyo3` + `maturin`, targeting `geoai-rs` on PyPI), additional Candle vision models (DINOv2, SegFormer, CLIP, SigLIP), and optional native `geoai-ort` (ONNX Runtime) backend.
+- [x] **M3**: Stdio MCP server (`geoai-mcp`) with cached tile embeddings, `geoai-wasm` + Web Worker JS wrapper (`geoai-wasm` on npm) for GeoLibre, and a `wasm32-unknown-unknown` plugin for RustGIS (released in `v0.2.0`).
+- [x] **M4**: Python wheels (`geoai-rs` on PyPI, `pyo3` + `maturin`), additional Candle vision models (DINOv2, SegFormer, CLIP, SigLIP), and optional native `geoai-ort` (ONNX Runtime) backend (released in `v0.2.0`).

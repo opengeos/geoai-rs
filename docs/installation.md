@@ -45,25 +45,23 @@ cargo add geoai
 To enable the optional ONNX Runtime backend (`geoai-ort`) for SAM 2/2.1/3, DETR/RT-DETR, and Python `geoai` `.onnx.json` sidecar models:
 
 ```toml
-geoai = { version = "0.1", features = ["ort"] }
+geoai = { version = "0.2", features = ["ort"] }
 ```
 
 By default `geoai` with `features = ["ort"]` enables `geoai-ort`'s `load-dynamic` feature, loading `libonnxruntime` at runtime via `ORT_DYLIB_PATH` or standard system library paths. Because Cargo unifies features across dependencies, adding `download-binaries` alongside `geoai/ort` will not disable `load-dynamic`; to bundle prebuilt ONNX Runtime binaries automatically instead, depend on `geoai` without the `ort` feature and add `geoai-ort` directly with `default-features = false, features = ["download-binaries"]`:
 
 ```toml
-geoai = "0.1"
-geoai-ort = { version = "0.1", default-features = false, features = ["download-binaries"] }
+geoai = "0.2"
+geoai-ort = { version = "0.2", default-features = false, features = ["download-binaries"] }
 ```
 
 ## Python Package (`geoai-rs`)
-
-Once published to PyPI (starting with the next release):
 
 ```bash
 pip install geoai-rs
 ```
 
-Until then (or for development), build from source in `python/` using `maturin`:
+Or build from source in `python/` using `maturin`:
 
 ```bash
 cd python
@@ -73,8 +71,6 @@ maturin develop --release
 ```
 
 ## JavaScript / WebAssembly (`geoai-wasm`)
-
-Once published to npm (starting with the next release):
 
 ```bash
 npm install geoai-wasm

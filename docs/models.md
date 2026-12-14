@@ -57,13 +57,13 @@ geoai classify scene.tif --model clip-vit-b-32 \
 For models that are not yet ported to Candle (such as SAM 2 / SAM 2.1 / SAM 3, DETR / RT-DETR, custom PyTorch models exported from Python `geoai`, or custom open-vocabulary `Detector` integrations like GroundingDINO), enable the optional `ort` feature on `geoai`:
 
 ```toml
-geoai = { version = "0.1", features = ["ort"] }
+geoai = { version = "0.2", features = ["ort"] }
 ```
 
 Default builds keep `ort` disabled so pure-Rust CLI and `wasm32-unknown-unknown` builds stay free of C/C++ runtime dependencies. By default `geoai-ort` uses `ort`'s `load-dynamic` mode (loading `libonnxruntime` at runtime via `ORT_DYLIB_PATH` or standard system paths). To bundle prebuilt ONNX Runtime binaries automatically instead of dynamic loading, disable default features on `geoai-ort`:
 
 ```toml
-geoai-ort = { version = "0.1", default-features = false, features = ["download-binaries"] }
+geoai-ort = { version = "0.2", default-features = false, features = ["download-binaries"] }
 ```
 
 ### Supported ONNX Workflows
