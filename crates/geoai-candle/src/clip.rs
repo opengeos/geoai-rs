@@ -38,22 +38,27 @@ impl ZeroShotModel {
         }
     }
 
-    /// Default Hugging Face `(owner, repo, weights_filename, tokenizer_filename)`.
+    /// Default Hugging Face `(owner, repo, filename)` for the safetensors weights.
     #[must_use]
-    pub const fn hf_source(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    pub const fn hf_weights_source(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::ClipVitBasePatch32 => (
-                "openai",
-                "clip-vit-base-patch32",
-                "model.safetensors",
-                "tokenizer.json",
+                "sentence-transformers",
+                "clip-ViT-B-32",
+                "0_CLIPModel/model.safetensors",
             ),
-            Self::SigLipBasePatch16_224 => (
-                "google",
-                "siglip-base-patch16-224",
-                "model.safetensors",
-                "tokenizer.json",
-            ),
+            Self::SigLipBasePatch16_224 => {
+                ("google", "siglip-base-patch16-224", "model.safetensors")
+            }
+        }
+    }
+
+    /// Default Hugging Face `(owner, repo, filename)` for the tokenizer JSON.
+    #[must_use]
+    pub const fn hf_tokenizer_source(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::ClipVitBasePatch32 => ("openai", "clip-vit-base-patch32", "tokenizer.json"),
+            Self::SigLipBasePatch16_224 => ("google", "siglip-base-patch16-224", "tokenizer.json"),
         }
     }
 }
@@ -94,9 +99,10 @@ impl CandleClip {
     /// Downloads CLIP ViT-B/32 weights and tokenizer from Hugging Face Hub.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hub(device: DevicePreference) -> Result<Self> {
-        let (owner, repo, weights_file, tok_file) = ZeroShotModel::ClipVitBasePatch32.hf_source();
-        let weights_path = crate::download_hf_file(owner, repo, weights_file)?;
-        let tok_path = crate::download_hf_file(owner, repo, tok_file)?;
+        let (w_owner, w_repo, weights_file) = ZeroShotModel::ClipVitBasePatch32.hf_weights_source();
+        let (t_owner, t_repo, tok_file) = ZeroShotModel::ClipVitBasePatch32.hf_tokenizer_source();
+        let weights_path = crate::download_hf_file(w_owner, w_repo, weights_file)?;
+        let tok_path = crate::download_hf_file(t_owner, t_repo, tok_file)?;
         Self::from_files(&weights_path, &tok_path, device)
     }
 
@@ -227,10 +233,12 @@ impl CandleSigLip {
     /// Downloads SigLIP Base Patch16-224 weights and tokenizer from Hugging Face Hub.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hub(device: DevicePreference) -> Result<Self> {
-        let (owner, repo, weights_file, tok_file) =
-            ZeroShotModel::SigLipBasePatch16_224.hf_source();
-        let weights_path = crate::download_hf_file(owner, repo, weights_file)?;
-        let tok_path = crate::download_hf_file(owner, repo, tok_file)?;
+        let (w_owner, w_repo, weights_file) =
+            ZeroShotModel::SigLipBasePatch16_224.hf_weights_source();
+        let (t_owner, t_repo, tok_file) =
+            ZeroShotModel::SigLipBasePatch16_224.hf_tokenizer_source();
+        let weights_path = crate::download_hf_file(w_owner, w_repo, weights_file)?;
+        let tok_path = crate::download_hf_file(t_owner, t_repo, tok_file)?;
         Self::from_files(&weights_path, &tok_path, device)
     }
 
