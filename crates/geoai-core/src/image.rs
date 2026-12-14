@@ -1,5 +1,13 @@
 use crate::{Error, GeoTransform, Result};
 
+/// Returns `width * height * channels`, or an error when it overflows.
+fn buffer_len(width: usize, height: usize, channels: usize) -> Result<usize> {
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(channels))
+        .ok_or(Error::DimensionOverflow { width, height })
+}
+
 /// An 8-bit RGB image tile with the transform that places it on the map.
 #[derive(Debug, Clone)]
 pub struct ImageTile {
@@ -14,10 +22,11 @@ impl ImageTile {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BufferSize`] when `rgb` does not hold exactly
-    /// `width * height * 3` bytes.
+    /// Returns [`Error::DimensionOverflow`] when `width * height * 3` does
+    /// not fit in `usize`, and [`Error::BufferSize`] when `rgb` does not hold
+    /// exactly that many bytes.
     pub fn new(width: usize, height: usize, rgb: Vec<u8>, transform: GeoTransform) -> Result<Self> {
-        let expected = width * height * 3;
+        let expected = buffer_len(width, height, 3)?;
         if rgb.len() != expected {
             return Err(Error::BufferSize {
                 expected,
@@ -67,12 +76,14 @@ impl Mask {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BufferSize`] when `data` does not hold exactly
-    /// `width * height` values.
+    /// Returns [`Error::DimensionOverflow`] when `width * height` does not
+    /// fit in `usize`, and [`Error::BufferSize`] when `data` does not hold
+    /// exactly that many values.
     pub fn new(width: usize, height: usize, data: Vec<bool>, score: f32) -> Result<Self> {
-        if data.len() != width * height {
+        let expected = buffer_len(width, height, 1)?;
+        if data.len() != expected {
             return Err(Error::BufferSize {
-                expected: width * height,
+                expected,
                 actual: data.len(),
             });
         }
@@ -126,6 +137,20 @@ mod tests {
                 expected: 12,
                 actual: 11
             }
+        ));
+    }
+
+    #[test]
+    fn overflowing_dimensions_are_an_error() {
+        let gt = GeoTransform::north_up(0.0, 0.0, 1.0, 1.0);
+        let huge = 1usize << (usize::BITS - 1);
+        assert!(matches!(
+            ImageTile::new(huge, 2, Vec::new(), gt),
+            Err(Error::DimensionOverflow { .. })
+        ));
+        assert!(matches!(
+            Mask::new(huge, 2, Vec::new(), 1.0),
+            Err(Error::DimensionOverflow { .. })
         ));
     }
 

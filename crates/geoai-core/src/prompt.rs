@@ -5,7 +5,7 @@ use crate::{GeoTransform, Result};
 pub enum Prompt {
     /// A point; `foreground` is false for a point marking what to exclude.
     Point { x: f64, y: f64, foreground: bool },
-    /// A box given by two opposite corners.
+    /// A map-aligned rectangle given by two opposite corners.
     Box { x0: f64, y0: f64, x1: f64, y1: f64 },
 }
 
@@ -30,8 +30,9 @@ pub enum PixelPrompt {
 impl Prompt {
     /// Converts this prompt to pixel coordinates with the given transform.
     ///
-    /// A box is returned with its corners ordered, whichever corners it was
-    /// built from.
+    /// A box becomes the pixel bounding box of all four corners of the map
+    /// rectangle, so it covers the whole rectangle under a rotated or skewed
+    /// transform and does not depend on which diagonal it was built from.
     ///
     /// # Errors
     ///
@@ -47,13 +48,22 @@ impl Prompt {
                 })
             }
             Prompt::Box { x0, y0, x1, y1 } => {
-                let (c0, r0) = transform.map_to_pixel(x0, y0)?;
-                let (c1, r1) = transform.map_to_pixel(x1, y1)?;
+                let mut col_min = f64::INFINITY;
+                let mut row_min = f64::INFINITY;
+                let mut col_max = f64::NEG_INFINITY;
+                let mut row_max = f64::NEG_INFINITY;
+                for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                    let (col, row) = transform.map_to_pixel(x, y)?;
+                    col_min = col_min.min(col);
+                    row_min = row_min.min(row);
+                    col_max = col_max.max(col);
+                    row_max = row_max.max(row);
+                }
                 Ok(PixelPrompt::Box {
-                    col_min: c0.min(c1),
-                    row_min: r0.min(r1),
-                    col_max: c0.max(c1),
-                    row_max: r0.max(r1),
+                    col_min,
+                    row_min,
+                    col_max,
+                    row_max,
                 })
             }
         }
@@ -83,6 +93,31 @@ mod tests {
                 row_max: 20.0,
             }
         );
+    }
+
+    #[test]
+    fn skewed_box_covers_the_whole_rectangle_from_either_diagonal() {
+        let gt = GeoTransform([0.0, 1.0, 1.0, 0.0, 1.0, -1.0]);
+        let a = Prompt::Box {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 2.0,
+            y1: 2.0,
+        };
+        let b = Prompt::Box {
+            x0: 0.0,
+            y0: 2.0,
+            x1: 2.0,
+            y1: 0.0,
+        };
+        let expected = PixelPrompt::Box {
+            col_min: 0.0,
+            row_min: -1.0,
+            col_max: 2.0,
+            row_max: 1.0,
+        };
+        assert_eq!(a.to_pixel(&gt).unwrap(), expected);
+        assert_eq!(b.to_pixel(&gt).unwrap(), expected);
     }
 
     #[test]

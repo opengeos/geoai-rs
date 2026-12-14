@@ -10,6 +10,7 @@ pub trait Segmenter {
     ///
     /// # Errors
     ///
-    /// Returns an error when the backend fails to run the model.
+    /// Returns [`crate::Error::Backend`], carrying the backend's own error,
+    /// when the model fails to run.
     fn segment(&mut self, tile: &ImageTile, prompts: &[PixelPrompt]) -> Result<Vec<Mask>>;
 }
