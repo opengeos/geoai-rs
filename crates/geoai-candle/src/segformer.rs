@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::{Activation, VarBuilder};
-use candle_transformers::models::segformer::{Config as SegFormerConfig, SemanticSegmentationModel};
+use candle_transformers::models::segformer::{
+    Config as SegFormerConfig, SemanticSegmentationModel,
+};
 use geoai_core::{ImageTile, SemanticMap, SemanticSegmenter};
 
 use crate::dinov2::preprocess_rgb_imagenet;
@@ -110,6 +112,20 @@ pub struct CandleSegFormer {
 }
 
 impl CandleSegFormer {
+    /// Downloads a SegFormer checkpoint (`model.safetensors` + `config.json`) from a
+    /// Hugging Face repository (for example `"nvidia/segformer-b0-finetuned-ade-512-512"`).
+    #[cfg(all(feature = "hub", not(target_family = "wasm")))]
+    pub fn from_hf_repo(repo_id: &str, device: DevicePreference) -> Result<Self> {
+        let (owner, repo) = repo_id.split_once('/').ok_or_else(|| {
+            CandleError::InvalidConfig(format!(
+                "invalid Hugging Face repo id `{repo_id}` (expected owner/repo)"
+            ))
+        })?;
+        let config_path = crate::download_hf_file(owner, repo, "config.json")?;
+        let weights_path = crate::download_hf_file(owner, repo, "model.safetensors")?;
+        Self::from_files(&weights_path, &config_path, device)
+    }
+
     /// Loads a SegFormer semantic segmentation checkpoint from a local `.safetensors` file
     /// and a Hugging Face `config.json` file (which supplies architecture hyperparameters and `id2label`).
     #[cfg(not(target_family = "wasm"))]
@@ -119,8 +135,9 @@ impl CandleSegFormer {
         device: DevicePreference,
     ) -> Result<Self> {
         let cfg_text = std::fs::read_to_string(config_path)?;
-        let cfg: SegFormerConfig = serde_json::from_str(&cfg_text)
-            .map_err(|e| CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}")))?;
+        let cfg: SegFormerConfig = serde_json::from_str(&cfg_text).map_err(|e| {
+            CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}"))
+        })?;
         let num_labels = cfg.id2label.len().max(1);
         let class_names = extract_class_names(&cfg, num_labels);
         let dev = resolve_device(device)?;

@@ -25,3 +25,29 @@
 - Resizes each tile preserving aspect ratio so the longest side is `1024` pixels, normalizes with ImageNet mean/std, and pads bottom-right with zeros to `1024 x 1024`.
 - Scales point and box coordinates into the resized `1024` coordinate frame and encodes both points (foreground/background) and 3D `[B, 2, 256]` box corner prompts.
 - Computes stability scores on the raw `256 x 256` decoder logits (matching `candle-transformers`) before bilinearly upsampling, unpadding, and thresholding back to the tile's exact pixel grid.
+
+## Additional Pure-Rust Candle Models
+
+Beyond Segment Anything, `geoai-candle` ships three additional vision backbones from `candle-transformers`, wired into the high-level `geoai` pipeline and CLI:
+
+| Family | Presets / Example Weights | Trait (`geoai-core`) | CLI Command | Use Cases |
+| --- | --- | --- | --- | --- |
+| **DINOv2** | `dinov2-small`, `dinov2-base`, `dinov2-large` (`lmz/candle-dino-v2`) | `ImageEmbedder` | `geoai change-detect` | Global tile embeddings, dense patch similarity, change detection |
+| **SegFormer** | `segformer-b0` through `segformer-b5` (any HF `SegFormer` safetensors + `config.json`) | `SemanticSegmenter` | `geoai semantic-segment` | Land-cover / land-use classification, tiled multi-class semantic masks |
+| **CLIP & SigLIP** | `clip-vit-b-32` (`openai/clip-vit-base-patch32`), `siglip-base-224` (`google/siglip-base-patch16-224`) | `ZeroShotClassifier` | `geoai classify` | Zero-shot tile and AOI labeling against arbitrary text prompts |
+
+### Examples
+
+```bash
+# Dense DINOv2 patch-embedding change detection between two co-registered GeoTIFFs
+geoai change-detect before.tif after.tif -o change.tif --polygons changes.geojson --threshold 0.35
+
+# Tiled SegFormer semantic segmentation to a UInt16 class GeoTIFF or GeoPackage polygons
+geoai semantic-segment scene.tif --repo nvidia/segformer-b0-finetuned-ade-512-512 -o classes.tif
+
+# Zero-shot aerial scene classification with CLIP or SigLIP
+geoai classify scene.tif --model clip-vit-b-32 \
+  --label "residential buildings and suburban roads" \
+  --label "dense forest canopy" \
+  --label "open water and river"
+```

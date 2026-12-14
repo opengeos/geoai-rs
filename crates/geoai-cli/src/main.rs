@@ -2,11 +2,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use geoai::candle::{CandleSam, DevicePreference, SamModel, cached_model_path, download_model};
+use geoai::candle::{
+    CandleClip, CandleDinoV2, CandleSam, CandleSegFormer, CandleSigLip, DevicePreference,
+    DinoV2Model, SamModel, SegFormerModel, ZeroShotModel, cached_model_path, download_model,
+};
 use geoai::core::{AutoMaskConfig, BandStretch, Prompt, SegmentOptions, TileGrid, TileGridConfig};
 use geoai::{
-    AutoMaskRequest, GeoRaster, RasterReadConfig, SegmentRequest, SpatialRef, VectorizeOptions,
-    auto_mask_raster, load_prompts_from_vector, segment_raster,
+    AutoMaskRequest, ChangeDetectRequest, ClassifyRequest, GeoRaster, RasterReadConfig,
+    SegmentRequest, SemanticSegmentRequest, SpatialRef, VectorizeOptions, auto_mask_raster,
+    change_detect_rasters, classify_raster, load_prompts_from_vector, segment_raster,
+    semantic_segment_raster,
 };
 use serde::Serialize;
 
@@ -27,6 +32,12 @@ enum Command {
     Segment(SegmentArgs),
     /// Generate masks automatically across a whole raster or AOI using tiled inference.
     AutoMask(AutoMaskArgs),
+    /// Run dense patch-embedding change detection on two co-registered rasters (DINOv2).
+    ChangeDetect(ChangeDetectArgs),
+    /// Run tiled semantic segmentation on a raster (SegFormer).
+    SemanticSegment(SemanticSegmentArgs),
+    /// Classify a raster against candidate text labels (CLIP or SigLIP).
+    Classify(ClassifyArgs),
     /// Inspect a local or remote raster's CRS, bounds, bands, and tile plan.
     Info(InfoArgs),
     /// List or download pre-trained model weights from Hugging Face Hub.
@@ -194,6 +205,109 @@ struct AutoMaskArgs {
 }
 
 #[derive(Debug, Args)]
+struct ChangeDetectArgs {
+    /// Earlier ("before") raster path or URL.
+    before: String,
+    /// Later ("after") raster path or URL.
+    after: String,
+    /// DINOv2 model preset (dinov2-small, dinov2-base, dinov2-large).
+    #[arg(long, default_value = "dinov2-small")]
+    model: String,
+    /// Optional path to a local .safetensors weights file.
+    #[arg(long)]
+    weights: Option<PathBuf>,
+    /// Compute device (auto, cpu, cuda, metal).
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Output Float32 GeoTIFF path for continuous cosine-distance change intensity.
+    #[arg(short, long)]
+    output: String,
+    /// Optional vector output path (.geojson, .gpkg, .fgb) for thresholded change polygons.
+    #[arg(long)]
+    polygons: Option<String>,
+    /// Cosine-distance change threshold (0.0..2.0) used when --polygons is set.
+    #[arg(long, default_value_t = 0.35)]
+    threshold: f32,
+    /// Tile edge length in pixels.
+    #[arg(long, default_value_t = 518)]
+    tile_size: usize,
+    /// Tile overlap in pixels.
+    #[arg(long, default_value_t = 64)]
+    overlap: usize,
+    /// Print machine-readable JSON summary.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    raster: RasterFlags,
+}
+
+#[derive(Debug, Args)]
+struct SemanticSegmentArgs {
+    /// Input raster path or URL.
+    input: String,
+    /// SegFormer preset (segformer-b0..b5) or Hugging Face repo id when --repo is set.
+    #[arg(long, default_value = "segformer-b0")]
+    model: String,
+    /// Optional Hugging Face repo id (e.g. nvidia/segformer-b0-finetuned-ade-512-512).
+    #[arg(long)]
+    repo: Option<String>,
+    /// Optional local .safetensors weights path.
+    #[arg(long)]
+    weights: Option<PathBuf>,
+    /// Optional local config.json path (used with --weights).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Number of output classes when using --weights without --config.
+    #[arg(long, default_value_t = 150)]
+    num_classes: usize,
+    /// Compute device (auto, cpu, cuda, metal).
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Tile edge length in pixels.
+    #[arg(long, default_value_t = 512)]
+    tile_size: usize,
+    /// Tile overlap in pixels.
+    #[arg(long, default_value_t = 64)]
+    overlap: usize,
+    /// Optional background class ID to exclude from vectorization (omit to keep all).
+    #[arg(long)]
+    background_class: Option<u16>,
+    #[command(flatten)]
+    raster: RasterFlags,
+    #[command(flatten)]
+    output: OutputFlags,
+}
+
+#[derive(Debug, Args)]
+struct ClassifyArgs {
+    /// Input raster path or URL.
+    input: String,
+    /// Candidate text labels (repeatable, e.g. --label "residential buildings" --label "forest").
+    #[arg(long = "label", required = true)]
+    labels: Vec<String>,
+    /// Zero-shot vision-language model (clip-vit-b-32, siglip-base-224).
+    #[arg(long, default_value = "clip-vit-b-32")]
+    model: String,
+    /// Optional local .safetensors weights file.
+    #[arg(long)]
+    weights: Option<PathBuf>,
+    /// Optional local tokenizer.json path (required when --weights is set).
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
+    /// Compute device (auto, cpu, cuda, metal).
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Maximum pixel edge read from the raster.
+    #[arg(long, default_value_t = 1024)]
+    max_size: usize,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    raster: RasterFlags,
+}
+
+#[derive(Debug, Args)]
 struct InfoArgs {
     /// Input raster path or URL.
     input: String,
@@ -275,6 +389,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Models(args) => cmd_models(args),
         Command::Segment(args) => cmd_segment(args),
         Command::AutoMask(args) => cmd_auto_mask(args),
+        Command::ChangeDetect(args) => cmd_change_detect(args),
+        Command::SemanticSegment(args) => cmd_semantic_segment(args),
+        Command::Classify(args) => cmd_classify(args),
         Command::Mcp(args) => cmd_mcp(args),
     }
 }
@@ -582,6 +699,223 @@ fn output_metadata(out: &geoai::PipelineOutput, output_path: &str) -> (usize, Op
     }
 }
 
+fn cmd_change_detect(args: ChangeDetectArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let model: DinoV2Model = args.model.parse()?;
+    let device: DevicePreference = args.device.parse()?;
+    let mut embedder = match args.weights {
+        Some(ref path) => CandleDinoV2::from_safetensors_file(model, path, device)?,
+        None => CandleDinoV2::from_hub(model, device)?,
+    };
+
+    let mut req = ChangeDetectRequest::new(&args.before, &args.after);
+    req.read = RasterReadConfig {
+        bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
+        stretch: args.raster.stretch.to_core(),
+        overview: args.raster.overview,
+    };
+    req.tile_grid = TileGridConfig {
+        tile_size: args.tile_size,
+        overlap: args.overlap,
+    };
+    if args.polygons.is_some() {
+        req.threshold = Some(args.threshold);
+    }
+
+    let out = change_detect_rasters(&mut embedder, &req)?;
+    out.write_change_raster(&args.output)?;
+    let poly_count = if let Some(ref poly_path) = args.polygons {
+        out.write_polygons(poly_path)?;
+        out.layer.as_ref().map_or(0, |l| l.features.len())
+    } else {
+        0
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "before": args.before,
+                "after": args.after,
+                "output": args.output,
+                "polygons": args.polygons,
+                "polygon_count": poly_count,
+                "model": model.slug(),
+                "device": format!("{:?}", embedder.device()),
+                "tiles_processed": out.tile_count,
+                "mean_change": out.mean_change,
+                "max_change": out.max_change,
+            }))?
+        );
+    } else {
+        println!(
+            "Wrote change map {} ({}x{}, mean={:.3}, max={:.3}, {} tile(s), model={})",
+            args.output,
+            out.width,
+            out.height,
+            out.mean_change,
+            out.max_change,
+            out.tile_count,
+            model.slug()
+        );
+        if let Some(ref poly_path) = args.polygons {
+            println!("Wrote {poly_count} change polygon(s) to {poly_path}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let device: DevicePreference = args.device.parse()?;
+    let (mut segmenter, model_label) = if let Some(ref weights_path) = args.weights {
+        let seg = if let Some(ref cfg_path) = args.config {
+            CandleSegFormer::from_files(weights_path, cfg_path, device)?
+        } else {
+            let preset: SegFormerModel = args.model.parse()?;
+            CandleSegFormer::from_preset_file(
+                preset,
+                args.num_classes,
+                Vec::new(),
+                weights_path,
+                device,
+            )?
+        };
+        (seg, args.model.clone())
+    } else {
+        let repo = args
+            .repo
+            .as_deref()
+            .unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
+        let seg = CandleSegFormer::from_hf_repo(repo, device)?;
+        (seg, repo.to_string())
+    };
+
+    let mut req = SemanticSegmentRequest::new(&args.input);
+    req.read = RasterReadConfig {
+        bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
+        stretch: args.raster.stretch.to_core(),
+        overview: args.raster.overview,
+    };
+    req.tile_grid = TileGridConfig {
+        tile_size: args.tile_size,
+        overlap: args.overlap,
+    };
+    req.background_class = args.background_class;
+    req.vectorize = VectorizeOptions {
+        layer_name: args.output.layer.clone(),
+        simplify_tolerance: args.output.simplify,
+        sieve_threshold: args.output.sieve,
+        min_area_map: args.output.min_area,
+        eight_connected: args.output.eight_connected,
+        dst_crs: args
+            .output
+            .dst_crs
+            .as_deref()
+            .map(SpatialRef::parse)
+            .transpose()?,
+        ..VectorizeOptions::default()
+    };
+
+    let out = semantic_segment_raster(&mut segmenter, &req)?;
+    out.write_output(&args.output.output)?;
+
+    if args.output.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "input": args.input,
+                "output": args.output.output,
+                "model": model_label,
+                "device": format!("{:?}", segmenter.device()),
+                "tiles_processed": out.tile_count,
+                "classes_found": out.class_histogram.len(),
+                "features_written": out.layer.features.len(),
+            }))?
+        );
+    } else {
+        println!(
+            "Wrote semantic segmentation to {} ({} class(es), {} polygon(s), {} tile(s), model={})",
+            args.output.output,
+            out.class_histogram.len(),
+            out.layer.features.len(),
+            out.tile_count,
+            model_label
+        );
+    }
+    Ok(())
+}
+
+fn cmd_classify(args: ClassifyArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let model: ZeroShotModel = args.model.parse()?;
+    let device: DevicePreference = args.device.parse()?;
+    let mut req = ClassifyRequest::new(&args.input, args.labels);
+    req.read = RasterReadConfig {
+        bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
+        stretch: args.raster.stretch.to_core(),
+        overview: args.raster.overview,
+    };
+    req.max_size = args.max_size;
+
+    let (out, dev_str) = match model {
+        ZeroShotModel::ClipVitBasePatch32 => {
+            let mut clip = match (&args.weights, &args.tokenizer) {
+                (Some(w), Some(t)) => CandleClip::from_files(w, t, device)?,
+                (None, None) => CandleClip::from_hub(device)?,
+                _ => {
+                    return Err(
+                        "provide both --weights and --tokenizer together, or neither to use Hub"
+                            .into(),
+                    );
+                }
+            };
+            let d = format!("{:?}", clip.device());
+            (classify_raster(&mut clip, &req)?, d)
+        }
+        ZeroShotModel::SigLipBasePatch16_224 => {
+            let mut siglip = match (&args.weights, &args.tokenizer) {
+                (Some(w), Some(t)) => CandleSigLip::from_files(w, t, device)?,
+                (None, None) => CandleSigLip::from_hub(device)?,
+                _ => {
+                    return Err(
+                        "provide both --weights and --tokenizer together, or neither to use Hub"
+                            .into(),
+                    );
+                }
+            };
+            let d = format!("{:?}", siglip.device());
+            (classify_raster(&mut siglip, &req)?, d)
+        }
+    };
+
+    if args.json {
+        let scores_json: Vec<serde_json::Value> = out
+            .scores
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "label": s.label,
+                    "score": s.score,
+                    "logit": s.logit,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "input": args.input,
+                "model": model.slug(),
+                "device": dev_str,
+                "scores": scores_json,
+            }))?
+        );
+    } else {
+        println!("Zero-shot classification ({}, {dev_str}):", model.slug());
+        for s in &out.scores {
+            println!("  {:>6.2}%  {}", s.score * 100.0, s.label);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_summary(
     input: &str,
@@ -699,5 +1033,40 @@ mod tests {
         let cli =
             Cli::try_parse_from(["geoai", "mcp", "--device", "cpu", "--cache-size", "4"]).unwrap();
         assert!(matches!(cli.command, Command::Mcp(_)));
+
+        let cli = Cli::try_parse_from([
+            "geoai",
+            "change-detect",
+            "before.tif",
+            "after.tif",
+            "-o",
+            "change.tif",
+            "--polygons",
+            "changes.geojson",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::ChangeDetect(_)));
+
+        let cli = Cli::try_parse_from([
+            "geoai",
+            "semantic-segment",
+            "scene.tif",
+            "-o",
+            "classes.tif",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::SemanticSegment(_)));
+
+        let cli = Cli::try_parse_from([
+            "geoai",
+            "classify",
+            "scene.tif",
+            "--label",
+            "buildings",
+            "--label",
+            "forest",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Classify(_)));
     }
 }

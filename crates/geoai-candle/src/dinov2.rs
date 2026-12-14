@@ -177,9 +177,7 @@ impl ImageEmbedder for CandleDinoV2 {
     fn embed_tile(&mut self, tile: &ImageTile) -> geoai_core::Result<TileEmbedding> {
         let (depth, embed_dim, _) = self.variant.arch();
         let last_block = depth - 1;
-        let input = self
-            .preprocess_tile(tile)
-            .map_err(CandleError::into_core)?;
+        let input = self.preprocess_tile(tile).map_err(CandleError::into_core)?;
 
         // Shape returned by get_intermediate_layers(..., reshape=true, return_class_token=false, norm=true):
         // [num_layers=1, batch=1, embed_dim, grid_h, grid_w]
@@ -249,7 +247,8 @@ pub(crate) fn preprocess_rgb_imagenet(
     if h == target_h && w == target_w {
         Ok(t)
     } else {
-        Ok(t.contiguous()?.upsample_bilinear2d(target_h, target_w, false)?)
+        Ok(t.contiguous()?
+            .upsample_bilinear2d(target_h, target_w, false)?)
     }
 }
 

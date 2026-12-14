@@ -107,8 +107,9 @@ impl CandleClip {
         tokenizer_path: &Path,
         device: DevicePreference,
     ) -> Result<Self> {
-        let tokenizer = Tokenizer::from_file(tokenizer_path)
-            .map_err(|e| CandleError::InvalidConfig(format!("failed loading CLIP tokenizer: {e}")))?;
+        let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(|e| {
+            CandleError::InvalidConfig(format!("failed loading CLIP tokenizer: {e}"))
+        })?;
         let dev = resolve_device(device)?;
         // SAFETY: Read-only mmap of safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], DType::F32, &dev)? };
@@ -121,8 +122,9 @@ impl CandleClip {
         tokenizer_bytes: &[u8],
         device: DevicePreference,
     ) -> Result<Self> {
-        let tokenizer = Tokenizer::from_bytes(tokenizer_bytes)
-            .map_err(|e| CandleError::InvalidConfig(format!("failed parsing CLIP tokenizer: {e}")))?;
+        let tokenizer = Tokenizer::from_bytes(tokenizer_bytes).map_err(|e| {
+            CandleError::InvalidConfig(format!("failed parsing CLIP tokenizer: {e}"))
+        })?;
         let dev = resolve_device(device)?;
         let vb = VarBuilder::from_buffered_safetensors(weights_bytes.to_vec(), DType::F32, &dev)?;
         Self::from_var_builder(ClipConfig::vit_base_patch32(), vb, tokenizer, dev)
@@ -137,9 +139,13 @@ impl CandleClip {
     ) -> Result<Self> {
         let image_size = cfg.image_size;
         let max_seq_len = cfg.text_config.max_position_embeddings;
-        let pad_id = tokenizer
-            .token_to_id("<|endoftext|>")
-            .unwrap_or(cfg.text_config.pad_with.as_deref().and_then(|t| tokenizer.token_to_id(t)).unwrap_or(0));
+        let pad_id = tokenizer.token_to_id("<|endoftext|>").unwrap_or(
+            cfg.text_config
+                .pad_with
+                .as_deref()
+                .and_then(|t| tokenizer.token_to_id(t))
+                .unwrap_or(0),
+        );
         let model = ClipModel::new(vb, &cfg)?;
         Ok(Self {
             model,
@@ -149,6 +155,11 @@ impl CandleClip {
             pad_id,
             max_seq_len,
         })
+    }
+
+    /// Returns the compute device backing this CLIP model.
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 
     fn tokenize_batch(&self, labels: &[&str]) -> Result<Tensor> {
@@ -276,6 +287,11 @@ impl CandleSigLip {
             max_seq_len,
         })
     }
+
+    /// Returns the compute device backing this SigLIP model.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
 }
 
 impl ZeroShotClassifier for CandleSigLip {
@@ -356,10 +372,7 @@ fn tokenize_padded(
 }
 
 fn softmax_slice(logits: &[f32]) -> Vec<f32> {
-    let max_val = logits
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let exps: Vec<f32> = logits.iter().map(|&v| (v - max_val).exp()).collect();
     let sum: f32 = exps.iter().sum();
     if sum <= f32::EPSILON {
@@ -369,11 +382,7 @@ fn softmax_slice(logits: &[f32]) -> Vec<f32> {
     }
 }
 
-fn build_sorted_scores(
-    labels: &[&str],
-    logits: &[f32],
-    probs: &[f32],
-) -> Vec<ClassificationScore> {
+fn build_sorted_scores(labels: &[&str], logits: &[f32], probs: &[f32]) -> Vec<ClassificationScore> {
     let mut out: Vec<ClassificationScore> = labels
         .iter()
         .zip(logits.iter())
@@ -462,11 +471,8 @@ mod tests {
         )
         .unwrap();
 
-        let vb_clip = VarBuilder::from_backend(
-            Box::new(DeterministicBackend),
-            DType::F32,
-            Device::Cpu,
-        );
+        let vb_clip =
+            VarBuilder::from_backend(Box::new(DeterministicBackend), DType::F32, Device::Cpu);
         let mut clip = CandleClip::from_var_builder(
             ClipConfig::vit_base_patch32(),
             vb_clip,
@@ -479,13 +485,13 @@ mod tests {
             .unwrap();
         assert_eq!(scores.len(), 3);
         let sum: f32 = scores.iter().map(|s| s.score).sum();
-        assert!((sum - 1.0).abs() < 1e-4, "expected softmax sum ~1.0, got {sum}");
-
-        let vb_siglip = VarBuilder::from_backend(
-            Box::new(DeterministicBackend),
-            DType::F32,
-            Device::Cpu,
+        assert!(
+            (sum - 1.0).abs() < 1e-4,
+            "expected softmax sum ~1.0, got {sum}"
         );
+
+        let vb_siglip =
+            VarBuilder::from_backend(Box::new(DeterministicBackend), DType::F32, Device::Cpu);
         let mut siglip = CandleSigLip::from_var_builder(
             SigLipConfig::base_patch16_224(),
             vb_siglip,
