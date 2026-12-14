@@ -946,6 +946,9 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
         }
     } else {
         let device: DevicePreference = args.device.parse()?;
+        if args.repo.is_some() && args.weights.is_some() {
+            return Err("`--repo` cannot be combined with local `--weights`".into());
+        }
         let (mut segmenter, model_label) = if let Some(ref weights_path) = args.weights {
             let seg = if let Some(ref cfg_path) = args.config {
                 if args.model.is_some() {

@@ -107,5 +107,5 @@ cls = geoai_rs.classify(
     labels=["residential buildings", "dense forest", "open water"],
     model="clip-vit-b-32",
 )
-print(cls["predictions"])
+print(cls["scores"])
 ```

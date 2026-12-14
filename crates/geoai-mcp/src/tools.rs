@@ -106,6 +106,9 @@ enum CachedClassifier {
 }
 
 /// Default [`ModelProvider`] backed by Candle vision models with in-memory model caching.
+///
+/// Up to `max_loaded_models` SAM models are kept resident via LRU eviction, plus at most one
+/// most-recently-used cached instance per auxiliary vision family (DINOv2, SegFormer, CLIP/SigLIP).
 #[cfg(feature = "candle")]
 pub struct CandleModelProvider {
     default_device: String,
