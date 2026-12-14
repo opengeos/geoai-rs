@@ -76,9 +76,9 @@ pub struct OnnxNormalization {
 /// sidecar schemas out of the box.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GeoAiOnnxMetadata {
-    /// Model task family.
+    /// Optional model task family declared in the sidecar.
     #[serde(default)]
-    pub task: OnnxTask,
+    pub task: Option<OnnxTask>,
     /// Optional input tensor shape `[N, C, H, W]`.
     #[serde(default)]
     pub input_shape: Option<Vec<i64>>,
@@ -499,7 +499,7 @@ mod tests {
             }
         }"#;
         let meta = GeoAiOnnxMetadata::from_json_str(pytorch_json).unwrap();
-        assert_eq!(meta.task, OnnxTask::SemanticSegmentation);
+        assert_eq!(meta.task, Some(OnnxTask::SemanticSegmentation));
         assert_eq!(meta.resolved_input_chw(512, 512), (3, 256, 256));
         assert_eq!(meta.class_names(2), vec!["background", "building"]);
 
@@ -515,7 +515,7 @@ mod tests {
             "id2label": {"0": "building", "1": "road"}
         }"#;
         let det_meta = GeoAiOnnxMetadata::from_json_str(hf_json).unwrap();
-        assert_eq!(det_meta.task, OnnxTask::ObjectDetection);
+        assert_eq!(det_meta.task, Some(OnnxTask::ObjectDetection));
         assert_eq!(det_meta.box_format, BoxFormat::CxcywhNorm);
         assert_eq!(det_meta.resolved_input_chw(128, 128), (3, 640, 640));
 

@@ -7,8 +7,19 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::{DynValue, Tensor};
 
-use crate::sidecar::{BoxFormat, GeoAiOnnxMetadata};
+use crate::sidecar::{BoxFormat, GeoAiOnnxMetadata, OnnxTask};
 use crate::{OrtError, Result, default_environment};
+
+fn validate_task(metadata: &GeoAiOnnxMetadata, expected: OnnxTask) -> Result<()> {
+    if let Some(actual) = metadata.task
+        && actual != expected
+    {
+        return Err(OrtError::InvalidConfig(format!(
+            "ONNX sidecar declares task {actual:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
+}
 
 /// ONNX Runtime semantic segmentation model driven by a Python `geoai` `.onnx.json` sidecar.
 pub struct OrtSemanticSegmenter {
@@ -35,12 +46,14 @@ impl OrtSemanticSegmenter {
         model_path: &Path,
         metadata: GeoAiOnnxMetadata,
     ) -> Result<Self> {
+        validate_task(&metadata, OnnxTask::SemanticSegmentation)?;
         let session = Session::builder(env)?.commit_from_file(model_path)?;
         Ok(Self { session, metadata })
     }
 
     /// Loads an ONNX semantic segmentation model from in-memory bytes.
     pub fn from_bytes(model_bytes: &[u8], metadata: GeoAiOnnxMetadata) -> Result<Self> {
+        validate_task(&metadata, OnnxTask::SemanticSegmentation)?;
         let env = default_environment()?;
         let session = Session::builder(&env)?.commit_from_memory(model_bytes)?;
         Ok(Self { session, metadata })
@@ -155,6 +168,7 @@ impl OrtDetector {
         model_path: &Path,
         metadata: GeoAiOnnxMetadata,
     ) -> Result<Self> {
+        validate_task(&metadata, OnnxTask::ObjectDetection)?;
         let session = Session::builder(env)?.commit_from_file(model_path)?;
         Ok(Self {
             session,
@@ -165,6 +179,7 @@ impl OrtDetector {
 
     /// Loads an ONNX object detector from in-memory bytes.
     pub fn from_bytes(model_bytes: &[u8], metadata: GeoAiOnnxMetadata) -> Result<Self> {
+        validate_task(&metadata, OnnxTask::ObjectDetection)?;
         let env = default_environment()?;
         let session = Session::builder(&env)?.commit_from_memory(model_bytes)?;
         Ok(Self {
@@ -313,12 +328,14 @@ impl OrtImageClassifier {
         model_path: &Path,
         metadata: GeoAiOnnxMetadata,
     ) -> Result<Self> {
+        validate_task(&metadata, OnnxTask::ImageClassification)?;
         let session = Session::builder(env)?.commit_from_file(model_path)?;
         Ok(Self { session, metadata })
     }
 
     /// Loads an ONNX classifier from in-memory bytes.
     pub fn from_bytes(model_bytes: &[u8], metadata: GeoAiOnnxMetadata) -> Result<Self> {
+        validate_task(&metadata, OnnxTask::ImageClassification)?;
         let env = default_environment()?;
         let session = Session::builder(&env)?.commit_from_memory(model_bytes)?;
         Ok(Self { session, metadata })

@@ -15,8 +15,11 @@ pub struct OrtSamConfig {
     /// Expected encoder input edge length in pixels (default `1024`).
     pub input_size: usize,
     /// Per-channel ImageNet mean (default `[0.485, 0.456, 0.406]`).
+    ///
+    /// Always expressed in `[0, 1]` unit scale; when `rescale_to_unit` is `false` (classic
+    /// SAM 1 ONNX exports), `encode_tile` multiplies `mean` and `std` by `255.0`.
     pub mean: [f32; 3],
-    /// Per-channel ImageNet std (default `[0.229, 0.224, 0.225]`).
+    /// Per-channel ImageNet std in `[0, 1]` unit scale (default `[0.229, 0.224, 0.225]`).
     pub std: [f32; 3],
     /// Whether the encoder expects `[0, 1]` ImageNet-normalized floats (`true`, SAM 2/2.1/3)
     /// or `[0, 255]` pixel-scale floats (`false`, classic SAM 1 ONNX exports).
@@ -149,19 +152,9 @@ impl Segmenter for OrtSam {
             let (m, s) = if self.config.rescale_to_unit {
                 (self.config.mean[ch], self.config.std[ch])
             } else {
-                // Classic SAM 1 ONNX exports operate on [0, 255] inputs; scale unit-range
-                // ImageNet mean/std to pixel units unless caller already passed pixel-scale stats.
-                let m = if self.config.mean[ch] <= 1.0 {
-                    self.config.mean[ch] * 255.0
-                } else {
-                    self.config.mean[ch]
-                };
-                let s = if self.config.std[ch] <= 1.0 {
-                    self.config.std[ch] * 255.0
-                } else {
-                    self.config.std[ch]
-                };
-                (m, s)
+                // Classic SAM 1 ONNX exports operate on [0, 255] pixel inputs while
+                // OrtSamConfig::mean/std are always specified in [0, 1] unit scale.
+                (self.config.mean[ch] * 255.0, self.config.std[ch] * 255.0)
             };
             let s = s.max(1e-6);
             for r in 0..resized_h {
@@ -435,12 +428,20 @@ impl OrtSam {
                 embeddings.orig_height,
                 options.mask_threshold,
             );
-            masks.push(Mask::new(
-                embeddings.orig_width,
-                embeddings.orig_height,
-                upsampled,
-                score,
-            )?);
+            let stability = compute_stability_score(
+                plane,
+                options.mask_threshold,
+                options.stability_score_offset,
+            );
+            masks.push(
+                Mask::new(
+                    embeddings.orig_width,
+                    embeddings.orig_height,
+                    upsampled,
+                    score,
+                )?
+                .with_stability_score(stability),
+            );
         }
 
         masks.sort_by(|a, b| b.score().total_cmp(&a.score()));
@@ -485,6 +486,26 @@ fn unpad_and_resize_mask(
         }
     }
     out
+}
+
+fn compute_stability_score(logits: &[f32], threshold: f32, offset: f32) -> f32 {
+    let high = threshold + offset;
+    let low = threshold - offset;
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    for &v in logits {
+        if v > low {
+            union += 1;
+            if v > high {
+                inter += 1;
+            }
+        }
+    }
+    if union == 0 {
+        0.0
+    } else {
+        inter as f32 / union as f32
+    }
 }
 
 #[cfg(test)]
