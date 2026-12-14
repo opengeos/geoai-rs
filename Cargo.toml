@@ -8,17 +8,18 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
 repository = "https://github.com/opengeos/geoai-rs"
+homepage = "https://rust.opengeoai.org"
 authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 
 [workspace.dependencies]
-geoai-core = { path = "crates/geoai-core", version = "0.0.1" }
-geoai-candle = { path = "crates/geoai-candle", version = "0.0.1" }
-geoai = { path = "crates/geoai", version = "0.0.1" }
+geoai-core = { path = "crates/geoai-core", version = "0.1.0" }
+geoai-candle = { path = "crates/geoai-candle", version = "0.1.0" }
+geoai = { path = "crates/geoai", version = "0.1.0" }
 thiserror = "2"
 candle-core = "0.11"
 candle-nn = "0.11"
