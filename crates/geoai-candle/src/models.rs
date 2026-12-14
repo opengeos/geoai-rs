@@ -139,6 +139,48 @@ impl FromStr for SamModel {
     }
 }
 
+/// Returns the local path to already-cached safetensors weights for `model`
+/// without performing any network requests, or `None` if the weights are not
+/// yet cached in the Hugging Face Hub cache directory.
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+#[must_use]
+pub fn cached_model_path(model: SamModel) -> Option<PathBuf> {
+    let spec = model.spec();
+    let (Some((owner, repo)), Some(revision), Some(filename)) =
+        (spec.hf_repo, spec.hf_revision, spec.hf_filename)
+    else {
+        return None;
+    };
+    let hub_cache = hf_hub_cache_dir()?;
+    let candidate = hub_cache
+        .join(format!("models--{owner}--{repo}"))
+        .join("snapshots")
+        .join(revision)
+        .join(filename);
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+fn hf_hub_cache_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("HF_HUB_CACHE")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    if let Ok(home) = std::env::var("HF_HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join("hub"));
+    }
+    let home_dir = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home_dir)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub"),
+    )
+}
+
 /// Downloads (or returns the cached path of) the safetensors weights for `model`
 /// from Hugging Face Hub at its pinned commit revision, verifying its SHA-256
 /// digest before returning the path.

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use geoai::candle::{CandleSam, DevicePreference, SamModel, download_model};
+use geoai::candle::{CandleSam, DevicePreference, SamModel, cached_model_path, download_model};
 use geoai::core::{AutoMaskConfig, BandStretch, Prompt, SegmentOptions, TileGrid, TileGridConfig};
 use geoai::{
     AutoMaskRequest, GeoRaster, RasterReadConfig, SegmentRequest, SpatialRef, VectorizeOptions,
@@ -31,6 +31,8 @@ enum Command {
     Info(InfoArgs),
     /// List or download pre-trained model weights from Hugging Face Hub.
     Models(ModelsArgs),
+    /// Run the Model Context Protocol (MCP) server over stdio.
+    Mcp(McpArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -225,6 +227,21 @@ enum ModelsAction {
         /// Model slug (mobile-sam or sam-vit-b).
         model: String,
     },
+    /// Print the local cache path for a model preset (fails if not yet downloaded).
+    Path {
+        /// Model slug (mobile-sam or sam-vit-b).
+        model: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct McpArgs {
+    /// Default compute device for MCP tool calls (auto, cpu, cuda, metal).
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Maximum number of encoded tile embeddings cached in memory.
+    #[arg(long, default_value_t = 8)]
+    cache_size: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -255,6 +272,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Models(args) => cmd_models(args),
         Command::Segment(args) => cmd_segment(args),
         Command::AutoMask(args) => cmd_auto_mask(args),
+        Command::Mcp(args) => cmd_mcp(args),
     }
 }
 
@@ -357,7 +375,30 @@ fn cmd_models(args: ModelsArgs) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", path.display());
             Ok(())
         }
+        ModelsAction::Path { model } => {
+            let parsed: SamModel = model.parse()?;
+            match cached_model_path(parsed) {
+                Some(path) => {
+                    println!("{}", path.display());
+                    Ok(())
+                }
+                None => Err(format!(
+                    "model `{}` is not cached locally; run `geoai models download {}` first",
+                    parsed.slug(),
+                    parsed.slug()
+                )
+                .into()),
+            }
+        }
     }
+}
+
+fn cmd_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let config = geoai_mcp::ServerConfig {
+        tile_cache_capacity: args.cache_size,
+    };
+    geoai_mcp::serve_stdio(&args.device, config)?;
+    Ok(())
 }
 
 fn load_sam(flags: &ModelFlags) -> Result<(CandleSam, String), Box<dyn std::error::Error>> {
@@ -640,5 +681,17 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::AutoMask(_)));
+
+        let cli = Cli::try_parse_from(["geoai", "models", "path", "mobile-sam"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Models(ModelsArgs {
+                action: ModelsAction::Path { .. }
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["geoai", "mcp", "--device", "cpu", "--cache-size", "4"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp(_)));
     }
 }
