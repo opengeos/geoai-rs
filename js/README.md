@@ -25,6 +25,9 @@ await client.initFromUrl(
 );
 
 // Decode a GeoTIFF / COG in memory and cache its MobileSAM image embedding
+const cogUrl =
+  "https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif";
+const cogUint8Array = new Uint8Array(await (await fetch(cogUrl)).arrayBuffer());
 const info = await client.setCogBytes(cogUint8Array);
 console.log(info.width, info.height, info.crs_authority);
 

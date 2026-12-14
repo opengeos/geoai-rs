@@ -43,14 +43,20 @@ cargo add geoai --features ort
 ### Python (`geoai-rs`)
 
 ```bash
+# Once published to PyPI (starting with the next release):
 pip install geoai-rs
 ```
+
+Until the first PyPI release, build from source in `python/` with `maturin develop --release`.
 
 ### JavaScript / WebAssembly (`geoai-wasm`)
 
 ```bash
+# Once published to npm (starting with the next release):
 npm install geoai-wasm
 ```
+
+Until the first npm release, build from source in `js/` (see [js/README.md](https://github.com/opengeos/geoai-rs/blob/main/js/README.md)).
 
 ## Quick Start
 
