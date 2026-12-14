@@ -187,7 +187,6 @@ impl<S: Segmenter> Session<S> {
                 .iter()
                 .enumerate()
                 .find(|&(_, &(ow, oh))| ow.max(oh) <= 2048)
-                .or_else(|| overviews.iter().enumerate().next_back())
             {
                 let sx = base_w as f64 / ow as f64;
                 let sy = base_h as f64 / oh as f64;

@@ -7,6 +7,7 @@ members = [
     "crates/geoai-mcp",
     "crates/geoai-wasm",
     "crates/geoai-cli",
+    "python",
 ]
 exclude = ["plugins/rustgis"]
 
@@ -55,3 +56,9 @@ opt-level = 3
 
 [profile.wasm-release.package.gemm-f32]
 opt-level = 3
+
+[profile.wheel]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

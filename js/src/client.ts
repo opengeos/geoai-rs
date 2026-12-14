@@ -116,8 +116,8 @@ export class GeoAiWorkerClient {
     }
     if (this.workerError) {
       // Recreate the worker after a startup or runtime crash so retries can recover.
-      this.workerError = null;
       this.worker = this.spawnWorker();
+      this.workerError = null;
     }
     const copy = new Uint8Array(weights);
     return this.send(
@@ -132,17 +132,18 @@ export class GeoAiWorkerClient {
     );
   }
 
-  /** Fetches safetensors weights from `weightsUrl` and initializes the worker session. */
+  /** Fetches safetensors weights from `weightsUrl`, optionally verifies SHA-256, and initializes the worker session. */
   async initFromUrl(
     weightsUrl: string,
     modelSlug = "mobile-sam",
+    expectedSha256?: string,
   ): Promise<{ version: string; modelSlug: string }> {
     if (this.disposed || this.disposing) {
       throw new Error("GeoAiWorkerClient has been disposed.");
     }
     if (this.workerError) {
-      this.workerError = null;
       this.worker = this.spawnWorker();
+      this.workerError = null;
     }
     const resp = await fetch(weightsUrl);
     if (!resp.ok) {
@@ -152,6 +153,17 @@ export class GeoAiWorkerClient {
       throw this.workerError;
     }
     const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (expectedSha256 && globalThis.crypto?.subtle) {
+      const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+      const actualHex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      if (actualHex !== expectedSha256.toLowerCase()) {
+        throw new Error(
+          `Weight SHA-256 mismatch for ${modelSlug}: expected ${expectedSha256}, got ${actualHex}`,
+        );
+      }
+    }
     return this.init(bytes, modelSlug);
   }
 

@@ -1,11 +1,9 @@
 name: Release build
 
-# Builds the release artifacts (cross-platform `geoai` CLI archives and checksums).
+# Builds the release artifacts (cross-platform `geoai` CLI archives, Python `geoai-rs`
+# wheels, and PyPI sdist with LICENSE verification).
 # Called by release.yml (which publishes on v* tags) and release-dry-run.yml (which
 # verifies every artifact on demand without publishing).
-#
-# When `python/` (`geoai-rs` on PyPI) lands in M4, its wheel and sdist jobs (with
-# LICENSE verification inside both .tar.gz and .whl archives) will be added here.
 on:
   workflow_call:
 
@@ -66,3 +64,56 @@ jobs:
         with:
           name: cli-${{ matrix.platform.target }}
           path: dist/*
+
+  wheels:
+    name: wheel (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: auto }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: auto }
+          - { os: macos-latest, target: aarch64-apple-darwin, manylinux: "off" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, manylinux: "off" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.platform.target }}
+          args: --profile wheel --out dist
+          manylinux: ${{ matrix.platform.manylinux }}
+      - name: Verify LICENSE is present in wheel
+        run: python .github/scripts/check-license-files.py python/dist/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform.target }}
+          path: python/dist/*.whl
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
+      - name: Verify LICENSE is present in sdist
+        run: python .github/scripts/check-license-files.py python/dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: python/dist/*.tar.gz

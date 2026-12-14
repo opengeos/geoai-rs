@@ -36,14 +36,14 @@
       "label": "Segment\nPoint",
       "help": "Decode a mask at a map-space point (or current map view center) and add the polygon as a RustGIS layer.",
       "icon": "magic",
-      "params": "{\"x\"?: number, \"y\"?: number, \"layer\"?: string, \"mask_threshold\"?: number}"
+      "params": "{\"x\"?: number, \"y\"?: number, \"layer\"?: string, \"mask_threshold\"?: number, \"weights_base64\"?: string, \"model\"?: string, \"width\"?: number, \"height\"?: number, \"rgb_base64\"?: string, \"geotransform\"?: [6 numbers]}"
     },
     {
       "id": "segment-box",
       "label": "Segment\nBox",
       "help": "Decode a mask from a map-space bounding box [x0, y0, x1, y1] and add the polygon as a RustGIS layer.",
       "icon": "select",
-      "params": "{\"box\": [number, number, number, number], \"layer\"?: string, \"mask_threshold\"?: number}"
+      "params": "{\"box\": [number, number, number, number], \"layer\"?: string, \"mask_threshold\"?: number, \"weights_base64\"?: string, \"model\"?: string, \"width\"?: number, \"height\"?: number, \"rgb_base64\"?: string, \"geotransform\"?: [6 numbers]}"
     }
   ]
 }
