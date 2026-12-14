@@ -1,6 +1,6 @@
 # Command Line
 
-The `geoai` binary exposes eight subcommands: `info`, `models`, `segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, and `mcp`.
+The `geoai` binary exposes nine subcommands: `info`, `models`, `segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `detect` (with `--features ort`), and `mcp`.
 
 ## `geoai info`
 
@@ -13,13 +13,15 @@ geoai info scene.tif --tile-size 1024 --overlap 128 --json
 
 ## `geoai models`
 
-Lists supported SAM presets, downloads hosted safetensors weights into the local Hugging Face cache, and prints cached weight paths:
+Lists supported model presets across SAM, DINOv2, SegFormer, CLIP, and SigLIP, downloads hosted safetensors weights into the local Hugging Face cache, and prints cached weight paths:
 
 ```bash
 geoai models list
 geoai models list --json
 geoai models download mobile-sam
-geoai models download sam-vit-b
+geoai models download dinov2-small
+geoai models download segformer-b0-ade
+geoai models download clip-vit-b-32
 geoai models path mobile-sam
 ```
 
@@ -55,6 +57,7 @@ geoai segment \
 
 - `--model`: `mobile-sam` (default), `sam-vit-b`, `sam-vit-l`, or `sam-vit-h`.
 - `--weights`: Local `.safetensors` path (bypasses Hugging Face Hub).
+- `--onnx-encoder` / `--onnx-decoder`: Optional ONNX Runtime SAM 2 / SAM 2.1 / SAM 3 encoder and decoder sessions (requires building `geoai-cli` with `--features ort`).
 - `--device`: `auto` (default), `cpu`, `cuda`, `cuda:N`, `metal`, `metal:N`.
 - `--bands`: Three 1-based band indices such as `4,1,2` (defaults to `1,2,3`, or `1,1,1` for single-band rasters).
 - `--stretch`: `auto` (pass-through for 8-bit rasters, 2-98% percentile stretch for 16-bit/float rasters), `u8`, `min-max`, or `percentile`.
@@ -117,7 +120,7 @@ geoai semantic-segment scene.tif \
   -o classes.gpkg
 ```
 
-For local weights without Hugging Face Hub, pass `--weights <model.safetensors>` along with `--config <config.json>` (or `--model segformer-b0..b5 --num-classes <N>`).
+For local weights without Hugging Face Hub, pass `--weights <model.safetensors>` along with `--config <config.json>` (or `--model segformer-b0..b5 --num-classes <N>`). When `geoai-cli` is built with `--features ort`, pass `--onnx <model.onnx>` to run a `geoai` ONNX semantic segmentation model (reading `<model>.onnx.json` sidecar metadata when present).
 
 ## `geoai classify`
 
@@ -133,6 +136,19 @@ geoai classify scene.tif \
 ```
 
 Use `--max-size` (default `1024`) to bound the maximum raster edge read before classification, or `--weights` and `--tokenizer` for offline execution.
+
+## `geoai detect` (ONNX Runtime)
+
+Runs tiled ONNX object detection (`OrtDetector`) over a raster, optionally refining every detected bounding box with SAM (`--refine-sam`). Requires building `geoai-cli` with `--features ort`:
+
+```bash
+cargo build --release -p geoai-cli --features ort
+geoai detect scene.tif \
+  --onnx detector.onnx \
+  --score-thresh 0.35 \
+  --refine-sam \
+  -o detections.gpkg
+```
 
 ## `geoai mcp`
 

@@ -1,6 +1,6 @@
 # Python Bindings (`geoai-rs`)
 
-`geoai-rs` ships pure-Rust Python bindings built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/) (`geoai-rs` on PyPI, imported as `geoai_rs`), delivering Segment Anything inference on local GeoTIFFs, remote Cloud Optimized GeoTIFFs (COGs), and NumPy arrays with zero PyTorch or GDAL dependencies.
+`geoai-rs` ships pure-Rust Python bindings built with [PyO3](https://pyo3.rs/) and [maturin](https://www.maturin.rs/) (`geoai-rs` on PyPI, imported as `geoai_rs`), delivering Segment Anything, DINOv2 change detection, SegFormer semantic segmentation, and CLIP/SigLIP zero-shot classification on local GeoTIFFs, remote Cloud Optimized GeoTIFFs (COGs), and NumPy arrays with zero PyTorch or GDAL dependencies. All path parameters accept both `str` and `os.PathLike` (such as `pathlib.Path`), and the package ships PEP 561 type stubs (`py.typed` and `_geoai.pyi`).
 
 ## Installation
 
@@ -71,7 +71,7 @@ result = seg.auto_mask(
 print(result["feature_count"], result["tile_count"])
 ```
 
-Note that `Segmenter.segment()` includes `"geojson"` in the returned dict by default (`include_geojson=None` defaults to `True`), whereas `Segmenter.auto_mask()` omits inline `"geojson"` when `output_path` is provided to avoid duplicating large multi-tile outputs in memory (pass `include_geojson=True` to include it). All path arguments accept both `str` and `os.PathLike` (such as `pathlib.Path`), and the wheel bundles PEP 561 type stubs (`py.typed` and `_geoai.pyi`).
+Note that `Segmenter.segment()` includes `"geojson"` in the returned dict by default (`include_geojson=None` defaults to `True`), whereas `Segmenter.auto_mask()` omits inline `"geojson"` when `output_path` is provided to avoid duplicating large multi-tile outputs in memory (pass `include_geojson=True` to include it). The top-level `"crs"` key in `segment()` and `auto_mask()` responses describes the returned vector / GeoJSON layer (matching `dst_crs` when reprojected), while `.tif` mask raster files always remain in the source raster CRS.
 
 ## Converting Results to GeoPandas
 
@@ -80,4 +80,32 @@ Convert any `segment()` / `auto_mask()` result dictionary containing `"geojson"`
 ```python
 gdf = geoai_rs.to_geodataframe(r2)
 print(gdf.head())
+```
+
+## Multi-Model Workflows
+
+```python
+# Dense DINOv2 change detection between two co-registered rasters
+chg = geoai_rs.change_detect(
+    "before.tif",
+    "after.tif",
+    output_path="change_map.tif",
+    polygons_path="changes.geojson",
+    threshold=0.35,
+)
+
+# Tiled SegFormer semantic segmentation
+sem = geoai_rs.semantic_segment(
+    "scene.tif",
+    repo="nvidia/segformer-b0-finetuned-ade-512-512",
+    output_path="classes.tif",
+)
+
+# Zero-shot CLIP or SigLIP classification
+cls = geoai_rs.classify(
+    "scene.tif",
+    labels=["residential buildings", "dense forest", "open water"],
+    model="clip-vit-b-32",
+)
+print(cls["predictions"])
 ```

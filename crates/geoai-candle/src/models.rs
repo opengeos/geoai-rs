@@ -272,6 +272,251 @@ fn verify_sha256(path: &std::path::Path, expected_hex: &str, model: &str) -> Res
     Ok(())
 }
 
+/// Unified static metadata describing any model preset across all supported Candle families
+/// (SAM, DINOv2, SegFormer, CLIP, and SigLIP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresetSpec {
+    /// Model family (`"sam"`, `"dinov2"`, `"segformer"`, `"clip"`, `"siglip"`).
+    pub family: &'static str,
+    /// Canonical CLI/API slug (for example `"mobile-sam"`, `"dinov2-small"`, `"clip-vit-b-32"`).
+    pub slug: &'static str,
+    /// Short human-readable description.
+    pub description: &'static str,
+    /// Approximate weights size in megabytes.
+    pub approx_size_mb: u32,
+    /// Default Hugging Face `(owner, repo)` if pre-converted safetensors weights exist.
+    pub hf_repo: Option<(&'static str, &'static str)>,
+    /// Optional pinned Hugging Face git commit revision.
+    pub hf_revision: Option<&'static str>,
+    /// Default weights filename within `hf_repo`.
+    pub hf_filename: Option<&'static str>,
+    /// Optional expected SHA-256 hex digest of the primary weights file.
+    pub sha256: Option<&'static str>,
+    /// Optional companion Hugging Face `(owner, repo, filename)` (for example `config.json` or `tokenizer.json`).
+    pub hf_companion: Option<(&'static str, &'static str, &'static str)>,
+}
+
+const ALL_PRESETS: &[PresetSpec] = &[
+    PresetSpec {
+        family: "sam",
+        slug: "mobile-sam",
+        description: "MobileSAM (TinyViT-5M encoder, fast on CPU and WASM)",
+        approx_size_mb: 40,
+        hf_repo: Some(("lmz", "candle-sam")),
+        hf_revision: Some(CANDLE_SAM_REVISION),
+        hf_filename: Some("mobile_sam-tiny-vitt.safetensors"),
+        sha256: Some("5ad43a841b57cc798e2837e251c15aa9f602868a1780d195459383d117784cf7"),
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "sam",
+        slug: "sam-vit-b",
+        description: "SAM ViT-Base (higher accuracy, recommended with GPU)",
+        approx_size_mb: 375,
+        hf_repo: Some(("lmz", "candle-sam")),
+        hf_revision: Some(CANDLE_SAM_REVISION),
+        hf_filename: Some("sam_vit_b_01ec64.safetensors"),
+        sha256: Some("65d59ca840f1ea3b60d6b1efe298b125948cbd0a4ea7b9f08eba2201f70cd865"),
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "sam",
+        slug: "sam-vit-l",
+        description: "SAM ViT-Large (supply local Meta-format safetensors via --weights)",
+        approx_size_mb: 1249,
+        hf_repo: None,
+        hf_revision: None,
+        hf_filename: None,
+        sha256: None,
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "sam",
+        slug: "sam-vit-h",
+        description: "SAM ViT-Huge (supply local Meta-format safetensors via --weights)",
+        approx_size_mb: 2564,
+        hf_repo: None,
+        hf_revision: None,
+        hf_filename: None,
+        sha256: None,
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "dinov2",
+        slug: "dinov2-small",
+        description: "DINOv2 ViT-S/14 dense embeddings & change detection",
+        approx_size_mb: 88,
+        hf_repo: Some(("lmz", "candle-dino-v2")),
+        hf_revision: None,
+        hf_filename: Some("dinov2_vits14.safetensors"),
+        sha256: None,
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "dinov2",
+        slug: "dinov2-base",
+        description: "DINOv2 ViT-B/14 (supply local safetensors via --weights)",
+        approx_size_mb: 346,
+        hf_repo: None,
+        hf_revision: None,
+        hf_filename: None,
+        sha256: None,
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "dinov2",
+        slug: "dinov2-large",
+        description: "DINOv2 ViT-L/14 (supply local safetensors via --weights)",
+        approx_size_mb: 1216,
+        hf_repo: None,
+        hf_revision: None,
+        hf_filename: None,
+        sha256: None,
+        hf_companion: None,
+    },
+    PresetSpec {
+        family: "segformer",
+        slug: "segformer-b0-ade",
+        description: "SegFormer-B0 fine-tuned on ADE20K (150 semantic classes)",
+        approx_size_mb: 15,
+        hf_repo: Some(("nvidia", "segformer-b0-finetuned-ade-512-512")),
+        hf_revision: None,
+        hf_filename: Some("model.safetensors"),
+        sha256: None,
+        hf_companion: Some((
+            "nvidia",
+            "segformer-b0-finetuned-ade-512-512",
+            "config.json",
+        )),
+    },
+    PresetSpec {
+        family: "clip",
+        slug: "clip-vit-b-32",
+        description: "CLIP ViT-B/32 zero-shot image-text classification",
+        approx_size_mb: 605,
+        hf_repo: Some(("sentence-transformers", "clip-ViT-B-32")),
+        hf_revision: None,
+        hf_filename: Some("0_CLIPModel/model.safetensors"),
+        sha256: None,
+        hf_companion: Some(("openai", "clip-vit-base-patch32", "tokenizer.json")),
+    },
+    PresetSpec {
+        family: "siglip",
+        slug: "siglip-base-224",
+        description: "SigLIP Base Patch16-224 zero-shot image-text classification",
+        approx_size_mb: 813,
+        hf_repo: Some(("google", "siglip-base-patch16-224")),
+        hf_revision: None,
+        hf_filename: Some("model.safetensors"),
+        sha256: None,
+        hf_companion: Some(("google", "siglip-base-patch16-224", "tokenizer.json")),
+    },
+];
+
+/// Returns the catalog of all named model presets across SAM, DINOv2, SegFormer, CLIP, and SigLIP.
+#[must_use]
+pub const fn all_presets() -> &'static [PresetSpec] {
+    ALL_PRESETS
+}
+
+/// Looks up a named model preset by slug (case-insensitive, supporting common aliases).
+#[must_use]
+pub fn find_preset(slug: &str) -> Option<&'static PresetSpec> {
+    let normalized = slug.trim().to_ascii_lowercase();
+    let canonical = match normalized.as_str() {
+        "mobilesam" | "tiny" => "mobile-sam",
+        "vit-b" | "vit_b" | "base" => "sam-vit-b",
+        "vit-l" | "vit_l" | "large" => "sam-vit-l",
+        "vit-h" | "vit_h" | "huge" => "sam-vit-h",
+        "vits14" | "dino-small" => "dinov2-small",
+        "vitb14" | "dino-base" => "dinov2-base",
+        "vitl14" | "dino-large" => "dinov2-large",
+        "segformer" | "segformer-b0" => "segformer-b0-ade",
+        "clip" | "clip-vit-base-patch32" => "clip-vit-b-32",
+        "siglip" | "siglip-base-patch16-224" => "siglip-base-224",
+        other => other,
+    };
+    ALL_PRESETS.iter().find(|p| p.slug == canonical)
+}
+
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+fn cached_hf_file_path(
+    owner: &str,
+    repo: &str,
+    revision: Option<&str>,
+    filename: &str,
+) -> Option<PathBuf> {
+    let hub_cache = hf_hub_cache_dir()?;
+    let repo_dir = hub_cache.join(format!("models--{owner}--{repo}"));
+    if let Some(rev) = revision {
+        let candidate = repo_dir.join("snapshots").join(rev).join(filename);
+        return candidate.is_file().then_some(candidate);
+    }
+    // Check refs/main first, then fall back to any cached snapshot containing `filename`.
+    if let Ok(rev) = std::fs::read_to_string(repo_dir.join("refs").join("main")) {
+        let rev = rev.trim();
+        if !rev.is_empty() {
+            let candidate = repo_dir.join("snapshots").join(rev).join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let snapshots_dir = repo_dir.join("snapshots");
+    let entries = std::fs::read_dir(snapshots_dir).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns the local cached weights path for any preset slug across all supported model families,
+/// without making network requests.
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+#[must_use]
+pub fn cached_preset_path(slug: &str) -> Option<PathBuf> {
+    let spec = find_preset(slug)?;
+    let (Some((owner, repo)), Some(filename)) = (spec.hf_repo, spec.hf_filename) else {
+        return None;
+    };
+    cached_hf_file_path(owner, repo, spec.hf_revision, filename)
+}
+
+/// Downloads (or returns the cached path of) the weights and any companion config/tokenizer
+/// for any preset slug across SAM, DINOv2, SegFormer, CLIP, and SigLIP.
+///
+/// # Errors
+///
+/// Returns [`CandleError::InvalidPrompt`] for an unknown slug, [`CandleError::NoHubWeights`]
+/// when a preset requires local `--weights`, [`CandleError::Hub`] on download errors, or
+/// [`CandleError::ChecksumMismatch`] when a pinned SHA-256 verification fails.
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+pub fn download_preset(slug: &str) -> Result<PathBuf> {
+    let spec = find_preset(slug).ok_or_else(|| {
+        let valid: Vec<&str> = ALL_PRESETS.iter().map(|p| p.slug).collect();
+        CandleError::InvalidPrompt(format!(
+            "unknown model preset '{slug}' (available: {})",
+            valid.join(", ")
+        ))
+    })?;
+    let (Some((owner, repo)), Some(filename)) = (spec.hf_repo, spec.hf_filename) else {
+        return Err(CandleError::NoHubWeights {
+            model: spec.slug.to_string(),
+        });
+    };
+    let path = download_hf_file_at(owner, repo, filename, spec.hf_revision)?;
+    if let Some(expected) = spec.sha256 {
+        verify_sha256(&path, expected, spec.slug)?;
+    }
+    if let Some((c_owner, c_repo, c_file)) = spec.hf_companion {
+        let _ = download_hf_file_at(c_owner, c_repo, c_file, None)?;
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +529,20 @@ mod tests {
         }
         assert_eq!("tiny".parse::<SamModel>().unwrap(), SamModel::MobileSam);
         assert!("unknown".parse::<SamModel>().is_err());
+    }
+
+    #[test]
+    fn preset_catalog_covers_all_families_and_aliases() {
+        let families: std::collections::HashSet<&str> =
+            all_presets().iter().map(|p| p.family).collect();
+        for expected in ["sam", "dinov2", "segformer", "clip", "siglip"] {
+            assert!(families.contains(expected), "missing family {expected}");
+        }
+        assert_eq!(find_preset("tiny").unwrap().slug, "mobile-sam");
+        assert_eq!(find_preset("dinov2-small").unwrap().family, "dinov2");
+        assert_eq!(find_preset("segformer-b0-ade").unwrap().family, "segformer");
+        assert_eq!(find_preset("clip").unwrap().slug, "clip-vit-b-32");
+        assert_eq!(find_preset("siglip").unwrap().slug, "siglip-base-224");
+        assert!(find_preset("nonexistent").is_none());
     }
 }

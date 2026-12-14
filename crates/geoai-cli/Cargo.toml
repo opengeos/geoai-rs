@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+ort = ["geoai/ort"]
 cuda = ["geoai/cuda", "geoai-mcp/cuda"]
 metal = ["geoai/metal", "geoai-mcp/metal"]
 accelerate = ["geoai/accelerate", "geoai-mcp/accelerate"]

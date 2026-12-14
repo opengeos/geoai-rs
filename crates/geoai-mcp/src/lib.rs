@@ -30,10 +30,11 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const SERVER_INSTRUCTIONS: &str = "geoai-rs runs pure-Rust Segment Anything inference on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs) with zero Python, PyTorch, or GDAL.\n\
-- Start with `list_models` to inspect presets and local cache status, and `inspect_raster` to inspect a raster's CRS, bounds, bands, and tile grid.\n\
+const SERVER_INSTRUCTIONS: &str = "geoai-rs runs pure-Rust GeoAI inference (Segment Anything, DINOv2 change detection, SegFormer semantic segmentation, and CLIP/SigLIP zero-shot classification) on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs) with zero Python, PyTorch, or GDAL.\n\
+- Start with `list_models` to inspect presets across all model families and local cache status, and `inspect_raster` to inspect a raster's CRS, bounds, bands, and tile grid.\n\
 - Use `segment_prompts` with point/background-point/box prompts (optionally in EPSG:4326 via `prompt_crs`). Tile image embeddings are cached in memory across calls so follow-up prompt refinements on the same tile run quickly.\n\
-- Use `auto_mask_raster` for tiled automatic mask generation over a whole raster or AOI, writing GeoPackage, GeoJSON, FlatGeobuf, GeoParquet, or mask GeoTIFF output.";
+- Use `auto_mask_raster` for tiled automatic mask generation over a whole raster or AOI.\n\
+- Use `change_detect_rasters` (DINOv2), `semantic_segment_raster` (SegFormer), and `classify_raster` (CLIP/SigLIP) for change detection, multi-class semantic segmentation, and zero-shot labeling.";
 
 /// Configuration for [`McpServer`].
 #[derive(Debug, Clone)]
@@ -533,6 +534,106 @@ mod tests {
             }
             Ok((format!("{model}|mock|cpu"), &mut self.segmenter))
         }
+
+        fn run_change_detect(
+            &mut self,
+            req: &geoai::ChangeDetectRequest,
+            _model: &str,
+            _weights: Option<&Path>,
+            _device: Option<&str>,
+        ) -> std::result::Result<geoai::ChangeDetectOutput, String> {
+            struct MockEmbedder;
+            impl geoai::core::ImageEmbedder for MockEmbedder {
+                fn embed_tile(
+                    &mut self,
+                    tile: &ImageTile,
+                ) -> geoai::core::Result<geoai::core::TileEmbedding> {
+                    let mean = tile.rgb().iter().map(|&v| f32::from(v)).sum::<f32>()
+                        / tile.rgb().len().max(1) as f32;
+                    let vec = vec![mean / 255.0, 1.0 - mean / 255.0];
+                    let patch = geoai::core::PatchGrid::new(
+                        2,
+                        2,
+                        2,
+                        [vec.clone(), vec.clone(), vec.clone(), vec.clone()].concat(),
+                    )?;
+                    Ok(geoai::core::TileEmbedding {
+                        vector: vec,
+                        patch_grid: Some(patch),
+                    })
+                }
+            }
+            let mut emb = MockEmbedder;
+            geoai::change_detect_rasters(&mut emb, req).map_err(|e| format!("{e}"))
+        }
+
+        fn run_semantic_segment(
+            &mut self,
+            req: &geoai::SemanticSegmentRequest,
+            _repo: Option<&str>,
+            _model: Option<&str>,
+            _weights: Option<&Path>,
+            _config: Option<&Path>,
+            _num_classes: usize,
+            _device: Option<&str>,
+        ) -> std::result::Result<geoai::SemanticSegmentOutput, String> {
+            struct MockSem;
+            impl geoai::core::SemanticSegmenter for MockSem {
+                fn segment_semantic(
+                    &mut self,
+                    tile: &ImageTile,
+                ) -> geoai::core::Result<geoai::core::SemanticMap> {
+                    let w = tile.width();
+                    let h = tile.height();
+                    let mut classes = vec![1u16; w * h];
+                    for r in 0..(h / 2) {
+                        for c in 0..(w / 2) {
+                            classes[r * w + c] = 2;
+                        }
+                    }
+                    geoai::core::SemanticMap::new(
+                        w,
+                        h,
+                        3,
+                        classes,
+                        vec![0.9; w * h],
+                        vec!["bg".into(), "road".into(), "building".into()],
+                    )
+                }
+            }
+            let mut seg = MockSem;
+            geoai::semantic_segment_raster(&mut seg, req).map_err(|e| format!("{e}"))
+        }
+
+        fn run_classify(
+            &mut self,
+            req: &geoai::ClassifyRequest,
+            _model: &str,
+            _weights: Option<&Path>,
+            _tokenizer: Option<&Path>,
+            _device: Option<&str>,
+        ) -> std::result::Result<geoai::ClassifyOutput, String> {
+            struct MockCls;
+            impl geoai::core::ZeroShotClassifier for MockCls {
+                fn classify_tile(
+                    &mut self,
+                    _tile: &ImageTile,
+                    labels: &[&str],
+                ) -> geoai::core::Result<Vec<geoai::core::ClassificationScore>> {
+                    Ok(labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| geoai::core::ClassificationScore {
+                            label: (*l).to_string(),
+                            score: if i == 0 { 0.8 } else { 0.2 },
+                            logit: if i == 0 { 2.0 } else { 0.5 },
+                        })
+                        .collect())
+                }
+            }
+            let mut cls = MockCls;
+            geoai::classify_raster(&mut cls, req).map_err(|e| format!("{e}"))
+        }
     }
 
     fn write_test_geotiff(path: &Path, width: usize, height: usize) {
@@ -686,7 +787,10 @@ mod tests {
                 "list_models",
                 "inspect_raster",
                 "segment_prompts",
-                "auto_mask_raster"
+                "auto_mask_raster",
+                "change_detect_rasters",
+                "semantic_segment_raster",
+                "classify_raster",
             ]
         );
 
@@ -830,5 +934,97 @@ mod tests {
             assert_eq!(resp_link["result"]["isError"], true);
             assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "{}");
         }
+    }
+
+    #[test]
+    fn mcp_vision_tools_work_end_to_end() {
+        let dir = tempdir().unwrap();
+        let before = dir.path().join("before.tif");
+        let after = dir.path().join("after.tif");
+        write_test_geotiff(&before, 32, 32);
+        write_test_geotiff(&after, 32, 32);
+
+        let mut server = McpServer::new(
+            MockProvider::new(),
+            ServerConfig {
+                tile_cache_capacity: 4,
+                output_dir: Some(dir.path().to_path_buf()),
+            },
+        );
+
+        let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let list_resp: Value =
+            serde_json::from_str(&server.handle_line(&list_req.to_string()).unwrap()).unwrap();
+        let names: Vec<&str> = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"change_detect_rasters"));
+        assert!(names.contains(&"semantic_segment_raster"));
+        assert!(names.contains(&"classify_raster"));
+
+        let cd_out = dir.path().join("change.tif");
+        let cd_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "change_detect_rasters",
+                "arguments": {
+                    "before_path": before.to_str().unwrap(),
+                    "after_path": after.to_str().unwrap(),
+                    "output_path": cd_out.to_str().unwrap(),
+                    "tile_size": 32,
+                    "overlap": 0
+                }
+            }
+        });
+        let cd_resp: Value =
+            serde_json::from_str(&server.handle_line(&cd_req.to_string()).unwrap()).unwrap();
+        assert_eq!(cd_resp["result"]["isError"], false);
+        assert!(cd_out.exists());
+
+        let sem_out = dir.path().join("classes.tif");
+        let sem_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "semantic_segment_raster",
+                "arguments": {
+                    "raster_path": before.to_str().unwrap(),
+                    "output_path": sem_out.to_str().unwrap(),
+                    "tile_size": 32,
+                    "overlap": 0
+                }
+            }
+        });
+        let sem_resp: Value =
+            serde_json::from_str(&server.handle_line(&sem_req.to_string()).unwrap()).unwrap();
+        assert_eq!(sem_resp["result"]["isError"], false);
+        assert_eq!(sem_resp["result"]["structuredContent"]["classes_found"], 2);
+        assert!(sem_out.exists());
+
+        let cls_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "classify_raster",
+                "arguments": {
+                    "raster_path": before.to_str().unwrap(),
+                    "labels": ["buildings", "forest"]
+                }
+            }
+        });
+        let cls_resp: Value =
+            serde_json::from_str(&server.handle_line(&cls_req.to_string()).unwrap()).unwrap();
+        assert_eq!(cls_resp["result"]["isError"], false);
+        assert_eq!(
+            cls_resp["result"]["structuredContent"]["scores"][0]["label"],
+            "buildings"
+        );
     }
 }

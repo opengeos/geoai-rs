@@ -3,16 +3,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use geoai::candle::{
-    CandleSam, DevicePreference, SamEmbeddings, SamModel, cached_model_path, download_model,
+    CandleClip, CandleDinoV2, CandleSam, CandleSegFormer, CandleSigLip, DevicePreference,
+    DinoV2Model, SamEmbeddings, SamModel, SegFormerModel, ZeroShotModel, all_presets,
+    cached_preset_path, download_preset,
 };
 use geoai::core::{
     AutoMaskConfig, BandStretch, GeoTransform, ImageTile, PixelPrompt, Prompt, SegmentOptions,
     Segmenter as CoreSegmenter, TileGrid, TileGridConfig,
 };
 use geoai::{
-    AutoMaskRequest, GeoRaster, RasterReadConfig, SegmentRequest, SpatialRef, TileEmbeddingCache,
-    VectorizeOptions, auto_mask_raster, load_prompts_from_vector, reproject_prompts,
-    segment_raster_cached,
+    AutoMaskRequest, ChangeDetectRequest, ClassifyRequest, GeoRaster, RasterReadConfig,
+    SegmentRequest, SemanticSegmentRequest, SpatialRef, TileEmbeddingCache, VectorizeOptions,
+    auto_mask_raster, change_detect_rasters, classify_raster, load_prompts_from_vector,
+    reproject_prompts, segment_raster_cached, semantic_segment_raster,
 };
 use numpy::{PyArray1, PyArray3, PyArrayMethods, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -58,15 +61,15 @@ fn resolve_output_crs(out: &geoai::PipelineOutput, dst_crs: Option<&SpatialRef>)
     }
 }
 
-/// Lists available SAM presets and their local Hugging Face cache status as a JSON string.
+/// Lists available model presets across all families and their local Hugging Face cache status as JSON.
 #[pyfunction]
 fn list_models_json() -> PyResult<String> {
-    let rows: Vec<serde_json::Value> = SamModel::all()
+    let rows: Vec<serde_json::Value> = all_presets()
         .iter()
-        .map(|&m| {
-            let s = m.spec();
-            let local_path = cached_model_path(m).map(|p| p.display().to_string());
+        .map(|s| {
+            let local_path = cached_preset_path(s.slug).map(|p| p.display().to_string());
             serde_json::json!({
+                "family": s.family,
                 "name": s.slug,
                 "description": s.description,
                 "approx_size_mb": s.approx_size_mb,
@@ -80,12 +83,12 @@ fn list_models_json() -> PyResult<String> {
     serde_json::to_string(&rows).map_err(py_err)
 }
 
-/// Downloads (or verifies local cache of) a SAM model preset and returns its local file path.
+/// Downloads (or verifies local cache of) any named model preset and returns its local path.
 #[pyfunction]
 #[pyo3(signature = (model = "mobile-sam"))]
 fn download_model_py(py: Python<'_>, model: &str) -> PyResult<String> {
-    let parsed: SamModel = model.parse().map_err(|e| py_val_err(format!("{e}")))?;
-    let path = py.detach(move || download_model(parsed)).map_err(py_err)?;
+    let slug = model.to_string();
+    let path = py.detach(move || download_preset(&slug)).map_err(py_err)?;
     Ok(path.display().to_string())
 }
 
@@ -639,12 +642,337 @@ impl PySegmenter {
     }
 }
 
+/// Runs dense DINOv2 patch-embedding change detection between two co-registered rasters.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    before_path,
+    after_path,
+    output_path,
+    *,
+    polygons_path = None,
+    threshold = 0.35,
+    model = "dinov2-small",
+    weights = None,
+    device = "auto",
+    bands = None,
+    stretch = "auto",
+    overview = None,
+    tile_size = 518,
+    overlap = 64
+))]
+fn change_detect_json(
+    py: Python<'_>,
+    before_path: String,
+    after_path: String,
+    output_path: String,
+    polygons_path: Option<String>,
+    threshold: f32,
+    model: &str,
+    weights: Option<String>,
+    device: &str,
+    bands: Option<Vec<usize>>,
+    stretch: &str,
+    overview: Option<usize>,
+    tile_size: usize,
+    overlap: usize,
+) -> PyResult<String> {
+    let dino_model: DinoV2Model = model.parse().map_err(|e| py_val_err(format!("{e}")))?;
+    let dev_pref: DevicePreference = device.parse().map_err(|e| py_val_err(format!("{e}")))?;
+    let parsed_bands = match bands {
+        Some(v) if v.len() == 3 => Some([v[0], v[1], v[2]]),
+        Some(v) => {
+            return Err(py_val_err(format!(
+                "bands must have exactly 3 indices, got {}",
+                v.len()
+            )));
+        }
+        None => None,
+    };
+    let parsed_stretch = parse_stretch(Some(stretch))?;
+    let weights_path = weights.map(PathBuf::from);
+
+    let payload = py
+        .detach(move || -> std::result::Result<serde_json::Value, String> {
+            let mut embedder = match weights_path {
+                Some(ref p) => CandleDinoV2::from_safetensors_file(dino_model, p, dev_pref),
+                None => CandleDinoV2::from_hub(dino_model, dev_pref),
+            }
+            .map_err(|e| e.to_string())?;
+            let mut req = ChangeDetectRequest::new(&before_path, &after_path);
+            req.read = RasterReadConfig {
+                bands: parsed_bands,
+                stretch: parsed_stretch,
+                overview,
+            };
+            req.tile_grid = TileGridConfig { tile_size, overlap };
+            if polygons_path.is_some() {
+                req.threshold = Some(threshold);
+            }
+            let out = change_detect_rasters(&mut embedder, &req).map_err(|e| e.to_string())?;
+            out.write_change_raster(&output_path)
+                .map_err(|e| e.to_string())?;
+            let polygon_count = if let Some(ref poly_path) = polygons_path {
+                out.write_polygons(poly_path).map_err(|e| e.to_string())?;
+                out.layer.as_ref().map_or(0, |l| l.features.len())
+            } else {
+                0
+            };
+            Ok(serde_json::json!({
+                "output_path": output_path,
+                "polygons_path": polygons_path,
+                "polygon_count": polygon_count,
+                "model": dino_model.slug(),
+                "width": out.width,
+                "height": out.height,
+                "tile_count": out.tile_count,
+                "mean_change": out.mean_change,
+                "max_change": out.max_change,
+            }))
+        })
+        .map_err(py_err)?;
+    serde_json::to_string(&payload).map_err(py_err)
+}
+
+/// Runs tiled SegFormer semantic segmentation on a local or remote raster.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    raster_path,
+    output_path,
+    *,
+    repo = None,
+    model = None,
+    weights = None,
+    config = None,
+    num_classes = 150,
+    device = "auto",
+    bands = None,
+    stretch = "auto",
+    overview = None,
+    tile_size = 512,
+    overlap = 64,
+    background_class = None,
+    layer = "masks",
+    simplify = None,
+    sieve = 0,
+    min_area = None,
+    dst_crs = None
+))]
+fn semantic_segment_json(
+    py: Python<'_>,
+    raster_path: String,
+    output_path: String,
+    repo: Option<String>,
+    model: Option<String>,
+    weights: Option<String>,
+    config: Option<String>,
+    num_classes: usize,
+    device: &str,
+    bands: Option<Vec<usize>>,
+    stretch: &str,
+    overview: Option<usize>,
+    tile_size: usize,
+    overlap: usize,
+    background_class: Option<u16>,
+    layer: &str,
+    simplify: Option<f64>,
+    sieve: usize,
+    min_area: Option<f64>,
+    dst_crs: Option<String>,
+) -> PyResult<String> {
+    let dev_pref: DevicePreference = device.parse().map_err(|e| py_val_err(format!("{e}")))?;
+    let parsed_bands = match bands {
+        Some(v) if v.len() == 3 => Some([v[0], v[1], v[2]]),
+        Some(v) => {
+            return Err(py_val_err(format!(
+                "bands must have exactly 3 indices, got {}",
+                v.len()
+            )));
+        }
+        None => None,
+    };
+    let parsed_stretch = parse_stretch(Some(stretch))?;
+    let parsed_dst_crs = parse_crs(dst_crs.as_deref())?;
+    let preset_opt = match (&weights, &config, &model) {
+        (Some(_), None, Some(m)) => Some(
+            m.parse::<SegFormerModel>()
+                .map_err(|e| py_val_err(format!("{e}")))?,
+        ),
+        (Some(_), None, None) => Some(SegFormerModel::B0),
+        _ => None,
+    };
+    let weights_path = weights.map(PathBuf::from);
+    let config_path = config.map(PathBuf::from);
+    let layer_name = layer.to_string();
+
+    let payload = py
+        .detach(move || -> std::result::Result<serde_json::Value, String> {
+            let mut seg = if let Some(ref wp) = weights_path {
+                if let Some(ref cp) = config_path {
+                    CandleSegFormer::from_files(wp, cp, dev_pref)
+                } else {
+                    CandleSegFormer::from_preset_file(
+                        preset_opt.unwrap_or(SegFormerModel::B0),
+                        num_classes,
+                        Vec::new(),
+                        wp,
+                        dev_pref,
+                    )
+                }
+            } else {
+                let repo_id = repo
+                    .as_deref()
+                    .unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
+                CandleSegFormer::from_hf_repo(repo_id, dev_pref)
+            }
+            .map_err(|e| e.to_string())?;
+
+            let lower_out = output_path.to_ascii_lowercase();
+            let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
+            let mut req = SemanticSegmentRequest::new(&raster_path);
+            req.polygonize = !is_raster_out;
+            req.read = RasterReadConfig {
+                bands: parsed_bands,
+                stretch: parsed_stretch,
+                overview,
+            };
+            req.tile_grid = TileGridConfig { tile_size, overlap };
+            req.background_class = background_class;
+            req.vectorize = VectorizeOptions {
+                layer_name,
+                simplify_tolerance: simplify,
+                sieve_threshold: sieve,
+                min_area_map: min_area,
+                dst_crs: parsed_dst_crs,
+                ..VectorizeOptions::default()
+            };
+            let out = semantic_segment_raster(&mut seg, &req).map_err(|e| e.to_string())?;
+            out.write_output(&output_path).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({
+                "output_path": output_path,
+                "width": out.width,
+                "height": out.height,
+                "tile_count": out.tile_count,
+                "classes_found": out.class_histogram.len(),
+                "class_histogram": out.class_histogram,
+                "feature_count": if is_raster_out { 0 } else { out.layer.features.len() },
+            }))
+        })
+        .map_err(py_err)?;
+    serde_json::to_string(&payload).map_err(py_err)
+}
+
+/// Runs zero-shot CLIP or SigLIP classification on a local or remote raster.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    raster_path,
+    labels,
+    *,
+    model = "clip-vit-b-32",
+    weights = None,
+    tokenizer = None,
+    device = "auto",
+    bands = None,
+    stretch = "auto",
+    overview = None,
+    max_size = 1024
+))]
+fn classify_json(
+    py: Python<'_>,
+    raster_path: String,
+    labels: Vec<String>,
+    model: &str,
+    weights: Option<String>,
+    tokenizer: Option<String>,
+    device: &str,
+    bands: Option<Vec<usize>>,
+    stretch: &str,
+    overview: Option<usize>,
+    max_size: usize,
+) -> PyResult<String> {
+    if labels.is_empty() {
+        return Err(py_val_err("labels must contain at least one text prompt"));
+    }
+    let parsed_model: ZeroShotModel = model.parse().map_err(|e| py_val_err(format!("{e}")))?;
+    let dev_pref: DevicePreference = device.parse().map_err(|e| py_val_err(format!("{e}")))?;
+    let parsed_bands = match bands {
+        Some(v) if v.len() == 3 => Some([v[0], v[1], v[2]]),
+        Some(v) => {
+            return Err(py_val_err(format!(
+                "bands must have exactly 3 indices, got {}",
+                v.len()
+            )));
+        }
+        None => None,
+    };
+    let parsed_stretch = parse_stretch(Some(stretch))?;
+    let weights_path = weights.map(PathBuf::from);
+    let tokenizer_path = tokenizer.map(PathBuf::from);
+    if weights_path.is_some() != tokenizer_path.is_some() {
+        return Err(py_val_err(
+            "provide both weights and tokenizer together, or neither to use Hub",
+        ));
+    }
+
+    let payload = py
+        .detach(move || -> std::result::Result<serde_json::Value, String> {
+            let mut req = ClassifyRequest::new(&raster_path, labels);
+            req.read = RasterReadConfig {
+                bands: parsed_bands,
+                stretch: parsed_stretch,
+                overview,
+            };
+            req.max_size = max_size;
+            let out = match parsed_model {
+                ZeroShotModel::ClipVitBasePatch32 => {
+                    let mut clip = match (&weights_path, &tokenizer_path) {
+                        (Some(w), Some(t)) => CandleClip::from_files(w, t, dev_pref),
+                        _ => CandleClip::from_hub(dev_pref),
+                    }
+                    .map_err(|e| e.to_string())?;
+                    classify_raster(&mut clip, &req).map_err(|e| e.to_string())?
+                }
+                ZeroShotModel::SigLipBasePatch16_224 => {
+                    let mut siglip = match (&weights_path, &tokenizer_path) {
+                        (Some(w), Some(t)) => CandleSigLip::from_files(w, t, dev_pref),
+                        _ => CandleSigLip::from_hub(dev_pref),
+                    }
+                    .map_err(|e| e.to_string())?;
+                    classify_raster(&mut siglip, &req).map_err(|e| e.to_string())?
+                }
+            };
+            let scores: Vec<serde_json::Value> = out
+                .scores
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "label": s.label,
+                        "score": s.score,
+                        "logit": s.logit,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "raster_path": raster_path,
+                "model": parsed_model.slug(),
+                "scores": scores,
+            }))
+        })
+        .map_err(py_err)?;
+    serde_json::to_string(&payload).map_err(py_err)
+}
+
 #[pymodule]
 fn _geoai(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(list_models_json, m)?)?;
     m.add_function(wrap_pyfunction!(download_model_py, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_raster_json, m)?)?;
+    m.add_function(wrap_pyfunction!(change_detect_json, m)?)?;
+    m.add_function(wrap_pyfunction!(semantic_segment_json, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_json, m)?)?;
     m.add_class::<PySegmenter>()?;
     Ok(())
 }
