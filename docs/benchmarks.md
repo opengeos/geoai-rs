@@ -6,7 +6,7 @@ This page reports measured baseline numbers for `geoai-rs` on real public Cloud 
 
 - **CPU**: Intel Xeon w7-3445 (40 logical CPUs, pure-Rust CPU backend, no BLAS or GPU feature enabled)
 - **OS**: Linux `x86_64`
-- **Build profile**: `cargo build --release -p geoai-cli` (symbols stripped) and `node js/build.mjs web release` (`--profile release` + `wasm-opt -Os`; see `wasm-release` for size-optimized fat-LTO builds)
+- **Build profile**: `cargo build --release -p geoai-cli` (symbols stripped) and `node js/build.mjs web wasm-release` (`--profile wasm-release` + `wasm-opt -Os`)
 - **Dataset**: [`wa_building_image.tif`](https://github.com/opengeos/datasets/releases/download/places/wa_building_image.tif) (public remote COG)
 - **Model**: `mobile-sam` (`mobile_sam-tiny-vitt.safetensors`, ~40.6 MB)
 
@@ -16,7 +16,7 @@ This page reports measured baseline numbers for `geoai-rs` on real public Cloud 
 | --- | --- | --- |
 | Cold CLI startup (`geoai --version`, median of 5 runs) | **2.0 ms** | Single static Rust binary; zero Python or GDAL import overhead |
 | Stripped `geoai` CLI binary (`x86_64-unknown-linux-gnu`) | **81 MB** | Includes Candle CPU kernels, `terrio` COG/vector I/O, and MCP server |
-| `geoai-wasm` optimized `.wasm` bundle (raw / gzip) | **11.1 MiB / 3.79 MiB** | Pure-Rust MobileSAM + in-memory GeoTIFF decoding (`tokenizers` excluded) |
+| `geoai-wasm` optimized `.wasm` bundle (raw / gzip) | **9.31 MiB / 3.30 MiB** | Pure-Rust MobileSAM + in-memory GeoTIFF decoding (`tokenizers` excluded) |
 | Remote COG metadata inspect (`geoai info`, no full download) | **1.00 s** | HTTP Range header + IFD read only |
 | MobileSAM prompted segmentation on remote COG (CPU, cold tile) | **26.1 s** | Remote tile fetch + 1024x1024 ViT-Tiny encoder + mask decode + GeoJSON |
 | Stateful tile embedding cache miss vs. hit (Python `Segmenter`, CPU) | **31.58 s -> 0.153 s (207x speedup)** | Second prompt inside the same tile reuses cached embedding and skips encoding |
@@ -85,7 +85,7 @@ print(f"Speedup:    {(t1 - t0) / (t2 - t1):.1f}x")
 ### 4. WebAssembly bundle size
 
 ```bash
-node js/build.mjs web release
+node js/build.mjs web wasm-release
 ls -lh js/pkg/geoai_wasm_bg.wasm
 gzip -c js/pkg/geoai_wasm_bg.wasm | wc -c
 ```

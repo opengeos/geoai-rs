@@ -380,6 +380,7 @@
       dragStart: null,
       dragCurrent: null,
       geojson: null,
+      lastSegmentPayload: null,
     };
 
     function setStatus(el, text, cls = "") {
@@ -620,27 +621,40 @@
       return [Number(lon.toFixed(7)), Number(lat.toFixed(7))];
     }
 
-    function exportGeoJson() {
+    async function exportGeoJson() {
       if (!state.geojson) return null;
-      if (state.crs !== "EPSG:3857") return state.geojson;
-      const transformRing = (ring) => ring.map(([x, y]) => mercatorToLonLat(x, y));
-      return {
-        ...state.geojson,
-        features: (state.geojson.features || []).map((f) => {
-          const g = f.geometry;
-          if (!g) return f;
-          if (g.type === "Polygon") {
-            return { ...f, geometry: { ...g, coordinates: g.coordinates.map(transformRing) } };
-          }
-          if (g.type === "MultiPolygon") {
-            return {
-              ...f,
-              geometry: { ...g, coordinates: g.coordinates.map((p) => p.map(transformRing)) },
-            };
-          }
-          return f;
-        }),
-      };
+      if (state.crs && state.lastSegmentPayload && state.modelReady && state.tileEncoded) {
+        try {
+          const res = await callWorker("segment", {
+            ...state.lastSegmentPayload,
+            dst_crs: "EPSG:4326",
+          });
+          return res.geojson;
+        } catch {
+          // Fall back to local conversion or native CRS if reprojection is unavailable.
+        }
+      }
+      if (state.crs && /^(epsg:)?3857$/i.test(String(state.crs).trim())) {
+        const transformRing = (ring) => ring.map(([x, y]) => mercatorToLonLat(x, y));
+        return {
+          ...state.geojson,
+          features: (state.geojson.features || []).map((f) => {
+            const g = f.geometry;
+            if (!g) return f;
+            if (g.type === "Polygon") {
+              return { ...f, geometry: { ...g, coordinates: g.coordinates.map(transformRing) } };
+            }
+            if (g.type === "MultiPolygon") {
+              return {
+                ...f,
+                geometry: { ...g, coordinates: g.coordinates.map((p) => p.map(transformRing)) },
+              };
+            }
+            return f;
+          }),
+        };
+      }
+      return state.geojson;
     }
 
     function drawGeoJsonOverlay() {
@@ -737,7 +751,11 @@
     }
 
     async function verifySha256(buffer, expectedHex) {
-      if (!crypto || !crypto.subtle) return;
+      if (!crypto || !crypto.subtle) {
+        throw new Error(
+          "Web Crypto API (crypto.subtle) is required to verify MobileSAM weights; open this page over HTTPS or load local .safetensors weights."
+        );
+      }
       const digest = await crypto.subtle.digest("SHA-256", buffer);
       const actualHex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, "0"))
@@ -814,14 +832,16 @@
       state.busy = true;
       updateButtons();
       try {
-        const res = await callWorker("segment", {
+        const payload = {
           points: state.points,
           bg_points: state.bgPoints,
           boxes: state.boxes,
           prompt_space: "pixel",
           best_only: true,
-        });
+        };
+        const res = await callWorker("segment", payload);
         state.geojson = res.geojson;
+        state.lastSegmentPayload = payload;
         const count = res.geojson.features ? res.geojson.features.length : 0;
         const topScore = count > 0 && res.geojson.features[0].properties
           ? Number(res.geojson.features[0].properties.score).toFixed(3)
@@ -964,6 +984,7 @@
     }
 
     async function loadSelectedSample() {
+      if (state.busy) return;
       const key = sampleSelect.value;
       if (key === "synthetic") {
         const off = drawSyntheticScene();
@@ -971,6 +992,8 @@
         if (state.modelReady) await encodeActiveTile();
         return;
       }
+      state.busy = true;
+      updateButtons();
       runStatus.textContent = "Loading sample aerial imagery...";
       try {
         const sample = await loadAerialMosaic(key);
@@ -978,12 +1001,15 @@
         runStatus.textContent = state.modelReady
           ? "Encoding loaded sample tile..."
           : `Loaded ${sample.label}. Click "Load MobileSAM" to start segmenting.`;
-        if (state.modelReady) await encodeActiveTile();
+        if (state.modelReady) await encodeActiveTile(true);
       } catch {
         const off = drawSyntheticScene();
         setVisualTile(off, [0, 1, 0, 512, 0, -1], null, null, "Built-In Sample Scene (offline fallback)");
         runStatus.textContent = "Aerial tile server unavailable; loaded built-in sample scene.";
-        if (state.modelReady) await encodeActiveTile();
+        if (state.modelReady) await encodeActiveTile(true);
+      } finally {
+        state.busy = false;
+        updateButtons();
       }
     }
 
@@ -1056,6 +1082,7 @@
         state.bgPoints = [];
         state.boxes = [];
         state.geojson = res.geojson;
+        state.lastSegmentPayload = null;
         const count = res.geojson.features ? res.geojson.features.length : 0;
         metaBox.textContent = `Auto-mask produced ${count} polygon(s) in ${res.ms} ms\nCRS: ${state.crs || "pixel coordinates"}`;
         runStatus.textContent = `Auto-mask finished in ${res.ms} ms (${count} masks).`;
@@ -1068,8 +1095,8 @@
       }
     });
 
-    downloadBtn.addEventListener("click", () => {
-      const exported = exportGeoJson();
+    downloadBtn.addEventListener("click", async () => {
+      const exported = await exportGeoJson();
       if (!exported) return;
       const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/geo+json" });
       const a = document.createElement("a");
@@ -1080,7 +1107,7 @@
     });
 
     copyBtn.addEventListener("click", async () => {
-      const exported = exportGeoJson();
+      const exported = await exportGeoJson();
       if (!exported) return;
       await navigator.clipboard.writeText(JSON.stringify(exported, null, 2));
       runStatus.textContent = "Copied GeoJSON FeatureCollection to clipboard.";

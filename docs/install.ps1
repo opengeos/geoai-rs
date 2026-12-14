@@ -70,10 +70,16 @@ function Install-GeoAi {
             Write-Host "geoai-installer: $installDir is not on your PATH"
         }
     } else {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if (-not (($userPath -split ";") -contains $installDir)) {
-            [Environment]::SetEnvironmentVariable("Path", (@($installDir) + ($userPath -split ";" | Where-Object { $_ })) -join ";", "User")
-            Write-Host "geoai-installer: added $installDir to your PATH"
+        $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+        try {
+            $userPath = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if (-not (($userPath -split ";") -contains $installDir)) {
+                $newPath = (@($installDir) + ($userPath -split ";" | Where-Object { $_ })) -join ";"
+                $regKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                Write-Host "geoai-installer: added $installDir to your PATH"
+            }
+        } finally {
+            $regKey.Close()
         }
         # This session too (the script runs in the caller's, with irm | iex), which may predate
         # the user PATH having it.
