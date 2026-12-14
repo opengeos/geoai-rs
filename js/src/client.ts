@@ -32,24 +32,31 @@ interface PendingCall {
  * so image encoding and decoding never block the MapLibre / browser UI thread.
  */
 export class GeoAiWorkerClient {
-  private readonly worker: Worker;
+  private worker: Worker;
+  private readonly workerFactory: () => Worker;
   private readonly wasmModuleUrl: string;
   private readonly wasmBinaryUrl?: string;
   private nextId = 1;
   private readonly pending = new Map<number, PendingCall>();
+  private workerError: Error | null = null;
+  private disposing = false;
   private disposed = false;
 
   constructor(options: GeoAiWorkerClientOptions) {
     this.wasmModuleUrl = options.wasmModuleUrl;
     this.wasmBinaryUrl = options.wasmBinaryUrl;
-    if (options.createWorker) {
-      this.worker = options.createWorker();
-    } else {
-      const url = options.workerUrl ?? new URL("./worker.js", import.meta.url);
-      this.worker = new Worker(url, { type: "module" });
-    }
+    this.workerFactory =
+      options.createWorker ??
+      (() => {
+        const url = options.workerUrl ?? new URL("./worker.js", import.meta.url);
+        return new Worker(url, { type: "module" });
+      });
+    this.worker = this.spawnWorker();
+  }
 
-    this.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+  private spawnWorker(): Worker {
+    const worker = this.workerFactory();
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
       const msg = event.data;
       const call = this.pending.get(msg.id);
       if (!call) return;
@@ -61,18 +68,32 @@ export class GeoAiWorkerClient {
       }
     };
 
-    this.worker.onerror = (event: ErrorEvent) => {
+    worker.onerror = (event: ErrorEvent) => {
       const err = new Error(event.message || "GeoAI Web Worker crashed");
-      for (const call of this.pending.values()) {
-        call.reject(err);
-      }
-      this.pending.clear();
+      this.workerError = err;
+      this.rejectAllPending(err);
+      worker.terminate();
     };
+    return worker;
   }
 
-  private send<T>(req: WorkerRequestBody, transfer: Transferable[] = []): Promise<T> {
-    if (this.disposed) {
+  private rejectAllPending(err: Error): void {
+    for (const call of this.pending.values()) {
+      call.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private send<T>(
+    req: WorkerRequestBody,
+    transfer: Transferable[] = [],
+    allowDuringDispose = false,
+  ): Promise<T> {
+    if (this.disposed || (this.disposing && !allowDuringDispose)) {
       return Promise.reject(new Error("GeoAiWorkerClient has been disposed."));
+    }
+    if (this.workerError) {
+      return Promise.reject(this.workerError);
     }
     const id = this.nextId++;
     const payload = { ...req, id } as WorkerRequest;
@@ -90,6 +111,14 @@ export class GeoAiWorkerClient {
     weights: Uint8Array,
     modelSlug = "mobile-sam",
   ): Promise<{ version: string; modelSlug: string }> {
+    if (this.disposed || this.disposing) {
+      throw new Error("GeoAiWorkerClient has been disposed.");
+    }
+    if (this.workerError) {
+      // Recreate the worker after a startup or runtime crash so retries can recover.
+      this.workerError = null;
+      this.worker = this.spawnWorker();
+    }
     const copy = new Uint8Array(weights);
     return this.send(
       {
@@ -108,9 +137,19 @@ export class GeoAiWorkerClient {
     weightsUrl: string,
     modelSlug = "mobile-sam",
   ): Promise<{ version: string; modelSlug: string }> {
+    if (this.disposed || this.disposing) {
+      throw new Error("GeoAiWorkerClient has been disposed.");
+    }
+    if (this.workerError) {
+      this.workerError = null;
+      this.worker = this.spawnWorker();
+    }
     const resp = await fetch(weightsUrl);
     if (!resp.ok) {
       throw new Error(`Failed to fetch weights from ${weightsUrl}: HTTP ${resp.status}`);
+    }
+    if (this.workerError) {
+      throw this.workerError;
     }
     const bytes = new Uint8Array(await resp.arrayBuffer());
     return this.init(bytes, modelSlug);
@@ -170,13 +209,17 @@ export class GeoAiWorkerClient {
 
   /** Frees the WASM session and terminates the Web Worker. */
   async dispose(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.disposing) return;
+    this.disposing = true;
     try {
-      await this.send({ type: "dispose" });
+      if (!this.workerError) {
+        await this.send({ type: "dispose" }, [], true);
+      }
     } catch {
       // Ignore worker shutdown race errors.
     } finally {
       this.disposed = true;
+      this.rejectAllPending(new Error("GeoAiWorkerClient has been disposed."));
       this.worker.terminate();
     }
   }

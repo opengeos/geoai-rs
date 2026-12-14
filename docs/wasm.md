@@ -9,9 +9,11 @@ Install the `wasm32-unknown-unknown` target and [`wasm-pack`](https://rustwasm.g
 ```bash
 rustup target add wasm32-unknown-unknown
 node js/build.mjs web wasm-release
+npm --prefix js install
+npm --prefix js run build
 ```
 
-This compiles `crates/geoai-wasm` into `js/pkg/` with the size-optimized `[profile.wasm-release]` profile (keeping `opt-level = 3` on Candle tensor math crates).
+This compiles `crates/geoai-wasm` into `js/pkg/` with the size-optimized `[profile.wasm-release]` profile (keeping `opt-level = 3` on Candle tensor math crates) and compiles the TypeScript worker wrapper into `js/dist/`. When integrating locally, install the `js/` package (for example with `npm install ./js`) and serve `js/pkg/` at the `wasmModuleUrl` path (such as `/pkg/geoai_wasm.js`).
 
 ## Browser Web Worker Usage (`geoai-wasm` npm package)
 
@@ -56,4 +58,4 @@ cargo test
 python3 scripts/package.py
 ```
 
-The packaged `.rgplugin` archive contains `plugin.json` and `plugin.wasm`, exposing `model-status`, `load-weights`, `encode-tile`, `segment-point`, and `segment-box` commands that add segmented GeoJSON layers directly to the RustGIS map via `host::add_layer`.
+The packaged `.rgplugin` archive contains `plugin.json` and `plugin.wasm`, exposing `model-status`, `load-weights`, `encode-tile`, `segment-point`, and `segment-box` commands that add segmented GeoJSON layers directly to the RustGIS map via `host::add_layer`. For stateless ABI v1 hosts that create a fresh WASM instance per command, `segment-point` and `segment-box` accept `weights_base64`, `rgb_base64`, `width`, `height`, and `geotransform` directly in a single call.

@@ -1,9 +1,10 @@
 //! RustGIS WebAssembly plugin wrapping `geoai-core` and `geoai-candle` (MobileSAM).
 //!
-//! Follows the RustGIS plugin ABI v1 (`rustgis_plugin::export!`), keeping loaded
-//! MobileSAM weights and the active tile's image embeddings in WASM memory so
-//! repeated point and box prompts decode rapidly and add GeoJSON polygon layers
-//! directly to the RustGIS map via `host::add_layer`.
+//! Follows the RustGIS plugin ABI v1 (`rustgis_plugin::export!`). Because ABI v1 hosts
+//! may instantiate a fresh WASM module per command invocation, `segment-point` and
+//! `segment-box` are self-contained when given `weights_base64`, `rgb_base64`, `width`,
+//! `height`, and `geotransform` directly, while also reusing cached model weights and
+//! tile embeddings in `STATE` when a host keeps a persistent instance alive.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -154,6 +155,7 @@ fn segment_point(req: &Request) -> Result<Value, String> {
         .get("mask_threshold")
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
+    ensure_session_from_request(req)?;
     run_prompt_and_add_layer(
         &[Prompt::Point {
             x,
@@ -182,7 +184,19 @@ fn segment_box(req: &Request) -> Result<Value, String> {
         .get("mask_threshold")
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
+    ensure_session_from_request(req)?;
     run_prompt_and_add_layer(&[Prompt::Box { x0, y0, x1, y1 }], layer_name, threshold)
+}
+
+/// Loads weights and/or encodes a tile inline when provided in a stateless ABI v1 request.
+fn ensure_session_from_request(req: &Request) -> Result<(), String> {
+    if req.str("weights_base64").is_some() {
+        load_weights(req)?;
+    }
+    if req.str("rgb_base64").is_some() {
+        encode_tile(req)?;
+    }
+    Ok(())
 }
 
 fn run_prompt_and_add_layer(
@@ -310,9 +324,28 @@ pub fn mask_to_geojson_feature_collection(mask: &Mask, gt: &GeoTransform) -> Val
         "stability_score": mask.stability_score(),
     });
 
+    let mut grouped_holes: Vec<Vec<&Vec<(usize, usize)>>> = vec![Vec::new(); exteriors.len()];
+    for hole in &holes {
+        if let Some(sample) = hole_interior_point(hole) {
+            // Assign each hole to the smallest-area exterior ring that contains it.
+            let mut owner: Option<(usize, i64)> = None;
+            for (idx, ext) in exteriors.iter().enumerate() {
+                if point_in_ring(sample, ext) {
+                    let area = signed_area_2(ext).abs();
+                    if owner.is_none_or(|(_, best)| area < best) {
+                        owner = Some((idx, area));
+                    }
+                }
+            }
+            if let Some((idx, _)) = owner {
+                grouped_holes[idx].push(hole);
+            }
+        }
+    }
+
     if exteriors.len() == 1 {
         let mut poly_rings = vec![to_map_ring(&exteriors[0])];
-        for h in &holes {
+        for h in &grouped_holes[0] {
             poly_rings.push(to_map_ring(h));
         }
         let geom = json!({
@@ -323,7 +356,14 @@ pub fn mask_to_geojson_feature_collection(mask: &Mask, gt: &GeoTransform) -> Val
     } else {
         let multi: Vec<Value> = exteriors
             .iter()
-            .map(|ext| json!([to_map_ring(ext)]))
+            .zip(grouped_holes.iter())
+            .map(|(ext, ext_holes)| {
+                let mut rings = vec![to_map_ring(ext)];
+                for h in ext_holes {
+                    rings.push(to_map_ring(h));
+                }
+                json!(rings)
+            })
             .collect();
         let geom = json!({
             "type": "MultiPolygon",
@@ -419,6 +459,38 @@ fn signed_area_2(pts: &[(usize, usize)]) -> i64 {
     acc
 }
 
+/// Returns a point guaranteed to lie strictly inside the hole (on the background side of
+/// its first axis-aligned edge), even when the surrounding foreground wall is 1 pixel thin.
+fn hole_interior_point(hole: &[(usize, usize)]) -> Option<(f64, f64)> {
+    if hole.len() < 2 {
+        return None;
+    }
+    let (x0, y0) = (hole[0].0 as f64, hole[0].1 as f64);
+    let (x1, y1) = (hole[1].0 as f64, hole[1].1 as f64);
+    let dx = (x1 - x0).signum();
+    let dy = (y1 - y0).signum();
+    let mx = 0.5 * (x0 + x1);
+    let my = 0.5 * (y0 + y1);
+    Some((mx + 0.25 * dy, my - 0.25 * dx))
+}
+
+/// Ray-casting point-in-polygon check in pixel coordinates.
+fn point_in_ring((px, py): (f64, f64), ring: &[(usize, usize)]) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let (x0, y0) = (ring[i].0 as f64, ring[i].1 as f64);
+        let (x1, y1) = (ring[(i + 1) % n].0 as f64, ring[(i + 1) % n].1 as f64);
+        if (y0 > py) != (y1 > py) {
+            let x_cross = x0 + (py - y0) * (x1 - x0) / (y1 - y0);
+            if px < x_cross {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
 /// Minimal dependency-free RFC 4648 base64 decoder for passing binary weights/tiles over JSON.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -493,5 +565,27 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(ring.len(), 7);
+
+        // Two disconnected components where one component contains a hole must emit a
+        // MultiPolygon preserving the interior hole ring on the hollow component.
+        let mut multi_data = vec![false; 100];
+        for r in 1..6 {
+            for c in 1..6 {
+                multi_data[r * 10 + c] = true;
+            }
+        }
+        multi_data[3 * 10 + 3] = false; // hole inside component 1
+        multi_data[8 * 10 + 8] = true; // separate solid component 2
+        let multi_mask = Mask::new(10, 10, multi_data, 0.93).unwrap();
+        let multi_fc = mask_to_geojson_feature_collection(&multi_mask, &gt);
+        assert_eq!(multi_fc["features"][0]["geometry"]["type"], "MultiPolygon");
+        let polys = multi_fc["features"][0]["geometry"]["coordinates"]
+            .as_array()
+            .unwrap();
+        assert_eq!(polys.len(), 2);
+        let mut ring_counts: Vec<usize> =
+            polys.iter().map(|p| p.as_array().unwrap().len()).collect();
+        ring_counts.sort();
+        assert_eq!(ring_counts, vec![1, 2]);
     }
 }

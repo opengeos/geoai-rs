@@ -31,6 +31,7 @@ export const plugin: GeoLibrePlugin<GeoAiControl> = {
   setMapControlPosition(app: GeoLibreAppAPI, nextPosition: ControlPosition) {
     currentPosition = nextPosition;
     if (activeControl) {
+      activeControl.prepareReposition();
       app.removeMapControl(activeControl);
       app.addMapControl(activeControl, currentPosition);
     }

@@ -59,6 +59,7 @@ export class GeoAiControl implements MapLibreControlLike {
   private bgPoints: Array<[number, number]> = [];
   private lastResult: GeoAiFeatureCollection = { type: "FeatureCollection", features: [] };
   private segmentSeq = 0;
+  private preserveSessionOnRemove = false;
 
   private readonly onMapClickBound = (e: MapLibreMouseEvent) => {
     void this.handleMapClick(e);
@@ -66,7 +67,8 @@ export class GeoAiControl implements MapLibreControlLike {
 
   constructor(options: GeoAiControlOptions = {}) {
     this.mode = options.mode ?? "wasm";
-    this.wasmModuleUrl = options.wasmModuleUrl ?? "./pkg/geoai_wasm.js";
+    // Relative to js/dist/worker.js so the default resolves to js/pkg/geoai_wasm.js.
+    this.wasmModuleUrl = options.wasmModuleUrl ?? "../pkg/geoai_wasm.js";
     this.wasmBinaryUrl = options.wasmBinaryUrl;
     this.weightsUrl =
       options.weightsUrl ??
@@ -102,7 +104,7 @@ export class GeoAiControl implements MapLibreControlLike {
       <div class="geoai-actions">
         <button type="button" class="geoai-btn-init">Load Model</button>
         <button type="button" class="geoai-btn-encode">Encode View</button>
-        <button type="button" class="geoai-btn-prompt">Click Prompt: Off</button>
+        <button type="button" class="geoai-btn-prompt">Click Prompt: ${this.promptActive ? "On" : "Off"}</button>
         <button type="button" class="geoai-btn-clear">Clear</button>
         <button type="button" class="geoai-btn-export">Export GeoJSON</button>
       </div>
@@ -112,6 +114,7 @@ export class GeoAiControl implements MapLibreControlLike {
     const modeSelect = panel.querySelector<HTMLSelectElement>(".geoai-mode");
     modeSelect?.addEventListener("change", () => {
       this.mode = modeSelect.value === "backend" ? "backend" : "wasm";
+      this.segmentSeq += 1;
       this.setStatus(`Switched to ${this.mode} mode.`);
     });
 
@@ -141,10 +144,23 @@ export class GeoAiControl implements MapLibreControlLike {
     this.statusEl = panel.querySelector<HTMLElement>(".geoai-status");
     map.getContainer().appendChild(panel);
     this.panel = panel;
+    if (this.promptActive) {
+      map.on("click", this.onMapClickBound);
+    }
+    if (this.lastResult.features.length > 0) {
+      this.renderGeoJson(this.lastResult);
+    }
     return container;
   }
 
+  /** Preserves the active worker session and prompt state across a control reposition. */
+  prepareReposition(): void {
+    this.preserveSessionOnRemove = true;
+  }
+
   onRemove(): void {
+    const keepSession = this.preserveSessionOnRemove;
+    this.preserveSessionOnRemove = false;
     this.map?.off("click", this.onMapClickBound);
     this.removeOverlayLayers();
     this.panel?.remove();
@@ -152,8 +168,12 @@ export class GeoAiControl implements MapLibreControlLike {
     this.panel = null;
     this.container = null;
     this.map = null;
-    void this.client?.dispose();
-    this.client = null;
+    if (!keepSession) {
+      this.promptActive = false;
+      this.segmentSeq += 1;
+      void this.client?.dispose();
+      this.client = null;
+    }
   }
 
   getState(): Record<string, unknown> {
@@ -168,12 +188,15 @@ export class GeoAiControl implements MapLibreControlLike {
   applyState(state: Record<string, unknown>): void {
     if (state.mode === "wasm" || state.mode === "backend") {
       this.mode = state.mode;
+      this.segmentSeq += 1;
+      const modeSelect = this.panel?.querySelector<HTMLSelectElement>(".geoai-mode");
+      if (modeSelect) {
+        modeSelect.value = this.mode;
+      }
     }
-    // Intentionally do not restore backendUrl from saved project state so untrusted
-    // project files cannot redirect prompt coordinates to a third-party endpoint.
-    if (typeof state.weightsUrl === "string") {
-      this.weightsUrl = state.weightsUrl;
-    }
+    // Intentionally do not restore backendUrl or weightsUrl from saved project state so
+    // untrusted project files cannot redirect prompt coordinates or model downloads to
+    // a third-party host.
     if (typeof state.collapsed === "boolean") {
       this.collapsed = state.collapsed;
       this.panel?.classList.toggle("is-hidden", this.collapsed);
@@ -294,6 +317,7 @@ export class GeoAiControl implements MapLibreControlLike {
         -(maxY - minY) / height,
       ];
 
+      this.segmentSeq += 1;
       this.setStatus(`Encoding ${width}x${height} view in Web Worker...`);
       await this.client.setTile(rgb, width, height, gt, "EPSG:3857");
       this.setStatus("View encoded. Click on the map to segment objects.");
@@ -389,6 +413,7 @@ export class GeoAiControl implements MapLibreControlLike {
   }
 
   private clearPrompts(): void {
+    this.segmentSeq += 1;
     this.points = [];
     this.bgPoints = [];
     this.lastResult = { type: "FeatureCollection", features: [] };
@@ -404,7 +429,9 @@ export class GeoAiControl implements MapLibreControlLike {
     const a = document.createElement("a");
     a.href = url;
     a.download = "geoai_masks.geojson";
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 }

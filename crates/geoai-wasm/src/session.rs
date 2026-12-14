@@ -199,7 +199,9 @@ impl<S: Segmenter> Session<S> {
                     GeoTransform([c[0], c[1] * sx, c[2] * sy, c[3], c[4] * sx, c[5] * sy]),
                 )
             } else {
-                (None, base_w, base_h, base_gt)
+                return Err(format!(
+                    "GeoTIFF is {base_w}x{base_h} with no overview at or below 2048 px; add overviews (for example with gdaladdo) or use a smaller raster"
+                ));
             }
         } else {
             (None, base_w, base_h, base_gt)
@@ -559,7 +561,10 @@ fn masks_to_geojson(
     layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
 
-    let pixel_area = transform.pixel_area().max(f64::EPSILON);
+    let pixel_area = transform.pixel_area();
+    if !(pixel_area.is_finite() && pixel_area > 0.0) {
+        return Err("invalid degenerate geotransform with zero pixel area".into());
+    }
     let mut mask_id = 0u64;
 
     for mask in masks {
@@ -616,11 +621,14 @@ fn masks_to_geojson(
 
     if let Some(target_crs) = dst_crs
         && !target_crs.is_unknown()
-        && !crs.is_unknown()
-        && !target_crs.same_as(crs)
     {
-        layer = terrio::vector::reproject_layer(&layer, target_crs)
-            .map_err(|e| format!("failed to reproject output layer: {e}"))?;
+        if crs.is_unknown() {
+            return Err("cannot reproject masks to dst_crs because the tile CRS is unknown".into());
+        }
+        if !target_crs.same_as(crs) {
+            layer = terrio::vector::reproject_layer(&layer, target_crs)
+                .map_err(|e| format!("failed to reproject output layer: {e}"))?;
+        }
     }
 
     let bytes = terrio::memory::write_vector_bytes(
