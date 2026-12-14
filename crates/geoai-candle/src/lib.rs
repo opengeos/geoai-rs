@@ -13,5 +13,5 @@ pub use device::{DevicePreference, resolve_device};
 pub use error::{CandleError, Result};
 pub use models::{ModelSpec, SamModel};
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
-pub use models::{download_hf_file, download_model};
+pub use models::{cached_model_path, download_hf_file, download_model};
 pub use sam::{CandleSam, SamEmbeddings};

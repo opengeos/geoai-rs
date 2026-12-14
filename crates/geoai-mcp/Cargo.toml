@@ -1,0 +1,37 @@
+[package]
+name = "geoai-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Model Context Protocol (MCP) stdio server for pure-Rust GeoAI inference with cached tile embeddings"
+keywords = ["geoai", "mcp", "gis", "remote-sensing", "segment-anything"]
+categories = ["science::geo", "command-line-utilities"]
+
+[features]
+default = ["candle"]
+candle = ["geoai/candle", "dep:geoai-candle"]
+cuda = ["candle", "geoai/cuda", "geoai-candle?/cuda"]
+metal = ["candle", "geoai/metal", "geoai-candle?/metal"]
+accelerate = ["candle", "geoai/accelerate", "geoai-candle?/accelerate"]
+mkl = ["candle", "geoai/mkl", "geoai-candle?/mkl"]
+
+[[bin]]
+name = "geoai-mcp"
+path = "src/main.rs"
+required-features = ["candle"]
+
+[dependencies]
+geoai = { workspace = true, default-features = false }
+geoai-candle = { workspace = true, optional = true }
+geoai-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+terrio = { workspace = true }

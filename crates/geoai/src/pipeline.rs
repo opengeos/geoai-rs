@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use geoai_core::{
     AutoMaskConfig, GeoTransform, Mask, PixelPrompt, Prompt, SegmentOptions, Segmenter, TileGrid,
     TileGridConfig, auto_mask_tile_with_valid,
@@ -5,6 +7,7 @@ use geoai_core::{
 use terrio::crs::{SpatialRef, Transformer};
 use terrio::{Layer, VectorWriteOptions};
 
+use crate::cache::{CachedTile, StretchCacheKey, TileCacheKey, TileEmbeddingCache};
 use crate::prompts::reproject_prompts;
 use crate::vectorize::{
     CroppedMask, VectorizeOptions, build_layer_and_masks, deduplicate_polygons,
@@ -169,21 +172,104 @@ impl PipelineOutput {
     }
 }
 
-/// Runs prompted segmentation on a georeferenced raster and returns georeferenced polygons.
+/// Output produced by [`segment_raster_cached`], including embedding cache statistics.
+#[derive(Debug, Clone)]
+pub struct CachedSegmentOutput {
+    /// Georeferenced vector layer, masks, and raster metadata.
+    pub output: PipelineOutput,
+    /// Number of prompt clusters served from cached tile embeddings (no image encoding).
+    pub cache_hits: usize,
+    /// Number of prompt clusters that required reading and encoding a fresh tile.
+    pub cache_misses: usize,
+}
+
+fn decode_prompt_cluster<S: Segmenter>(
+    segmenter: &mut S,
+    embeddings: &S::Embeddings,
+    pixel_prompts: &[PixelPrompt],
+    valid: &[bool],
+    opts: &SegmentOptions,
+    best_only: bool,
+) -> Result<Vec<Mask>> {
+    let point_prompts: Vec<PixelPrompt> = pixel_prompts
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, PixelPrompt::Point { .. }))
+        .collect();
+    let box_prompts: Vec<PixelPrompt> = pixel_prompts
+        .iter()
+        .copied()
+        .filter(|p| matches!(p, PixelPrompt::Box { .. }))
+        .collect();
+
+    if box_prompts.len() > 1 {
+        let mut combined = Vec::with_capacity(box_prompts.len());
+        for b in box_prompts {
+            let mut group = point_prompts.clone();
+            group.push(b);
+            let mut decoded = segmenter.decode(embeddings, &group, opts)?;
+            for mask in &mut decoded {
+                mask.apply_valid_mask(valid)?;
+            }
+            if best_only && decoded.len() > 1 {
+                decoded.truncate(1);
+            }
+            combined.extend(decoded);
+        }
+        Ok(combined)
+    } else {
+        let mut decoded = segmenter.decode(embeddings, pixel_prompts, opts)?;
+        for mask in &mut decoded {
+            mask.apply_valid_mask(valid)?;
+        }
+        if best_only && decoded.len() > 1 {
+            decoded.truncate(1);
+        }
+        Ok(decoded)
+    }
+}
+
+fn prompt_level_pixels(prompts: &[Prompt], level_gt: &GeoTransform) -> Result<Vec<(f64, f64)>> {
+    let mut coords = Vec::with_capacity(prompts.len() * 2);
+    for prompt in prompts {
+        match prompt.to_pixel(level_gt)? {
+            PixelPrompt::Point { col, row, .. } => coords.push((col, row)),
+            PixelPrompt::Box {
+                col_min,
+                row_min,
+                col_max,
+                row_max,
+            } => {
+                coords.push((col_min, row_min));
+                coords.push((col_max, row_max));
+            }
+        }
+    }
+    Ok(coords)
+}
+
+/// Runs prompted segmentation on a georeferenced raster, reusing cached tile
+/// embeddings from `cache` whenever an already-encoded tile with matching read
+/// settings and `tile_size` covers the prompt cluster.
 ///
-/// Reads only the window(s) around the prompts lazily via `terrio`, normalizes
-/// bands to RGB, suppresses NoData pixels, and polygonizes masks in the source
-/// (or requested) CRS. Widely scattered multi-box prompts are clustered into
-/// `tile_size x tile_size` windows so large COGs are never read in full.
+/// Interactive workflows (MCP sessions, GUI tools, iterative prompt refinement)
+/// avoid re-running the image encoder on follow-up prompts inside the same tile.
+/// Note that for window-independent stretches (`PassThroughU8`, `FixedRange`,
+/// `FixedPerBand`), reusing an already-encoded containing crop preserves the
+/// original tile framing for speed and can differ slightly from re-centering a
+/// fresh window on the updated prompts. Window-dependent stretches (`MinMax`,
+/// `Percentile`) only reuse an exact matching window.
 ///
 /// # Errors
 ///
 /// Returns an error if the raster cannot be opened, prompts cannot be transformed or any
 /// prompt falls outside the raster, inference fails, or polygonization fails.
-pub fn segment_raster<S: Segmenter>(
+pub fn segment_raster_cached<S: Segmenter>(
     segmenter: &mut S,
+    cache: &mut TileEmbeddingCache<S::Embeddings>,
+    model_key: &str,
     req: &SegmentRequest,
-) -> Result<PipelineOutput> {
+) -> Result<CachedSegmentOutput> {
     let mut raster = GeoRaster::open(&req.raster_path)?;
     let raster_info = raster.info();
     let raster_crs = raster.crs();
@@ -199,57 +285,81 @@ pub fn segment_raster<S: Segmenter>(
 
     let mut read_cfg = req.read.clone();
     if tile_count > 1 {
-        read_cfg.stretch = Some(raster.resolve_global_stretch(&req.read)?);
+        let (req_bands, req_stretch) = raster.resolved_bands_and_stretch(&req.read)?;
+        let skey =
+            StretchCacheKey::new(&req.raster_path, req_bands, req.read.overview, req_stretch);
+        let resolved = if let Some(cached) = cache.cached_global_stretch(&skey) {
+            cached
+        } else {
+            let computed = raster.resolve_global_stretch(&req.read)?;
+            cache.insert_global_stretch(skey, computed);
+            computed
+        };
+        read_cfg.stretch = Some(resolved);
     }
 
+    let (resolved_bands, resolved_stretch) = raster.resolved_bands_and_stretch(&read_cfg)?;
+    let stretch_is_window_dependent = matches!(
+        resolved_stretch,
+        geoai_core::BandStretch::MinMax | geoai_core::BandStretch::Percentile { .. }
+    );
+    let cache_key = TileCacheKey::new(
+        &req.raster_path,
+        model_key,
+        resolved_bands,
+        read_cfg.overview,
+        req.tile_size,
+        resolved_stretch,
+    );
+
     let mut polys = Vec::new();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+
     for (cluster_idx, (window, cluster_prompts)) in clusters.into_iter().enumerate() {
-        let (tile, valid) = raster.read_tile(window, &read_cfg)?;
-        let tile_gt = *tile.transform();
+        let level_pixels = prompt_level_pixels(&cluster_prompts, &level_gt)?;
+        let exact_window = stretch_is_window_dependent.then_some(window);
+
+        let (embeddings, tile_gt, valid) = if let Some(hit) =
+            cache.find_containing(&cache_key, &level_pixels, level_w, level_h, exact_window)
+        {
+            cache_hits += 1;
+            (
+                Arc::clone(&hit.embeddings),
+                hit.tile_gt,
+                Arc::clone(&hit.valid),
+            )
+        } else {
+            cache_misses += 1;
+            let (tile, valid_vec) = raster.read_tile(window, &read_cfg)?;
+            let tile_gt = *tile.transform();
+            let valid: Arc<[bool]> = valid_vec.into();
+            let embeddings = Arc::new(segmenter.encode_tile(&tile)?);
+            cache.insert(
+                cache_key.clone(),
+                CachedTile {
+                    window,
+                    tile_gt,
+                    valid: Arc::clone(&valid),
+                    embeddings: Arc::clone(&embeddings),
+                },
+            );
+            (embeddings, tile_gt, valid)
+        };
 
         let pixel_prompts: Vec<PixelPrompt> = cluster_prompts
             .iter()
             .map(|p| p.to_pixel(&tile_gt))
             .collect::<geoai_core::Result<_>>()?;
 
-        let embeddings = segmenter.encode_tile(&tile)?;
-
-        let point_prompts: Vec<PixelPrompt> = pixel_prompts
-            .iter()
-            .copied()
-            .filter(|p| matches!(p, PixelPrompt::Point { .. }))
-            .collect();
-        let box_prompts: Vec<PixelPrompt> = pixel_prompts
-            .iter()
-            .copied()
-            .filter(|p| matches!(p, PixelPrompt::Box { .. }))
-            .collect();
-
-        let masks = if box_prompts.len() > 1 {
-            let mut combined = Vec::with_capacity(box_prompts.len());
-            for b in box_prompts {
-                let mut group = point_prompts.clone();
-                group.push(b);
-                let mut decoded = segmenter.decode(&embeddings, &group, &req.segment)?;
-                for mask in &mut decoded {
-                    mask.apply_valid_mask(&valid)?;
-                }
-                if req.best_only && decoded.len() > 1 {
-                    decoded.truncate(1);
-                }
-                combined.extend(decoded);
-            }
-            combined
-        } else {
-            let mut decoded = segmenter.decode(&embeddings, &pixel_prompts, &req.segment)?;
-            for mask in &mut decoded {
-                mask.apply_valid_mask(&valid)?;
-            }
-            if req.best_only && decoded.len() > 1 {
-                decoded.truncate(1);
-            }
-            decoded
-        };
+        let masks = decode_prompt_cluster(
+            segmenter,
+            embeddings.as_ref(),
+            &pixel_prompts,
+            &valid,
+            &req.segment,
+            req.best_only,
+        )?;
 
         for mask in masks {
             polys.extend(extract_mask_polygons(
@@ -265,15 +375,38 @@ pub fn segment_raster<S: Segmenter>(
 
     let (layer, masks) = build_layer_and_masks(polys, &raster_crs, &req.vectorize)?;
 
-    Ok(PipelineOutput {
-        layer,
-        masks,
-        tile_count,
-        raster_info,
-        level_size: (level_w, level_h),
-        level_transform: level_gt,
-        raster_crs,
+    Ok(CachedSegmentOutput {
+        output: PipelineOutput {
+            layer,
+            masks,
+            tile_count,
+            raster_info,
+            level_size: (level_w, level_h),
+            level_transform: level_gt,
+            raster_crs,
+        },
+        cache_hits,
+        cache_misses,
     })
+}
+
+/// Runs prompted segmentation on a georeferenced raster and returns georeferenced polygons.
+///
+/// Reads only the window(s) around the prompts lazily via `terrio`, normalizes
+/// bands to RGB, suppresses NoData pixels, and polygonizes masks in the source
+/// (or requested) CRS. Widely scattered multi-box prompts are clustered into
+/// `tile_size x tile_size` windows so large COGs are never read in full.
+///
+/// # Errors
+///
+/// Returns an error if the raster cannot be opened, prompts cannot be transformed or any
+/// prompt falls outside the raster, inference fails, or polygonization fails.
+pub fn segment_raster<S: Segmenter>(
+    segmenter: &mut S,
+    req: &SegmentRequest,
+) -> Result<PipelineOutput> {
+    let mut no_cache = TileEmbeddingCache::new(0);
+    Ok(segment_raster_cached(segmenter, &mut no_cache, "", req)?.output)
 }
 
 /// Runs tiled automatic mask generation over a whole raster (or optional AOI) and
