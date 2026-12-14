@@ -1,6 +1,6 @@
 [project]
 site_name = "geoai-rs"
-site_description = "Pure-Rust GeoAI inference: run Segment Anything and other models on georeferenced rasters and get georeferenced vectors back, with no Python, PyTorch, or GDAL."
+site_description = "Pure-Rust GeoAI inference: run Segment Anything, DINOv2, SegFormer, CLIP/SigLIP, and optional ONNX models on georeferenced rasters with no Python, PyTorch, or GDAL."
 site_author = "opengeos"
 site_url = "https://rust.opengeoai.org"
 repo_url = "https://github.com/opengeos/geoai-rs"
@@ -11,6 +11,7 @@ nav = [
   { "Home" = "index.md" },
   { "Get Started" = [
     { "Installation" = "installation.md" },
+    { "Examples & Showcase" = "examples.md" },
     { "Command Line" = "cli.md" },
     { "Rust Library" = "rust.md" },
     { "Python Library" = "python.md" },
@@ -18,9 +19,10 @@ nav = [
     { "WebAssembly & Plugins" = "wasm.md" },
   ] },
   { "Reference" = [
-    { "Models & Candle" = "models.md" },
+    { "Models & Backends" = "models.md" },
     { "Architecture & Roadmap" = "architecture.md" },
-    { "Tracking Issue (#4)" = "https://github.com/opengeos/geoai-rs/issues/4" },
+    { "Changelog" = "https://github.com/opengeos/geoai-rs/blob/main/CHANGELOG.md" },
+    { "GitHub Releases" = "https://github.com/opengeos/geoai-rs/releases" },
   ] },
 ]
 
@@ -59,6 +61,9 @@ toggle.name = "Switch to light mode"
 [project.markdown_extensions.tables]
 [project.markdown_extensions.pymdownx.details]
 [project.markdown_extensions.pymdownx.superfences]
+custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
 [project.markdown_extensions.pymdownx.highlight]
 [project.markdown_extensions.pymdownx.inlinehilite]
 [project.markdown_extensions.pymdownx.tabbed]

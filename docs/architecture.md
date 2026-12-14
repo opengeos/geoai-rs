@@ -1,5 +1,44 @@
 # Architecture & Roadmap
 
+## Layered Architecture
+
+```mermaid
+flowchart TB
+  subgraph Frontends["Interfaces & Plugins"]
+    CLI["geoai-cli (CLI)"]
+    MCP["geoai-mcp (MCP Server)"]
+    PY["python/ (geoai-rs PyPI)"]
+    WASM["geoai-wasm + js/ (npm)"]
+    PLUGINS["GeoLibre & RustGIS Plugins"]
+  end
+
+  subgraph Pipeline["Geospatial Pipeline"]
+    GEOAI["geoai (terrio + geo)"]
+  end
+
+  subgraph Core["Runtime-Independent Core"]
+    CORE["geoai-core (Traits, TileGrid, Prompts, NMS)"]
+  end
+
+  subgraph Backends["ML Inference Backends"]
+    CANDLE["geoai-candle (Pure Rust: SAM, DINOv2, SegFormer, CLIP, SigLIP)"]
+    ORT["geoai-ort (Opt-in ONNX Runtime: SAM 2/3, DETR, .onnx.json)"]
+  end
+
+  CLI --> GEOAI
+  MCP --> GEOAI
+  PY --> GEOAI
+  WASM --> CORE
+  WASM --> CANDLE
+  PLUGINS --> WASM
+  PLUGINS --> CORE
+  GEOAI --> CORE
+  GEOAI --> CANDLE
+  GEOAI -. optional --features ort .-> ORT
+  CANDLE --> CORE
+  ORT --> CORE
+```
+
 ## Workspace Layout
 
 ```
@@ -24,10 +63,10 @@ plugins/
 - **Built on `terrio`**: Lazy window reads over local GeoTIFFs and remote COGs, CRS parsing and coordinate transformation (`terrio::crs`), polygonization (`terrio::ops::polygonize`), sieving (`terrio::ops::sieve`), and vector writing (GeoPackage, GeoJSON, FlatGeobuf, GeoParquet, Shapefile) all run in pure Rust without GDAL.
 - **Zero-C-dep default**: Pure-Rust Candle is the default backend across native CLI, MCP, Python, and WebAssembly builds; ONNX Runtime (`geoai-ort`) is strictly opt-in via `--features ort`.
 
-## Roadmap Milestones
+## Completed Roadmap Milestones
 
-Progress is tracked in [GitHub Issue #4](https://github.com/opengeos/geoai-rs/issues/4):
+All milestones in the initial roadmap ([GitHub Issue #4](https://github.com/opengeos/geoai-rs/issues/4)) are complete:
 
-- **M1 & M2**: Core pipeline (`geoai-core`), Candle SAM backend (`geoai-candle`), `terrio` COG/vector pipeline (`geoai`), and `geoai-cli`.
-- **M3**: Stdio MCP server (`geoai-mcp`) with cached tile embeddings, `geoai-wasm` + Web Worker JS wrapper (npm: `geoai-wasm`) for GeoLibre, and a `wasm32-unknown-unknown` plugin for RustGIS.
-- **M4**: Python wheels (`pyo3` + `maturin`, PyPI: `geoai-rs`), additional Candle vision models (DINOv2, SegFormer, CLIP, SigLIP), and optional native `geoai-ort` (ONNX Runtime) backend.
+- [x] **M1 & M2**: Core pipeline (`geoai-core`), Candle SAM backend (`geoai-candle`), `terrio` COG/vector pipeline (`geoai`), and `geoai-cli` (released as `v0.1.0` on crates.io).
+- [x] **M3**: Stdio MCP server (`geoai-mcp`) with cached tile embeddings, `geoai-wasm` + Web Worker JS wrapper (npm: `geoai-wasm`) for GeoLibre, and a `wasm32-unknown-unknown` plugin for RustGIS.
+- [x] **M4**: Python wheels (`pyo3` + `maturin`, PyPI: `geoai-rs`), additional Candle vision models (DINOv2, SegFormer, CLIP, SigLIP), and optional native `geoai-ort` (ONNX Runtime) backend.
