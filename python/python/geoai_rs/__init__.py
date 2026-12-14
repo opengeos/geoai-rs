@@ -209,7 +209,10 @@ class Segmenter:
         best_only: bool = True,
     ) -> tuple[np.ndarray, list[float]]:
         """Segment an ``(H, W, 3)`` ``uint8`` NumPy RGB array with pixel-space prompts."""
-        arr = np.ascontiguousarray(image, dtype=np.uint8)
+        arr = np.asarray(image)
+        if arr.dtype != np.uint8:
+            raise TypeError(f"expected a uint8 RGB array, got {arr.dtype}")
+        arr = np.ascontiguousarray(arr)
         return self._inner.segment_array(
             arr,
             points=points,

@@ -68,3 +68,11 @@ def test_inspect_raster(tmp_path: Path) -> None:
 def test_invalid_model_name_raises_value_error() -> None:
     with pytest.raises(ValueError, match="unknown SAM model"):
         geoai_rs.Segmenter(model="does-not-exist")
+
+
+def test_segment_array_rejects_non_uint8() -> None:
+    import numpy as np
+
+    seg = object.__new__(geoai_rs.Segmenter)
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        seg.segment_array(np.zeros((16, 16, 3), dtype=np.float32), points=[(8.0, 8.0)])

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use geoai::candle::{
     CandleSam, DevicePreference, SamEmbeddings, SamModel, cached_model_path, download_model,
@@ -108,14 +109,18 @@ fn inspect_raster_json(
     serde_json::to_string(&payload).map_err(py_err)
 }
 
-/// Pure-Rust Segment Anything session holding loaded Candle weights and a tile embedding cache.
-#[pyclass(name = "Segmenter", unsendable)]
-struct PySegmenter {
+struct SegmenterState {
     sam: CandleSam,
+    cache: TileEmbeddingCache<SamEmbeddings>,
+}
+
+/// Pure-Rust Segment Anything session holding loaded Candle weights and a tile embedding cache.
+#[pyclass(name = "Segmenter")]
+struct PySegmenter {
+    state: Arc<Mutex<SegmenterState>>,
     model_slug: String,
     model_key: String,
     device_label: String,
-    cache: TileEmbeddingCache<SamEmbeddings>,
 }
 
 #[pymethods]
@@ -148,11 +153,13 @@ impl PySegmenter {
             .map_err(py_err)?;
         let device_label = format!("{:?}", sam.device());
         Ok(Self {
-            sam,
+            state: Arc::new(Mutex::new(SegmenterState {
+                sam,
+                cache: TileEmbeddingCache::new(cache_size),
+            })),
             model_slug: sam_model.slug().to_string(),
             model_key,
             device_label,
-            cache: TileEmbeddingCache::new(cache_size),
         })
     }
 
@@ -175,11 +182,13 @@ impl PySegmenter {
         let device_label = format!("{:?}", sam.device());
         let model_key = format!("{}|bytes|{}", sam_model.slug(), device);
         Ok(Self {
-            sam,
+            state: Arc::new(Mutex::new(SegmenterState {
+                sam,
+                cache: TileEmbeddingCache::new(cache_size),
+            })),
             model_slug: sam_model.slug().to_string(),
             model_key,
             device_label,
-            cache: TileEmbeddingCache::new(cache_size),
         })
     }
 
@@ -197,13 +206,22 @@ impl PySegmenter {
 
     /// Number of encoded tile embeddings currently resident in the LRU cache.
     #[getter]
-    fn cached_tiles(&self) -> usize {
-        self.cache.len()
+    fn cached_tiles(&self) -> PyResult<usize> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| py_err("segmenter state lock poisoned"))?;
+        Ok(guard.cache.len())
     }
 
     /// Clears all cached tile embeddings.
-    fn clear_cache(&mut self) {
-        self.cache.clear();
+    fn clear_cache(&self) -> PyResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| py_err("segmenter state lock poisoned"))?;
+        guard.cache.clear();
+        Ok(())
     }
 
     /// Runs prompted segmentation on a local GeoTIFF or remote COG, returning a JSON string.
@@ -231,7 +249,8 @@ impl PySegmenter {
         include_geojson = None,
     ))]
     fn segment_json(
-        &mut self,
+        &self,
+        py: Python<'_>,
         raster_path: &str,
         points: Option<Vec<(f64, f64)>>,
         bg_points: Option<Vec<(f64, f64)>>,
@@ -271,71 +290,98 @@ impl PySegmenter {
             prompts.push(Prompt::Box { x0, y0, x1, y1 });
         }
 
-        let mut parsed_prompt_crs = parse_crs(prompt_crs.as_deref())?;
-        if let Some(ref vec_path) = prompts_file {
-            let raster = GeoRaster::open(raster_path).map_err(py_err)?;
-            let raster_crs = raster.crs();
-            let mut combined = match &parsed_prompt_crs {
-                Some(crs) => reproject_prompts(&prompts, crs, &raster_crs).map_err(py_err)?,
-                None => prompts,
-            };
-            combined.extend(
-                load_prompts_from_vector(vec_path, &raster_crs, parsed_prompt_crs.as_ref())
-                    .map_err(py_err)?,
-            );
-            prompts = combined;
-            parsed_prompt_crs = None;
-        }
-        if prompts.is_empty() {
+        let parsed_prompt_crs = parse_crs(prompt_crs.as_deref())?;
+        let parsed_stretch = parse_stretch(Some(stretch))?;
+        let parsed_dst_crs = parse_crs(dst_crs.as_deref())?;
+        if prompts.is_empty() && prompts_file.is_none() {
             return Err(py_val_err(
                 "provide at least one of points, bg_points, boxes, or prompts_file",
             ));
         }
 
-        let mut req = SegmentRequest::new(raster_path, prompts);
-        req.prompt_crs = parsed_prompt_crs;
-        req.read = RasterReadConfig {
-            bands,
-            stretch: parse_stretch(Some(stretch))?,
-            overview,
-        };
-        req.tile_size = tile_size;
-        req.best_only = !all_masks;
-        req.segment = SegmentOptions {
-            mask_threshold,
-            ..SegmentOptions::default()
-        };
-        req.vectorize = VectorizeOptions {
-            layer_name: layer.to_string(),
-            simplify_tolerance: simplify,
-            sieve_threshold: sieve,
-            min_area_map: min_area,
-            dst_crs: parse_crs(dst_crs.as_deref())?,
-            ..VectorizeOptions::default()
-        };
-
-        let cached = segment_raster_cached(&mut self.sam, &mut self.cache, &self.model_key, &req)
-            .map_err(py_err)?;
-        let out = cached.output;
-
-        if let Some(ref path) = output_path {
-            out.write_output(path).map_err(py_err)?;
-        }
-
+        let raster_path = raster_path.to_string();
+        let layer_name = layer.to_string();
+        let model_key = self.model_key.clone();
+        let state = Arc::clone(&self.state);
         let emit_geojson = include_geojson.unwrap_or(true);
-        let mut resp = serde_json::json!({
-            "feature_count": out.layer.features.len(),
-            "tile_count": out.tile_count,
-            "cache_hits": cached.cache_hits,
-            "cache_misses": cached.cache_misses,
-            "cached_tiles": self.cache.len(),
-            "output_path": output_path,
-        });
-        if emit_geojson {
-            let gj = out.to_geojson_string().map_err(py_err)?;
-            resp["geojson"] = serde_json::from_str(&gj).map_err(py_err)?;
-        }
-        serde_json::to_string(&resp).map_err(py_err)
+
+        py.detach(move || -> Result<String, (bool, String)> {
+            let mut prompt_crs_opt = parsed_prompt_crs;
+            if let Some(ref vec_path) = prompts_file {
+                let raster = GeoRaster::open(&raster_path).map_err(|e| (false, e.to_string()))?;
+                let raster_crs = raster.crs();
+                let mut combined = match &prompt_crs_opt {
+                    Some(crs) => reproject_prompts(&prompts, crs, &raster_crs)
+                        .map_err(|e| (false, e.to_string()))?,
+                    None => prompts,
+                };
+                combined.extend(
+                    load_prompts_from_vector(vec_path, &raster_crs, prompt_crs_opt.as_ref())
+                        .map_err(|e| (false, e.to_string()))?,
+                );
+                prompts = combined;
+                prompt_crs_opt = None;
+            }
+            if prompts.is_empty() {
+                return Err((
+                    true,
+                    "provide at least one of points, bg_points, boxes, or prompts_file".into(),
+                ));
+            }
+
+            let mut req = SegmentRequest::new(&raster_path, prompts);
+            req.prompt_crs = prompt_crs_opt;
+            req.read = RasterReadConfig {
+                bands,
+                stretch: parsed_stretch,
+                overview,
+            };
+            req.tile_size = tile_size;
+            req.best_only = !all_masks;
+            req.segment = SegmentOptions {
+                mask_threshold,
+                ..SegmentOptions::default()
+            };
+            req.vectorize = VectorizeOptions {
+                layer_name,
+                simplify_tolerance: simplify,
+                sieve_threshold: sieve,
+                min_area_map: min_area,
+                dst_crs: parsed_dst_crs,
+                ..VectorizeOptions::default()
+            };
+
+            let mut guard = state
+                .lock()
+                .map_err(|_| (false, "segmenter state lock poisoned".to_string()))?;
+            let SegmenterState { sam, cache } = &mut *guard;
+            let cached = segment_raster_cached(sam, cache, &model_key, &req)
+                .map_err(|e| (false, e.to_string()))?;
+            let cached_tiles = cache.len();
+            drop(guard);
+
+            let out = cached.output;
+            if let Some(ref path) = output_path {
+                out.write_output(path).map_err(|e| (false, e.to_string()))?;
+            }
+
+            let mut resp = serde_json::json!({
+                "feature_count": out.layer.features.len(),
+                "tile_count": out.tile_count,
+                "cache_hits": cached.cache_hits,
+                "cache_misses": cached.cache_misses,
+                "cached_tiles": cached_tiles,
+                "output_path": output_path,
+            });
+            if emit_geojson {
+                let gj = out
+                    .to_geojson_string()
+                    .map_err(|e| (false, e.to_string()))?;
+                resp["geojson"] = serde_json::from_str(&gj).map_err(|e| (false, e.to_string()))?;
+            }
+            serde_json::to_string(&resp).map_err(|e| (false, e.to_string()))
+        })
+        .map_err(|(is_val, msg)| if is_val { py_val_err(msg) } else { py_err(msg) })
     }
 
     /// Runs tiled automatic mask generation over a raster or AOI, returning a JSON summary.
@@ -364,7 +410,8 @@ impl PySegmenter {
         include_geojson = None,
     ))]
     fn auto_mask_json(
-        &mut self,
+        &self,
+        py: Python<'_>,
         raster_path: &str,
         output_path: Option<String>,
         aoi: Option<(f64, f64, f64, f64)>,
@@ -412,27 +459,38 @@ impl PySegmenter {
             ..VectorizeOptions::default()
         };
 
-        let out = auto_mask_raster(&mut self.sam, &req).map_err(py_err)?;
-        if let Some(ref path) = output_path {
-            out.write_output(path).map_err(py_err)?;
-        }
-
+        let state = Arc::clone(&self.state);
         let emit_geojson = include_geojson.unwrap_or(output_path.is_none());
-        let mut resp = serde_json::json!({
-            "feature_count": out.layer.features.len(),
-            "tile_count": out.tile_count,
-            "output_path": output_path,
-            "raster": out.raster_info,
-        });
-        if emit_geojson {
-            let gj = out.to_geojson_string().map_err(py_err)?;
-            resp["geojson"] = serde_json::from_str(&gj).map_err(py_err)?;
-        }
-        serde_json::to_string(&resp).map_err(py_err)
+
+        py.detach(move || -> Result<String, String> {
+            let mut guard = state
+                .lock()
+                .map_err(|_| "segmenter state lock poisoned".to_string())?;
+            let out = auto_mask_raster(&mut guard.sam, &req).map_err(|e| e.to_string())?;
+            drop(guard);
+
+            if let Some(ref path) = output_path {
+                out.write_output(path).map_err(|e| e.to_string())?;
+            }
+
+            let mut resp = serde_json::json!({
+                "feature_count": out.layer.features.len(),
+                "tile_count": out.tile_count,
+                "output_path": output_path,
+                "raster": out.raster_info,
+            });
+            if emit_geojson {
+                let gj = out.to_geojson_string().map_err(|e| e.to_string())?;
+                resp["geojson"] = serde_json::from_str(&gj).map_err(|e| e.to_string())?;
+            }
+            serde_json::to_string(&resp).map_err(|e| e.to_string())
+        })
+        .map_err(py_err)
     }
 
     /// Segments an in-memory `(H, W, 3)` `uint8` NumPy RGB array with pixel-space prompts,
     /// returning `(masks_bool[N, H, W], scores)`.
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         image,
         *,
@@ -443,7 +501,7 @@ impl PySegmenter {
         best_only = true,
     ))]
     fn segment_array<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         image: PyReadonlyArray3<'py, u8>,
         points: Option<Vec<(f64, f64)>>,
@@ -465,50 +523,82 @@ impl PySegmenter {
             image.as_array().iter().copied().collect()
         };
 
-        let mut pixel_prompts = Vec::new();
+        let mut point_prompts = Vec::new();
         for (col, row) in points.unwrap_or_default() {
-            pixel_prompts.push(PixelPrompt::Point {
+            point_prompts.push(PixelPrompt::Point {
                 col,
                 row,
                 foreground: true,
             });
         }
         for (col, row) in bg_points.unwrap_or_default() {
-            pixel_prompts.push(PixelPrompt::Point {
+            point_prompts.push(PixelPrompt::Point {
                 col,
                 row,
                 foreground: false,
             });
         }
-        for (x0, y0, x1, y1) in boxes.unwrap_or_default() {
-            pixel_prompts.push(PixelPrompt::Box {
+        let box_prompts: Vec<PixelPrompt> = boxes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(x0, y0, x1, y1)| PixelPrompt::Box {
                 col_min: x0.min(x1),
                 row_min: y0.min(y1),
                 col_max: x0.max(x1),
                 row_max: y0.max(y1),
-            });
-        }
-        if pixel_prompts.is_empty() {
+            })
+            .collect();
+        if point_prompts.is_empty() && box_prompts.is_empty() {
             return Err(py_val_err(
                 "provide at least one of points, bg_points, or boxes",
             ));
         }
 
-        let gt = GeoTransform::north_up(0.0, height as f64, 1.0, 1.0);
-        let tile = ImageTile::new(width, height, rgb, gt).map_err(py_err)?;
-        let embeddings = self.sam.encode_tile(&tile).map_err(py_err)?;
-        let opts = SegmentOptions {
-            multimask_output: true,
-            mask_threshold,
-            ..SegmentOptions::default()
-        };
-        let mut masks = self
-            .sam
-            .decode(&embeddings, &pixel_prompts, &opts)
+        let state = Arc::clone(&self.state);
+        let masks = py
+            .detach(move || -> Result<Vec<geoai::core::Mask>, String> {
+                let gt = GeoTransform::north_up(0.0, height as f64, 1.0, 1.0);
+                let tile = ImageTile::new(width, height, rgb, gt).map_err(|e| e.to_string())?;
+                let mut guard = state
+                    .lock()
+                    .map_err(|_| "segmenter state lock poisoned".to_string())?;
+                let embeddings = guard.sam.encode_tile(&tile).map_err(|e| e.to_string())?;
+                let opts = SegmentOptions {
+                    multimask_output: true,
+                    mask_threshold,
+                    ..SegmentOptions::default()
+                };
+
+                // Match `geoai::pipeline::decode_prompt_cluster`: when multiple boxes are given
+                // without point prompts, decode each box independently so `best_only=True` keeps
+                // the best mask per box rather than dropping all other boxes.
+                let mut out = Vec::new();
+                if point_prompts.is_empty() && box_prompts.len() > 1 {
+                    for bx in &box_prompts {
+                        let mut box_masks = guard
+                            .sam
+                            .decode(&embeddings, std::slice::from_ref(bx), &opts)
+                            .map_err(|e| e.to_string())?;
+                        if best_only && box_masks.len() > 1 {
+                            box_masks.truncate(1);
+                        }
+                        out.extend(box_masks);
+                    }
+                } else {
+                    let mut combined = point_prompts;
+                    combined.extend(box_prompts);
+                    let mut decoded = guard
+                        .sam
+                        .decode(&embeddings, &combined, &opts)
+                        .map_err(|e| e.to_string())?;
+                    if best_only && decoded.len() > 1 {
+                        decoded.truncate(1);
+                    }
+                    out.extend(decoded);
+                }
+                Ok(out)
+            })
             .map_err(py_err)?;
-        if best_only && masks.len() > 1 {
-            masks.truncate(1);
-        }
 
         let n = masks.len();
         let mut flat = Vec::with_capacity(n * height * width);
