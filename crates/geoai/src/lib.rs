@@ -18,6 +18,8 @@ pub use error::{GeoAiError, Result};
 #[cfg(feature = "candle")]
 pub use geoai_candle as candle;
 pub use geoai_core as core;
+#[cfg(feature = "ort")]
+pub use geoai_ort as ort;
 pub use pipeline::{
     AutoMaskRequest, CachedSegmentOutput, PipelineOutput, SegmentRequest, auto_mask_raster,
     segment_raster, segment_raster_cached,

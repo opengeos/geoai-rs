@@ -6,7 +6,7 @@ Pure-Rust GeoAI inference: run Segment Anything and other models on
 georeferenced rasters and get georeferenced vectors back, with no Python,
 PyTorch or GDAL.
 
-> **Status:** early development (M1 & M2 implemented: `geoai-core`, `geoai-candle`, `geoai`, and `geoai-cli`). Documentation: <https://rust.opengeoai.org>.
+> **Status:** active development (M1 through M4 implemented across CLI, MCP, Python, WASM, GeoLibre/RustGIS plugins, Candle models, and optional ONNX Runtime). Documentation: <https://rust.opengeoai.org>.
 
 ## Goals
 
@@ -33,14 +33,17 @@ stack.
   `Prompt`, `PixelPrompt`, `ImageTile`, `Mask`, `TileGrid`, `AutoMaskConfig`,
   `BandStretch`, and the two-stage `Segmenter` trait).
 - `crates/geoai-candle`: Pure-Rust Candle backend (MobileSAM `TinyViT-5M`
-  default plus SAM ViT-B/L/H, with optional `cuda`, `metal`, `accelerate`, and
-  `mkl` features).
+  default plus SAM ViT-B/L/H, DINOv2, SegFormer, CLIP, and SigLIP, with
+  optional `cuda`, `metal`, `accelerate`, and `mkl` features).
+- `crates/geoai-ort`: Optional ONNX Runtime backend (`--features ort`) for
+  SAM 2/2.1/3 ONNX, GroundingDINO, and custom PyTorch models exported with
+  Python `geoai` `.onnx.json` sidecars.
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
 - `crates/geoai-mcp`: Model Context Protocol (MCP) stdio server with cached tile embeddings.
 - `crates/geoai-wasm` + `js/`: WebAssembly (`wasm32-unknown-unknown`) bindings and `geoai-wasm` Web Worker package.
 - `plugins/geolibre/` and `plugins/rustgis/`: GeoLibre MapLibre control and RustGIS WASM plugin.
 - `python/`: PyO3 + maturin Python bindings (`geoai-rs` on PyPI, `import geoai_rs`).
-- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `info`, `models`, `mcp`).
+- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `info`, `models`, `mcp`).
 
 ## Development
 

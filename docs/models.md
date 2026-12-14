@@ -51,3 +51,20 @@ geoai classify scene.tif --model clip-vit-b-32 \
   --label "dense forest canopy" \
   --label "open water and river"
 ```
+
+## Optional ONNX Runtime Backend (`geoai-ort`)
+
+For models that are not yet ported to Candle (such as SAM 2 / SAM 2.1 / SAM 3, GroundingDINO, or custom PyTorch models exported from Python `geoai`), enable the optional `ort` feature on `geoai`:
+
+```toml
+geoai = { version = "0.1", features = ["ort"] }
+```
+
+Default builds keep `ort` disabled so pure-Rust CLI and `wasm32-unknown-unknown` builds stay free of C/C++ runtime dependencies. By default `geoai-ort` uses `ort`'s `load-dynamic` mode (loading `libonnxruntime` at runtime via `ORT_DYLIB_PATH` or standard system paths); enable `geoai-ort/download-binaries` to bundle prebuilt ONNX Runtime binaries automatically.
+
+### Supported ONNX Workflows
+
+- **SAM 2 / SAM 2.1 / SAM 3 ONNX (`OrtSam`)**: Implements `geoai_core::Segmenter` with two-stage `encode_tile` (supporting both single-scale SAM 1 embeddings and multi-scale `high_res_feats_0`/`high_res_feats_1` feature pyramids) and fast `decode`.
+- **Python `geoai` `.onnx.json` sidecars (`GeoAiOnnxMetadata`)**: Automatically reads `<model>.onnx.json` exported by Python `geoai.export_pytorch_to_onnx` and `geoai.export_to_onnx`, honoring `input_shape`, `id2label`, `box_format` (`cxcywh_norm`, `xyxy_px`, `xyxy_norm`), and `zscore`, `minmax`, `percentile`, `welford`, or `both` normalization.
+- **Generic ONNX Models**: `OrtSemanticSegmenter` (implements `SemanticSegmenter`), `OrtDetector` (implements `Detector` with class-aware NMS), and `OrtImageClassifier`.
+- **Detection-to-Segmentation (`detect_and_segment`)**: Bridges any `Detector` (such as GroundingDINO ONNX) into any `Segmenter` (Candle MobileSAM or ONNX SAM 2), encoding each tile once and decoding a refined polygon mask per detected box.

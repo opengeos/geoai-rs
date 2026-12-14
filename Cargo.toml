@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/geoai-core",
     "crates/geoai-candle",
+    "crates/geoai-ort",
     "crates/geoai",
     "crates/geoai-mcp",
     "crates/geoai-wasm",
@@ -23,6 +24,7 @@ authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 [workspace.dependencies]
 geoai-core = { path = "crates/geoai-core", version = "0.1.0" }
 geoai-candle = { path = "crates/geoai-candle", version = "0.1.0" }
+geoai-ort = { path = "crates/geoai-ort", version = "0.1.0" }
 geoai = { path = "crates/geoai", version = "0.1.0" }
 geoai-mcp = { path = "crates/geoai-mcp", version = "0.1.0" }
 thiserror = "2"

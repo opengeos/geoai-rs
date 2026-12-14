@@ -1,0 +1,429 @@
+use std::path::Path;
+
+use geoai_core::{ImageTile, Mask, PixelPrompt, SegmentOptions, Segmenter};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::{DynValue, Tensor};
+
+use crate::sidecar::resize_rgb_to_chw_f32;
+use crate::{OrtError, Result, default_environment};
+
+/// Configuration for a two-stage ONNX Segment Anything encoder + decoder session pair
+/// (supports SAM 1, MobileSAM, SAM 2, SAM 2.1, and SAM 3 ONNX exports).
+#[derive(Debug, Clone)]
+pub struct OrtSamConfig {
+    /// Expected encoder input edge length in pixels (default `1024`).
+    pub input_size: usize,
+    /// Per-channel ImageNet mean (default `[0.485, 0.456, 0.406]`).
+    pub mean: [f32; 3],
+    /// Per-channel ImageNet std (default `[0.229, 0.224, 0.225]`).
+    pub std: [f32; 3],
+    /// Whether the encoder expects `[0, 1]` ImageNet-normalized floats (`true`, SAM 2/2.1/3)
+    /// or `[0, 255]` pixel-scale floats (`false`, classic SAM 1 ONNX exports).
+    pub rescale_to_unit: bool,
+    /// Optional explicit encoder input tensor name (defaults to the session's first input).
+    pub encoder_input_name: Option<String>,
+}
+
+impl Default for OrtSamConfig {
+    fn default() -> Self {
+        Self {
+            input_size: 1024,
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+            rescale_to_unit: true,
+            encoder_input_name: None,
+        }
+    }
+}
+
+/// Cached encoder outputs for a single tile, supporting both single-scale (SAM 1 / MobileSAM)
+/// and multi-scale high-resolution feature maps (SAM 2 / SAM 2.1 / SAM 3).
+#[derive(Debug, Clone)]
+pub struct OrtSamEmbeddings {
+    /// Primary image embedding tensor `(name, shape, data)`.
+    pub image_embed: (String, Vec<usize>, Vec<f32>),
+    /// Optional additional high-resolution feature maps (`high_res_feats_0`, `high_res_feats_1`).
+    pub extra_features: Vec<(String, Vec<usize>, Vec<f32>)>,
+    /// Original tile width in pixels.
+    pub orig_width: usize,
+    /// Original tile height in pixels.
+    pub orig_height: usize,
+    /// Resized width inside the encoder input frame.
+    pub resized_width: usize,
+    /// Resized height inside the encoder input frame.
+    pub resized_height: usize,
+}
+
+/// ONNX Runtime two-stage Segment Anything backend (`SAM 2`, `SAM 2.1`, `SAM 3`, or `SAM 1`).
+pub struct OrtSam {
+    encoder: Session,
+    decoder: Session,
+    config: OrtSamConfig,
+}
+
+impl OrtSam {
+    /// Loads a SAM encoder/decoder ONNX session pair from disk using [`default_environment`].
+    pub fn from_files(
+        encoder_path: &Path,
+        decoder_path: &Path,
+        config: OrtSamConfig,
+    ) -> Result<Self> {
+        let env = default_environment()?;
+        Self::from_files_with_env(&env, encoder_path, decoder_path, config)
+    }
+
+    /// Loads a SAM encoder/decoder ONNX session pair from disk using an explicit [`Environment`].
+    pub fn from_files_with_env(
+        env: &Environment,
+        encoder_path: &Path,
+        decoder_path: &Path,
+        config: OrtSamConfig,
+    ) -> Result<Self> {
+        let encoder = Session::builder(env)?.commit_from_file(encoder_path)?;
+        let decoder = Session::builder(env)?.commit_from_file(decoder_path)?;
+        Ok(Self {
+            encoder,
+            decoder,
+            config,
+        })
+    }
+
+    /// Loads a SAM encoder/decoder ONNX session pair from in-memory `.onnx` byte slices.
+    pub fn from_bytes(
+        encoder_bytes: &[u8],
+        decoder_bytes: &[u8],
+        config: OrtSamConfig,
+    ) -> Result<Self> {
+        let env = default_environment()?;
+        Self::from_bytes_with_env(&env, encoder_bytes, decoder_bytes, config)
+    }
+
+    /// Loads a SAM encoder/decoder ONNX session pair from in-memory bytes using an explicit [`Environment`].
+    pub fn from_bytes_with_env(
+        env: &Environment,
+        encoder_bytes: &[u8],
+        decoder_bytes: &[u8],
+        config: OrtSamConfig,
+    ) -> Result<Self> {
+        let encoder = Session::builder(env)?.commit_from_memory(encoder_bytes)?;
+        let decoder = Session::builder(env)?.commit_from_memory(decoder_bytes)?;
+        Ok(Self {
+            encoder,
+            decoder,
+            config,
+        })
+    }
+
+    /// Returns the active [`OrtSamConfig`].
+    #[must_use]
+    pub fn config(&self) -> &OrtSamConfig {
+        &self.config
+    }
+}
+
+impl Segmenter for OrtSam {
+    type Embeddings = OrtSamEmbeddings;
+
+    fn encode_tile(&mut self, tile: &ImageTile) -> geoai_core::Result<Self::Embeddings> {
+        let input_size = self.config.input_size;
+        let orig_w = tile.width();
+        let orig_h = tile.height();
+        let scale = input_size as f32 / orig_w.max(orig_h) as f32;
+        let resized_w = ((orig_w as f32 * scale).round() as usize).clamp(1, input_size);
+        let resized_h = ((orig_h as f32 * scale).round() as usize).clamp(1, input_size);
+
+        let resized = resize_rgb_to_chw_f32(tile.rgb(), orig_w, orig_h, resized_w, resized_h, 3);
+        let hw_pad = input_size * input_size;
+        let hw_res = resized_w * resized_h;
+        let mut padded = vec![0.0f32; 3 * hw_pad];
+        let rescale = if self.config.rescale_to_unit {
+            1.0 / 255.0
+        } else {
+            1.0
+        };
+        for ch in 0..3 {
+            let m = self.config.mean[ch];
+            let s = self.config.std[ch].max(1e-6);
+            for r in 0..resized_h {
+                for c in 0..resized_w {
+                    let v = resized[ch * hw_res + r * resized_w + c] * rescale;
+                    padded[ch * hw_pad + r * input_size + c] = (v - m) / s;
+                }
+            }
+        }
+
+        let input_name = self
+            .config
+            .encoder_input_name
+            .clone()
+            .or_else(|| self.encoder.inputs().first().map(|i| i.name().to_string()))
+            .ok_or_else(|| OrtError::InvalidConfig("SAM encoder ONNX has no inputs".into()))?;
+        let output_names: Vec<String> = self
+            .encoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect();
+
+        let tensor = Tensor::from_array(([1usize, 3, input_size, input_size], padded))
+            .map_err(OrtError::from)?;
+        let outputs = self
+            .encoder
+            .run(vec![(input_name, DynValue::from(tensor))])
+            .map_err(OrtError::from)?;
+
+        let mut extracted = Vec::with_capacity(output_names.len());
+        for name in &output_names {
+            let val = &outputs[name.as_str()];
+            let (shape, data) = val.try_extract_tensor::<f32>().map_err(OrtError::from)?;
+            let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+            extracted.push((name.clone(), dims, data.to_vec()));
+        }
+        if extracted.is_empty() {
+            return Err(OrtError::InvalidOutput("SAM encoder produced no outputs".into()).into());
+        }
+
+        // Prefer an output named `image_embed` / `image_embeddings` as primary, falling back to index 0.
+        let primary_idx = extracted
+            .iter()
+            .position(|(n, _, _)| n.contains("image_embed"))
+            .unwrap_or(0);
+        let image_embed = extracted.remove(primary_idx);
+
+        Ok(OrtSamEmbeddings {
+            image_embed,
+            extra_features: extracted,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            resized_width: resized_w,
+            resized_height: resized_h,
+        })
+    }
+
+    fn decode(
+        &mut self,
+        embeddings: &Self::Embeddings,
+        prompts: &[PixelPrompt],
+        options: &SegmentOptions,
+    ) -> geoai_core::Result<Vec<Mask>> {
+        if prompts.is_empty() {
+            return Err(geoai_core::Error::InvalidConfig(
+                "decode requires at least one prompt".into(),
+            ));
+        }
+
+        let sx = embeddings.resized_width as f32 / embeddings.orig_width as f32;
+        let sy = embeddings.resized_height as f32 / embeddings.orig_height as f32;
+        let mut coords: Vec<f32> = Vec::new();
+        let mut labels: Vec<f32> = Vec::new();
+        let mut has_box = false;
+
+        for p in prompts {
+            match *p {
+                PixelPrompt::Point {
+                    col,
+                    row,
+                    foreground,
+                } => {
+                    coords.push(col as f32 * sx);
+                    coords.push(row as f32 * sy);
+                    labels.push(if foreground { 1.0 } else { 0.0 });
+                }
+                PixelPrompt::Box {
+                    col_min,
+                    row_min,
+                    col_max,
+                    row_max,
+                } => {
+                    has_box = true;
+                    coords.push(col_min as f32 * sx);
+                    coords.push(row_min as f32 * sy);
+                    labels.push(2.0);
+                    coords.push(col_max as f32 * sx);
+                    coords.push(row_max as f32 * sy);
+                    labels.push(3.0);
+                }
+            }
+        }
+        if !has_box {
+            // Standard SAM ONNX padding point when no box prompt is present.
+            coords.push(0.0);
+            coords.push(0.0);
+            labels.push(-1.0);
+        }
+
+        let num_pts = labels.len();
+        let decoder_inputs: Vec<String> = self
+            .decoder
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect();
+
+        let mut feed: Vec<(String, DynValue)> = Vec::new();
+        for name in &decoder_inputs {
+            if *name == embeddings.image_embed.0 || name.contains("image_embed") {
+                let t = Tensor::from_array((
+                    embeddings.image_embed.1.clone(),
+                    embeddings.image_embed.2.clone(),
+                ))
+                .map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            } else if let Some((_, dims, data)) =
+                embeddings.extra_features.iter().find(|(n, _, _)| n == name)
+            {
+                let t = Tensor::from_array((dims.clone(), data.clone())).map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            } else if name.contains("point_coords") {
+                let t = Tensor::from_array(([1usize, num_pts, 2], coords.clone()))
+                    .map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            } else if name.contains("point_labels") {
+                let t = Tensor::from_array(([1usize, num_pts], labels.clone()))
+                    .map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            } else if name.contains("mask_input") && !name.contains("has_") {
+                let t = Tensor::from_array(([1usize, 1, 256, 256], vec![0.0f32; 256 * 256]))
+                    .map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            } else if name.contains("has_mask_input") {
+                let t = Tensor::from_array(([1usize], vec![0.0f32])).map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            } else if name.contains("orig_im_size") {
+                let t = Tensor::from_array((
+                    [2usize],
+                    vec![embeddings.orig_height as f32, embeddings.orig_width as f32],
+                ))
+                .map_err(OrtError::from)?;
+                feed.push((name.clone(), DynValue::from(t)));
+            }
+        }
+
+        let decoder_outputs: Vec<String> = self
+            .decoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect();
+        let outputs = self.decoder.run(feed).map_err(OrtError::from)?;
+
+        let mask_name = decoder_outputs
+            .iter()
+            .find(|n| n.contains("mask"))
+            .or_else(|| decoder_outputs.first())
+            .ok_or_else(|| OrtError::InvalidOutput("SAM decoder produced no outputs".into()))?;
+        let iou_name = decoder_outputs
+            .iter()
+            .find(|n| n.contains("iou") || n.contains("score"))
+            .or_else(|| decoder_outputs.get(1));
+
+        let (m_shape, m_data) = outputs[mask_name.as_str()]
+            .try_extract_tensor::<f32>()
+            .map_err(OrtError::from)?;
+        if m_shape.len() != 4 {
+            return Err(OrtError::InvalidOutput(format!(
+                "expected 4D mask logits [B, M, H, W], got {m_shape:?}"
+            ))
+            .into());
+        }
+        let num_masks = m_shape[1] as usize;
+        let mh = m_shape[2] as usize;
+        let mw = m_shape[3] as usize;
+
+        let scores: Vec<f32> = if let Some(sname) = iou_name {
+            let (_, s_data) = outputs[sname.as_str()]
+                .try_extract_tensor::<f32>()
+                .map_err(OrtError::from)?;
+            s_data.to_vec()
+        } else {
+            vec![1.0; num_masks]
+        };
+
+        let mut masks = Vec::with_capacity(num_masks);
+        for m in 0..num_masks {
+            let plane = &m_data[m * mh * mw..(m + 1) * mh * mw];
+            let score = scores.get(m).copied().unwrap_or(1.0);
+            let upsampled = unpad_and_resize_mask(
+                plane,
+                mw,
+                mh,
+                embeddings.resized_width,
+                embeddings.resized_height,
+                self.config.input_size,
+                embeddings.orig_width,
+                embeddings.orig_height,
+                options.mask_threshold,
+            );
+            masks.push(Mask::new(
+                embeddings.orig_width,
+                embeddings.orig_height,
+                upsampled,
+                score,
+            )?);
+        }
+
+        masks.sort_by(|a, b| b.score().total_cmp(&a.score()));
+        if !options.multimask_output && masks.len() > 1 {
+            masks.truncate(1);
+        }
+        Ok(masks)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpad_and_resize_mask(
+    logits: &[f32],
+    mw: usize,
+    mh: usize,
+    resized_w: usize,
+    resized_h: usize,
+    input_size: usize,
+    orig_w: usize,
+    orig_h: usize,
+    threshold: f32,
+) -> Vec<bool> {
+    if mw == orig_w && mh == orig_h {
+        return logits.iter().map(|&v| v > threshold).collect();
+    }
+    // Map each original pixel into the valid (unpadded) fraction of the mask grid.
+    let valid_w = (mw as f32 * (resized_w as f32 / input_size as f32)).max(1.0);
+    let valid_h = (mh as f32 * (resized_h as f32 / input_size as f32)).max(1.0);
+    let mut out = vec![false; orig_w * orig_h];
+    for r in 0..orig_h {
+        let sy = ((r as f32 + 0.5) * valid_h / orig_h as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(mh - 1);
+        let fy = sy - y0 as f32;
+        for c in 0..orig_w {
+            let sx = ((c as f32 + 0.5) * valid_w / orig_w as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(mw - 1);
+            let fx = sx - x0 as f32;
+
+            let top = logits[y0 * mw + x0] * (1.0 - fx) + logits[y0 * mw + x1] * fx;
+            let bot = logits[y1 * mw + x0] * (1.0 - fx) + logits[y1 * mw + x1] * fx;
+            let val = top * (1.0 - fy) + bot * fy;
+            out[r * orig_w + c] = val > threshold;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpad_and_resize_mask_maps_non_square_tiles() {
+        // 4x4 logit grid representing a 1024x1024 padded input whose top half (4x2) is valid
+        // for a 16x8 landscape tile.
+        let mut logits = vec![-2.0f32; 16];
+        logits[0] = 3.0;
+        logits[1] = 3.0;
+        let mask = unpad_and_resize_mask(&logits, 4, 4, 1024, 512, 1024, 16, 8, 0.0);
+        assert_eq!(mask.len(), 16 * 8);
+        assert!(mask[0]);
+        assert!(!mask[16 * 7 + 15]);
+    }
+}
