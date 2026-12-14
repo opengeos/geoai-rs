@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use geoai::candle::{
     CandleClip, CandleDinoV2, CandleSam, CandleSegFormer, CandleSigLip, DevicePreference,
-    DinoV2Model, SamModel, SegFormerModel, ZeroShotModel, cached_model_path, download_model,
+    DinoV2Model, SamModel, SegFormerModel, ZeroShotModel, all_presets, cached_preset_path,
+    download_preset, find_preset,
 };
 use geoai::core::{AutoMaskConfig, BandStretch, Prompt, SegmentOptions, TileGrid, TileGridConfig};
 use geoai::{
@@ -38,6 +39,8 @@ enum Command {
     SemanticSegment(SemanticSegmentArgs),
     /// Classify a raster against candidate text labels (CLIP or SigLIP).
     Classify(ClassifyArgs),
+    /// Run object detection with an ONNX model (+ optional .onnx.json sidecar; requires --features ort).
+    Detect(DetectArgs),
     /// Inspect a local or remote raster's CRS, bounds, bands, and tile plan.
     Info(InfoArgs),
     /// List or download pre-trained model weights from Hugging Face Hub.
@@ -80,6 +83,12 @@ struct ModelFlags {
     /// Path to a local .safetensors weights file (skips Hugging Face Hub).
     #[arg(long)]
     weights: Option<PathBuf>,
+    /// Optional ONNX SAM image encoder path (pair with --onnx-decoder; requires --features ort).
+    #[arg(long)]
+    onnx_encoder: Option<PathBuf>,
+    /// Optional ONNX SAM prompt/mask decoder path (pair with --onnx-encoder; requires --features ort).
+    #[arg(long)]
+    onnx_decoder: Option<PathBuf>,
     /// Compute device (auto, cpu, cuda, cuda:N, metal, metal:N).
     #[arg(long, default_value = "auto")]
     device: String,
@@ -254,6 +263,9 @@ struct SemanticSegmentArgs {
     /// Optional local .safetensors weights path.
     #[arg(long)]
     weights: Option<PathBuf>,
+    /// Optional ONNX semantic segmentation model path (auto-discovers <model>.onnx.json; requires --features ort).
+    #[arg(long)]
+    onnx: Option<PathBuf>,
     /// Optional local config.json path (used with --weights).
     #[arg(long)]
     config: Option<PathBuf>,
@@ -308,6 +320,39 @@ struct ClassifyArgs {
 }
 
 #[derive(Debug, Args)]
+struct DetectArgs {
+    /// Input raster path or URL.
+    input: String,
+    /// Path to an ONNX object detection model (auto-discovers <model>.onnx.json sidecar).
+    #[arg(long)]
+    onnx: PathBuf,
+    /// Optional text prompt forwarded to open-vocabulary detectors.
+    #[arg(long)]
+    text_prompt: Option<String>,
+    /// Optional class label filter (repeatable, case-insensitive).
+    #[arg(long = "label")]
+    labels: Vec<String>,
+    /// Minimum detection confidence score (0.0..=1.0).
+    #[arg(long, default_value_t = 0.35)]
+    score_thresh: f32,
+    /// Refine each detected bounding box into a polygon mask with Candle SAM.
+    #[arg(long)]
+    refine_sam: bool,
+    /// Tile edge length in pixels.
+    #[arg(long, default_value_t = 1024)]
+    tile_size: usize,
+    /// Tile overlap in pixels.
+    #[arg(long, default_value_t = 128)]
+    overlap: usize,
+    #[command(flatten)]
+    sam: ModelFlags,
+    #[command(flatten)]
+    raster: RasterFlags,
+    #[command(flatten)]
+    output: OutputFlags,
+}
+
+#[derive(Debug, Args)]
 struct InfoArgs {
     /// Input raster path or URL.
     input: String,
@@ -330,7 +375,7 @@ struct ModelsArgs {
 
 #[derive(Debug, Subcommand)]
 enum ModelsAction {
-    /// List available SAM model presets.
+    /// List available model presets across SAM, DINOv2, SegFormer, CLIP, and SigLIP.
     List {
         /// Print machine-readable JSON.
         #[arg(long)]
@@ -338,12 +383,12 @@ enum ModelsAction {
     },
     /// Download (or verify cache of) a model preset from Hugging Face Hub.
     Download {
-        /// Model slug (mobile-sam or sam-vit-b).
+        /// Model slug (e.g. mobile-sam, sam-vit-b, dinov2-small, segformer-b0-ade, clip-vit-b-32, siglip-base-224).
         model: String,
     },
     /// Print the local cache path for a model preset (fails if not yet downloaded).
     Path {
-        /// Model slug (mobile-sam or sam-vit-b).
+        /// Model slug (e.g. mobile-sam, dinov2-small, segformer-b0-ade, clip-vit-b-32, siglip-base-224).
         model: String,
     },
 }
@@ -392,6 +437,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::ChangeDetect(args) => cmd_change_detect(args),
         Command::SemanticSegment(args) => cmd_semantic_segment(args),
         Command::Classify(args) => cmd_classify(args),
+        Command::Detect(args) => cmd_detect(args),
         Command::Mcp(args) => cmd_mcp(args),
     }
 }
@@ -454,58 +500,64 @@ fn cmd_models(args: ModelsArgs) -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 #[derive(Serialize)]
                 struct ModelRow {
+                    family: &'static str,
                     slug: &'static str,
                     approx_size_mb: u32,
                     hub_repo: Option<String>,
                     hub_file: Option<&'static str>,
+                    cached: bool,
+                    local_path: Option<String>,
                     description: &'static str,
                 }
-                let rows: Vec<ModelRow> = SamModel::all()
+                let rows: Vec<ModelRow> = all_presets()
                     .iter()
-                    .map(|m| {
-                        let s = m.spec();
+                    .map(|s| {
+                        let cached_path = cached_preset_path(s.slug);
                         ModelRow {
+                            family: s.family,
                             slug: s.slug,
                             approx_size_mb: s.approx_size_mb,
                             hub_repo: s.hf_repo.map(|(o, r)| format!("{o}/{r}")),
                             hub_file: s.hf_filename,
+                            cached: cached_path.is_some(),
+                            local_path: cached_path.map(|p| p.display().to_string()),
                             description: s.description,
                         }
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
-                for model in SamModel::all() {
-                    let s = model.spec();
+                for s in all_presets() {
                     let source = match (s.hf_repo, s.hf_filename) {
                         (Some((o, r)), Some(f)) => format!("hf://{o}/{r}/{f}"),
                         _ => "local --weights".into(),
                     };
                     println!(
-                        "{:<12} {:>5} MB  {:<48} {}",
-                        s.slug, s.approx_size_mb, source, s.description
+                        "{:<10} {:<18} {:>5} MB  {:<54} {}",
+                        s.family, s.slug, s.approx_size_mb, source, s.description
                     );
                 }
             }
             Ok(())
         }
         ModelsAction::Download { model } => {
-            let parsed: SamModel = model.parse()?;
-            let path = download_model(parsed)?;
+            let path = download_preset(&model)?;
             println!("{}", path.display());
             Ok(())
         }
         ModelsAction::Path { model } => {
-            let parsed: SamModel = model.parse()?;
-            match cached_model_path(parsed) {
+            let spec = find_preset(&model).ok_or_else(|| {
+                let valid: Vec<&str> = all_presets().iter().map(|p| p.slug).collect();
+                format!("unknown model `{model}` (available: {})", valid.join(", "))
+            })?;
+            match cached_preset_path(spec.slug) {
                 Some(path) => {
                     println!("{}", path.display());
                     Ok(())
                 }
                 None => Err(format!(
                     "model `{}` is not cached locally; run `geoai models download {}` first",
-                    parsed.slug(),
-                    parsed.slug()
+                    spec.slug, spec.slug
                 )
                 .into()),
             }
@@ -613,7 +665,6 @@ fn cmd_segment(args: SegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err("provide at least one --point, --bg-point, --box, or --prompts file".into());
     }
 
-    let (mut sam, device_str) = load_sam(&args.model)?;
     let mut req = SegmentRequest::new(&args.input, prompts);
     if args.prompts.is_none() {
         req.prompt_crs = prompt_crs;
@@ -628,14 +679,51 @@ fn cmd_segment(args: SegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let out = segment_raster(&mut sam, &req)?;
+    let (out, model_label, device_str) = match (&args.model.onnx_encoder, &args.model.onnx_decoder)
+    {
+        (Some(enc), Some(dec)) => {
+            if args.model.weights.is_some() {
+                return Err(
+                    "`--weights` cannot be combined with `--onnx-encoder`/`--onnx-decoder`".into(),
+                );
+            }
+            #[cfg(feature = "ort")]
+            {
+                let mut ort_sam =
+                    geoai::ort::OrtSam::from_files(enc, dec, geoai::ort::OrtSamConfig::default())?;
+                let out = segment_raster(&mut ort_sam, &req)?;
+                (
+                    out,
+                    format!("onnx:{}", enc.display()),
+                    "OnnxRuntime".to_string(),
+                )
+            }
+            #[cfg(not(feature = "ort"))]
+            {
+                let _ = (enc, dec);
+                return Err(
+                        "ONNX SAM requires the `ort` feature; rebuild with `cargo build -p geoai-cli --features ort`"
+                            .into(),
+                    );
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("provide both --onnx-encoder and --onnx-decoder together".into());
+        }
+        (None, None) => {
+            let (mut sam, dev) = load_sam(&args.model)?;
+            let slug = sam.model().slug().to_string();
+            let out = segment_raster(&mut sam, &req)?;
+            (out, slug, dev)
+        }
+    };
     out.write_output(&args.output.output)?;
 
     let (count, crs) = output_metadata(&out, &args.output.output);
     print_summary(
         &args.input,
         &args.output.output,
-        sam.model().slug(),
+        &model_label,
         &device_str,
         out.tile_count,
         count,
@@ -645,7 +733,6 @@ fn cmd_segment(args: SegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_auto_mask(args: AutoMaskArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut sam, device_str) = load_sam(&args.model)?;
     let mut req = AutoMaskRequest::new(&args.input);
     req.aoi = match &args.aoi {
         Some(s) => Some(parse_quad(s)?),
@@ -671,14 +758,51 @@ fn cmd_auto_mask(args: AutoMaskArgs) -> Result<(), Box<dyn std::error::Error>> {
     req.vectorize = build_vectorize_options(&args.output)?;
     req.drop_border_margin = args.drop_border;
 
-    let out = auto_mask_raster(&mut sam, &req)?;
+    let (out, model_label, device_str) = match (&args.model.onnx_encoder, &args.model.onnx_decoder)
+    {
+        (Some(enc), Some(dec)) => {
+            if args.model.weights.is_some() {
+                return Err(
+                    "`--weights` cannot be combined with `--onnx-encoder`/`--onnx-decoder`".into(),
+                );
+            }
+            #[cfg(feature = "ort")]
+            {
+                let mut ort_sam =
+                    geoai::ort::OrtSam::from_files(enc, dec, geoai::ort::OrtSamConfig::default())?;
+                let out = auto_mask_raster(&mut ort_sam, &req)?;
+                (
+                    out,
+                    format!("onnx:{}", enc.display()),
+                    "OnnxRuntime".to_string(),
+                )
+            }
+            #[cfg(not(feature = "ort"))]
+            {
+                let _ = (enc, dec);
+                return Err(
+                        "ONNX SAM requires the `ort` feature; rebuild with `cargo build -p geoai-cli --features ort`"
+                            .into(),
+                    );
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("provide both --onnx-encoder and --onnx-decoder together".into());
+        }
+        (None, None) => {
+            let (mut sam, dev) = load_sam(&args.model)?;
+            let slug = sam.model().slug().to_string();
+            let out = auto_mask_raster(&mut sam, &req)?;
+            (out, slug, dev)
+        }
+    };
     out.write_output(&args.output.output)?;
 
     let (count, crs) = output_metadata(&out, &args.output.output);
     print_summary(
         &args.input,
         &args.output.output,
-        sam.model().slug(),
+        &model_label,
         &device_str,
         out.tile_count,
         count,
@@ -765,51 +889,6 @@ fn cmd_change_detect(args: ChangeDetectArgs) -> Result<(), Box<dyn std::error::E
 }
 
 fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let device: DevicePreference = args.device.parse()?;
-    let (mut segmenter, model_label) = if let Some(ref weights_path) = args.weights {
-        let seg = if let Some(ref cfg_path) = args.config {
-            if args.model.is_some() {
-                return Err(
-                    "--model cannot be combined with --config (config.json defines the architecture)"
-                        .into(),
-                );
-            }
-            CandleSegFormer::from_files(weights_path, cfg_path, device)?
-        } else {
-            let preset_name = args.model.as_deref().unwrap_or("segformer-b0");
-            let preset: SegFormerModel = preset_name.parse()?;
-            CandleSegFormer::from_preset_file(
-                preset,
-                args.num_classes,
-                Vec::new(),
-                weights_path,
-                device,
-            )?
-        };
-        (
-            seg,
-            args.model
-                .clone()
-                .unwrap_or_else(|| weights_path.display().to_string()),
-        )
-    } else {
-        if args.model.is_some() {
-            return Err(
-                "--model presets apply only with local --weights; pass --repo <owner/repo> for Hugging Face Hub models"
-                    .into(),
-            );
-        }
-        if args.config.is_some() {
-            return Err("--config requires --weights".into());
-        }
-        let repo = args
-            .repo
-            .as_deref()
-            .unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
-        let seg = CandleSegFormer::from_hf_repo(repo, device)?;
-        (seg, repo.to_string())
-    };
-
     let lower_out = args.output.output.to_ascii_lowercase();
     let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
 
@@ -840,7 +919,93 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
         ..VectorizeOptions::default()
     };
 
-    let out = semantic_segment_raster(&mut segmenter, &req)?;
+    let (out, model_label, dev_str) = if let Some(ref onnx_path) = args.onnx {
+        if args.weights.is_some()
+            || args.model.is_some()
+            || args.config.is_some()
+            || args.repo.is_some()
+        {
+            return Err(
+                "--onnx cannot be combined with Candle SegFormer flags (--repo, --weights, --model, --config)"
+                    .into(),
+            );
+        }
+        #[cfg(feature = "ort")]
+        {
+            let mut seg = geoai::ort::OrtSemanticSegmenter::from_file(onnx_path)?;
+            if req.background_class.is_none() {
+                req.background_class = seg
+                    .metadata()
+                    .has_background_class
+                    .and_then(|b| b.then_some(0));
+            }
+            let out = semantic_segment_raster(&mut seg, &req)?;
+            (
+                out,
+                format!("onnx:{}", onnx_path.display()),
+                "OnnxRuntime".to_string(),
+            )
+        }
+        #[cfg(not(feature = "ort"))]
+        {
+            let _ = onnx_path;
+            return Err(
+                "ONNX semantic segmentation requires the `ort` feature; rebuild with `cargo build -p geoai-cli --features ort`"
+                    .into(),
+            );
+        }
+    } else {
+        let device: DevicePreference = args.device.parse()?;
+        if args.repo.is_some() && args.weights.is_some() {
+            return Err("`--repo` cannot be combined with local `--weights`".into());
+        }
+        let (mut segmenter, model_label) = if let Some(ref weights_path) = args.weights {
+            let seg = if let Some(ref cfg_path) = args.config {
+                if args.model.is_some() {
+                    return Err(
+                        "--model cannot be combined with --config (config.json defines the architecture)"
+                            .into(),
+                    );
+                }
+                CandleSegFormer::from_files(weights_path, cfg_path, device)?
+            } else {
+                let preset_name = args.model.as_deref().unwrap_or("segformer-b0");
+                let preset: SegFormerModel = preset_name.parse()?;
+                CandleSegFormer::from_preset_file(
+                    preset,
+                    args.num_classes,
+                    Vec::new(),
+                    weights_path,
+                    device,
+                )?
+            };
+            (
+                seg,
+                args.model
+                    .clone()
+                    .unwrap_or_else(|| weights_path.display().to_string()),
+            )
+        } else {
+            if args.model.is_some() {
+                return Err(
+                    "--model presets apply only with local --weights; pass --repo <owner/repo> for Hugging Face Hub models"
+                        .into(),
+                );
+            }
+            if args.config.is_some() {
+                return Err("--config requires --weights".into());
+            }
+            let repo = args
+                .repo
+                .as_deref()
+                .unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
+            let seg = CandleSegFormer::from_hf_repo(repo, device)?;
+            (seg, repo.to_string())
+        };
+        let dev_str = format!("{:?}", segmenter.device());
+        let out = semantic_segment_raster(&mut segmenter, &req)?;
+        (out, model_label, dev_str)
+    };
     out.write_output(&args.output.output)?;
 
     let features_written = if is_raster_out {
@@ -855,7 +1020,7 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
                 "input": args.input,
                 "output": args.output.output,
                 "model": model_label,
-                "device": format!("{:?}", segmenter.device()),
+                "device": dev_str,
                 "tiles_processed": out.tile_count,
                 "classes_found": out.class_histogram.len(),
                 "features_written": features_written,
@@ -952,6 +1117,209 @@ fn cmd_classify(args: ClassifyArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "ort")]
+fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use geoai::core::{Detector, GeoTransform, Mask};
+    use geoai::ort::{DetectAndSegmentOptions, OrtDetector, detect_and_segment};
+
+    if args.sam.onnx_encoder.is_some() || args.sam.onnx_decoder.is_some() {
+        return Err(
+            "--onnx-encoder and --onnx-decoder are not supported by `geoai detect` (use Candle SAM flags with --refine-sam)"
+                .into(),
+        );
+    }
+
+    let mut raster = GeoRaster::open(&args.input)?;
+    let mut read_cfg = build_read_config(&args.raster)?;
+    let vec_opts = build_vectorize_options(&args.output)?;
+    let (level_w, level_h, level_gt) = raster.level_geometry(read_cfg.overview)?;
+    let grid = TileGrid::new(
+        level_w,
+        level_h,
+        TileGridConfig {
+            tile_size: args.tile_size,
+            overlap: args.overlap,
+        },
+    )?;
+
+    let mut detector = OrtDetector::from_file(&args.onnx)?;
+    let mut sam_opt = if args.refine_sam {
+        Some(load_sam(&args.sam)?.0)
+    } else {
+        None
+    };
+
+    let windows = grid.windows();
+    if windows.len() > 1 {
+        read_cfg.stretch = Some(raster.resolve_global_stretch(&read_cfg)?);
+    }
+
+    // Store tight bounding-box-cropped masks paired with their map bounds and tile index so
+    // memory stays proportional to object area and cross-tile overlap duplicates can be pruned.
+    struct DetectCandidate {
+        mask: Mask,
+        gt: GeoTransform,
+        bounds: (f64, f64, f64, f64),
+        tile_idx: usize,
+    }
+
+    let mut candidates: Vec<DetectCandidate> = Vec::new();
+    let mut tile_count = 0usize;
+    for (tile_idx, win) in windows.iter().enumerate() {
+        let (tile, valid) = raster.read_tile(*win, &read_cfg)?;
+        if !valid.iter().any(|&v| v) {
+            continue;
+        }
+        let tile_gt = level_gt.sub_transform(win.col_off, win.row_off);
+        tile_count += 1;
+        if let Some(ref mut sam) = sam_opt {
+            let opts = DetectAndSegmentOptions {
+                text_prompt: args.text_prompt.clone(),
+                score_threshold: args.score_thresh,
+                allowed_labels: args.labels.clone(),
+                ..DetectAndSegmentOptions::default()
+            };
+            let refined = detect_and_segment(&mut detector, sam, &tile, &opts)?;
+            for mut item in refined {
+                item.mask.apply_valid_mask(&valid)?;
+                if let Some(bbox) = item.mask.bbox() {
+                    let tight_gt = tile_gt.sub_transform(bbox.col_min, bbox.row_min);
+                    let tight_mask = Mask::new(
+                        bbox.width(),
+                        bbox.height(),
+                        item.mask.crop(bbox),
+                        item.mask.score(),
+                    )?;
+                    let bounds = tight_gt.bounds(bbox.width(), bbox.height());
+                    candidates.push(DetectCandidate {
+                        mask: tight_mask,
+                        gt: tight_gt,
+                        bounds,
+                        tile_idx,
+                    });
+                }
+            }
+        } else {
+            let mut dets =
+                detector.detect(&tile, args.text_prompt.as_deref(), args.score_thresh)?;
+            if !args.labels.is_empty() {
+                dets.retain(|d| args.labels.iter().any(|l| l.eq_ignore_ascii_case(&d.label)));
+            }
+            let w = tile.width();
+            let h = tile.height();
+            for det in dets {
+                let x0 = det.bbox.col_min.min(w);
+                let y0 = det.bbox.row_min.min(h);
+                let x1 = det.bbox.col_max.min(w);
+                let y1 = det.bbox.row_max.min(h);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let bw = x1 - x0;
+                let bh = y1 - y0;
+                let mut data = Vec::with_capacity(bw * bh);
+                for r in y0..y1 {
+                    let row_start = r * w;
+                    for c in x0..x1 {
+                        data.push(valid[row_start + c]);
+                    }
+                }
+                let mask = Mask::new(bw, bh, data, det.score)?;
+                if let Some(bbox) = mask.bbox() {
+                    let box_gt = tile_gt.sub_transform(x0 + bbox.col_min, y0 + bbox.row_min);
+                    let tight_mask =
+                        Mask::new(bbox.width(), bbox.height(), mask.crop(bbox), mask.score())?;
+                    let bounds = box_gt.bounds(bbox.width(), bbox.height());
+                    candidates.push(DetectCandidate {
+                        mask: tight_mask,
+                        gt: box_gt,
+                        bounds,
+                        tile_idx,
+                    });
+                }
+            }
+        }
+    }
+
+    // Greedy cross-tile box-IoU deduplication (highest score wins) ensures raster `.tif`
+    // outputs (`out.masks`) stay deduplicated 1-to-1 before `masks_to_layer` polygonizes
+    // and runs exact polygon deduplication on vector outputs.
+    candidates.sort_by(|a, b| {
+        b.mask
+            .score()
+            .partial_cmp(&a.mask.score())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let iou_thresh = vec_opts.cross_tile_iou_thresh;
+    let mut kept: Vec<DetectCandidate> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let duplicate = kept.iter().any(|existing| {
+            if cand.tile_idx == existing.tile_idx {
+                return false;
+            }
+            let (ax0, ay0, ax1, ay1) = cand.bounds;
+            let (bx0, by0, bx1, by1) = existing.bounds;
+            let ix0 = ax0.max(bx0);
+            let iy0 = ay0.max(by0);
+            let ix1 = ax1.min(bx1);
+            let iy1 = ay1.min(by1);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return false;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let area_a = (ax1 - ax0).max(0.0) * (ay1 - ay0).max(0.0);
+            let area_b = (bx1 - bx0).max(0.0) * (by1 - by0).max(0.0);
+            let union = area_a + area_b - inter;
+            union > 0.0 && (inter / union) >= iou_thresh
+        });
+        if !duplicate {
+            kept.push(cand);
+        }
+    }
+
+    let mut mask_pairs: Vec<(Mask, GeoTransform)> = Vec::with_capacity(kept.len());
+    let mut cropped_masks: Vec<geoai::CroppedMask> = Vec::with_capacity(kept.len());
+    for item in kept {
+        if let Some(cropped) = geoai::CroppedMask::from_mask(&item.mask, &item.gt) {
+            cropped_masks.push(cropped);
+            mask_pairs.push((item.mask, item.gt));
+        }
+    }
+
+    let crs = raster.crs();
+    let layer = geoai::masks_to_layer(&mask_pairs, &crs, &vec_opts)?;
+    let out = geoai::PipelineOutput {
+        layer,
+        masks: cropped_masks,
+        tile_count,
+        raster_info: raster.info(),
+        level_size: (level_w, level_h),
+        level_transform: level_gt,
+        raster_crs: crs,
+    };
+    out.write_output(&args.output.output)?;
+
+    let (count, crs_str) = output_metadata(&out, &args.output.output);
+    print_summary(
+        &args.input,
+        &args.output.output,
+        &format!("onnx:{}", args.onnx.display()),
+        "OnnxRuntime",
+        out.tile_count,
+        count,
+        crs_str,
+        args.output.json,
+    )
+}
+
+#[cfg(not(feature = "ort"))]
+fn cmd_detect(_args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
+    Err(
+        "ONNX object detection (`geoai detect`) requires the `ort` feature; rebuild with `cargo build -p geoai-cli --features ort`"
+            .into(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

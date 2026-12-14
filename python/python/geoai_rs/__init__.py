@@ -12,9 +12,12 @@ import numpy.typing as npt
 from geoai_rs._geoai import (
     Segmenter as _NativeSegmenter,
     __version__,
+    change_detect_json,
+    classify_json,
     download_model_py,
     inspect_raster_json,
     list_models_json,
+    semantic_segment_json,
 )
 
 PathLikeStr = str | os.PathLike[str]
@@ -24,10 +27,13 @@ __all__ = [
     "Segmenter",
     "__version__",
     "auto_mask",
+    "change_detect",
+    "classify",
     "download_model",
     "inspect_raster",
     "list_models",
     "segment",
+    "semantic_segment",
     "to_geodataframe",
 ]
 
@@ -315,3 +321,114 @@ def auto_mask(
     """One-shot tiled automatic mask generation helper."""
     seg = Segmenter(model=model, weights=weights, device=device)
     return seg.auto_mask(raster_path, output_path=output_path, **kwargs)
+
+
+def change_detect(
+    before_path: PathLikeStr,
+    after_path: PathLikeStr,
+    output_path: PathLikeStr,
+    *,
+    polygons_path: PathLikeStr | None = None,
+    threshold: float = 0.35,
+    model: str = "dinov2-small",
+    weights: PathLikeStr | None = None,
+    device: str = "auto",
+    bands: tuple[int, int, int] | None = None,
+    stretch: str = "auto",
+    overview: int | None = None,
+    tile_size: int = 518,
+    overlap: int = 64,
+) -> dict[str, Any]:
+    """Run dense DINOv2 patch-embedding change detection on two co-registered rasters."""
+    raw = change_detect_json(
+        _as_path(before_path),
+        _as_path(after_path),
+        _as_path(output_path),
+        polygons_path=_as_opt_path(polygons_path),
+        threshold=threshold,
+        model=model,
+        weights=_as_opt_path(weights),
+        device=device,
+        bands=list(bands) if bands is not None else None,
+        stretch=stretch,
+        overview=overview,
+        tile_size=tile_size,
+        overlap=overlap,
+    )
+    return json.loads(raw)
+
+
+def semantic_segment(
+    raster_path: PathLikeStr,
+    output_path: PathLikeStr,
+    *,
+    repo: str | None = None,
+    model: str | None = None,
+    weights: PathLikeStr | None = None,
+    config: PathLikeStr | None = None,
+    num_classes: int = 150,
+    device: str = "auto",
+    bands: tuple[int, int, int] | None = None,
+    stretch: str = "auto",
+    overview: int | None = None,
+    tile_size: int = 512,
+    overlap: int = 64,
+    background_class: int | None = None,
+    layer: str = "masks",
+    simplify: float | None = None,
+    sieve: int = 0,
+    min_area: float | None = None,
+    dst_crs: str | None = None,
+) -> dict[str, Any]:
+    """Run tiled SegFormer semantic segmentation on a local GeoTIFF or remote COG."""
+    raw = semantic_segment_json(
+        _as_path(raster_path),
+        _as_path(output_path),
+        repo=repo,
+        model=model,
+        weights=_as_opt_path(weights),
+        config=_as_opt_path(config),
+        num_classes=num_classes,
+        device=device,
+        bands=list(bands) if bands is not None else None,
+        stretch=stretch,
+        overview=overview,
+        tile_size=tile_size,
+        overlap=overlap,
+        background_class=background_class,
+        layer=layer,
+        simplify=simplify,
+        sieve=sieve,
+        min_area=min_area,
+        dst_crs=dst_crs,
+    )
+    return json.loads(raw)
+
+
+def classify(
+    raster_path: PathLikeStr,
+    labels: list[str],
+    *,
+    model: str = "clip-vit-b-32",
+    weights: PathLikeStr | None = None,
+    tokenizer: PathLikeStr | None = None,
+    device: str = "auto",
+    bands: tuple[int, int, int] | None = None,
+    stretch: str = "auto",
+    overview: int | None = None,
+    max_size: int = 1024,
+) -> dict[str, Any]:
+    """Run zero-shot vision-language classification (CLIP or SigLIP) on a raster."""
+    raw = classify_json(
+        _as_path(raster_path),
+        labels,
+        model=model,
+        weights=_as_opt_path(weights),
+        tokenizer=_as_opt_path(tokenizer),
+        device=device,
+        bands=list(bands) if bands is not None else None,
+        stretch=stretch,
+        overview=overview,
+        max_size=max_size,
+    )
+    return json.loads(raw)

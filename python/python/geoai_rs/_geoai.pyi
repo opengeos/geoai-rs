@@ -12,6 +12,57 @@ def inspect_raster_json(
     tile_size: int = 1024,
     overlap: int = 128,
 ) -> str: ...
+def change_detect_json(
+    before_path: str,
+    after_path: str,
+    output_path: str,
+    *,
+    polygons_path: str | None = None,
+    threshold: float = 0.35,
+    model: str = "dinov2-small",
+    weights: str | None = None,
+    device: str = "auto",
+    bands: list[int] | None = None,
+    stretch: str = "auto",
+    overview: int | None = None,
+    tile_size: int = 518,
+    overlap: int = 64,
+) -> str: ...
+def semantic_segment_json(
+    raster_path: str,
+    output_path: str,
+    *,
+    repo: str | None = None,
+    model: str | None = None,
+    weights: str | None = None,
+    config: str | None = None,
+    num_classes: int = 150,
+    device: str = "auto",
+    bands: list[int] | None = None,
+    stretch: str = "auto",
+    overview: int | None = None,
+    tile_size: int = 512,
+    overlap: int = 64,
+    background_class: int | None = None,
+    layer: str = "masks",
+    simplify: float | None = None,
+    sieve: int = 0,
+    min_area: float | None = None,
+    dst_crs: str | None = None,
+) -> str: ...
+def classify_json(
+    raster_path: str,
+    labels: list[str],
+    *,
+    model: str = "clip-vit-b-32",
+    weights: str | None = None,
+    tokenizer: str | None = None,
+    device: str = "auto",
+    bands: list[int] | None = None,
+    stretch: str = "auto",
+    overview: int | None = None,
+    max_size: int = 1024,
+) -> str: ...
 
 class Segmenter:
     def __init__(

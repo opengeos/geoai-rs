@@ -6,15 +6,20 @@ use geoai::core::{
     AutoMaskConfig, BandStretch, Prompt, SegmentOptions, Segmenter, TileGrid, TileGridConfig,
 };
 use geoai::{
-    AutoMaskRequest, GeoRaster, RasterReadConfig, SegmentRequest, SpatialRef, TileEmbeddingCache,
-    VectorizeOptions, auto_mask_raster, load_prompts_from_vector, segment_raster_cached,
+    AutoMaskRequest, ChangeDetectOutput, ChangeDetectRequest, ClassifyOutput, ClassifyRequest,
+    GeoRaster, RasterReadConfig, SegmentRequest, SemanticSegmentOutput, SemanticSegmentRequest,
+    SpatialRef, TileEmbeddingCache, VectorizeOptions, auto_mask_raster, load_prompts_from_vector,
+    segment_raster_cached,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Metadata describing an available segmentation model preset.
+/// Metadata describing an available model preset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelStatus {
+    /// Model family (for example `"sam"`, `"dinov2"`, `"segformer"`, `"clip"`, `"siglip"`).
+    #[serde(default)]
+    pub family: String,
     /// Canonical model slug (for example `"mobile-sam"`).
     pub name: String,
     /// Human-readable description.
@@ -57,15 +62,65 @@ pub trait ModelProvider {
         weights: Option<&Path>,
         device: Option<&str>,
     ) -> std::result::Result<(String, &mut Self::Segmenter), String>;
+
+    /// Runs DINOv2 dense patch-embedding change detection on two co-registered rasters.
+    fn run_change_detect(
+        &mut self,
+        _req: &ChangeDetectRequest,
+        _model: &str,
+        _weights: Option<&Path>,
+        _device: Option<&str>,
+    ) -> std::result::Result<ChangeDetectOutput, String> {
+        Err("change_detect_rasters is not supported by this model provider".into())
+    }
+
+    /// Runs SegFormer tiled semantic segmentation on a raster.
+    #[allow(clippy::too_many_arguments)]
+    fn run_semantic_segment(
+        &mut self,
+        _req: &SemanticSegmentRequest,
+        _repo: Option<&str>,
+        _model: Option<&str>,
+        _weights: Option<&Path>,
+        _config: Option<&Path>,
+        _num_classes: usize,
+        _device: Option<&str>,
+    ) -> std::result::Result<SemanticSegmentOutput, String> {
+        Err("semantic_segment_raster is not supported by this model provider".into())
+    }
+
+    /// Runs zero-shot vision-language classification (CLIP or SigLIP) on a raster.
+    fn run_classify(
+        &mut self,
+        _req: &ClassifyRequest,
+        _model: &str,
+        _weights: Option<&Path>,
+        _tokenizer: Option<&Path>,
+        _device: Option<&str>,
+    ) -> std::result::Result<ClassifyOutput, String> {
+        Err("classify_raster is not supported by this model provider".into())
+    }
 }
 
-/// Default [`ModelProvider`] backed by [`geoai_candle::CandleSam`].
+#[cfg(feature = "candle")]
+enum CachedClassifier {
+    Clip(geoai_candle::CandleClip),
+    SigLip(geoai_candle::CandleSigLip),
+}
+
+/// Default [`ModelProvider`] backed by Candle vision models with in-memory model caching.
+///
+/// Up to `max_loaded_models` SAM models are kept resident via LRU eviction, plus at most one
+/// most-recently-used cached instance per auxiliary vision family (DINOv2, SegFormer, CLIP/SigLIP).
 #[cfg(feature = "candle")]
 pub struct CandleModelProvider {
     default_device: String,
     max_loaded_models: usize,
     loaded: HashMap<String, geoai_candle::CandleSam>,
     load_order: Vec<String>,
+    cached_dinov2: Option<(String, geoai_candle::CandleDinoV2)>,
+    cached_segformer: Option<(String, geoai_candle::CandleSegFormer)>,
+    cached_classifier: Option<(String, CachedClassifier)>,
 }
 
 #[cfg(feature = "candle")]
@@ -78,6 +133,9 @@ impl CandleModelProvider {
             max_loaded_models: 2,
             loaded: HashMap::new(),
             load_order: Vec::new(),
+            cached_dinov2: None,
+            cached_segformer: None,
+            cached_classifier: None,
         }
     }
 
@@ -101,13 +159,13 @@ impl ModelProvider for CandleModelProvider {
     type Segmenter = geoai_candle::CandleSam;
 
     fn list_models(&self) -> Vec<ModelStatus> {
-        geoai_candle::SamModel::all()
+        geoai_candle::all_presets()
             .iter()
-            .map(|&m| {
-                let spec = m.spec();
+            .map(|spec| {
                 let local_path =
-                    geoai_candle::cached_model_path(m).map(|p| p.display().to_string());
+                    geoai_candle::cached_preset_path(spec.slug).map(|p| p.display().to_string());
                 ModelStatus {
+                    family: spec.family.into(),
                     name: spec.slug.into(),
                     description: spec.description.into(),
                     approx_size_mb: spec.approx_size_mb,
@@ -133,6 +191,9 @@ impl ModelProvider for CandleModelProvider {
 
     fn loaded_model_count(&self) -> usize {
         self.loaded.len()
+            + usize::from(self.cached_dinov2.is_some())
+            + usize::from(self.cached_segformer.is_some())
+            + usize::from(self.cached_classifier.is_some())
     }
 
     fn load_segmenter(
@@ -195,6 +256,176 @@ impl ModelProvider for CandleModelProvider {
             .get_mut(&key)
             .ok_or_else(|| "internal error: model missing after insert".to_string())?;
         Ok((key, seg))
+    }
+
+    fn run_change_detect(
+        &mut self,
+        req: &ChangeDetectRequest,
+        model: &str,
+        weights: Option<&Path>,
+        device: Option<&str>,
+    ) -> std::result::Result<ChangeDetectOutput, String> {
+        let dino_model: geoai_candle::DinoV2Model = model.parse().map_err(|e| format!("{e}"))?;
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}",
+            dino_model.slug(),
+            weights.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
+            dev_str
+        );
+        if self.cached_dinov2.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let embedder = match weights {
+                Some(path) => {
+                    geoai_candle::CandleDinoV2::from_safetensors_file(dino_model, path, dev_pref)
+                }
+                None => geoai_candle::CandleDinoV2::from_hub(dino_model, dev_pref),
+            }
+            .map_err(|e| format!("failed to load DINOv2 model `{model}`: {e}"))?;
+            self.cached_dinov2 = Some((key, embedder));
+        }
+        let (_, embedder) = self
+            .cached_dinov2
+            .as_mut()
+            .ok_or_else(|| "internal error: DINOv2 missing after cache insert".to_string())?;
+        geoai::change_detect_rasters(embedder, req)
+            .map_err(|e| format!("change detection failed: {e}"))
+    }
+
+    fn run_semantic_segment(
+        &mut self,
+        req: &SemanticSegmentRequest,
+        repo: Option<&str>,
+        model: Option<&str>,
+        weights: Option<&Path>,
+        config: Option<&Path>,
+        num_classes: usize,
+        device: Option<&str>,
+    ) -> std::result::Result<SemanticSegmentOutput, String> {
+        if weights.is_none() && (model.is_some() || config.is_some()) {
+            return Err(
+                "`model` and `config` require `weights`; pass `repo` to load a Hugging Face SegFormer model"
+                    .into(),
+            );
+        }
+        if weights.is_some() && repo.is_some() {
+            return Err("`repo` cannot be combined with local `weights`".into());
+        }
+        if config.is_some() && model.is_some() {
+            return Err(
+                "`model` cannot be combined with `config` (config.json defines the architecture)"
+                    .into(),
+            );
+        }
+
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            repo.unwrap_or(""),
+            model.unwrap_or(""),
+            weights.map_or_else(String::new, |p| p.display().to_string()),
+            config.map_or_else(String::new, |p| p.display().to_string()),
+            num_classes,
+            dev_str
+        );
+        if self.cached_segformer.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let segmenter = if let Some(weights_path) = weights {
+                if let Some(cfg_path) = config {
+                    geoai_candle::CandleSegFormer::from_files(weights_path, cfg_path, dev_pref)
+                } else {
+                    let preset: geoai_candle::SegFormerModel = model
+                        .unwrap_or("segformer-b0")
+                        .parse()
+                        .map_err(|e| format!("{e}"))?;
+                    geoai_candle::CandleSegFormer::from_preset_file(
+                        preset,
+                        num_classes,
+                        Vec::new(),
+                        weights_path,
+                        dev_pref,
+                    )
+                }
+            } else {
+                let repo_id = repo.unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
+                geoai_candle::CandleSegFormer::from_hf_repo(repo_id, dev_pref)
+            }
+            .map_err(|e| format!("failed to load SegFormer model: {e}"))?;
+            self.cached_segformer = Some((key, segmenter));
+        }
+        let (_, segmenter) = self
+            .cached_segformer
+            .as_mut()
+            .ok_or_else(|| "internal error: SegFormer missing after cache insert".to_string())?;
+        geoai::semantic_segment_raster(segmenter, req)
+            .map_err(|e| format!("semantic segmentation failed: {e}"))
+    }
+
+    fn run_classify(
+        &mut self,
+        req: &ClassifyRequest,
+        model: &str,
+        weights: Option<&Path>,
+        tokenizer: Option<&Path>,
+        device: Option<&str>,
+    ) -> std::result::Result<ClassifyOutput, String> {
+        let parsed: geoai_candle::ZeroShotModel = model.parse().map_err(|e| format!("{e}"))?;
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}|{}",
+            parsed.slug(),
+            weights.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
+            tokenizer.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
+            dev_str
+        );
+        if self.cached_classifier.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let clf = match parsed {
+                geoai_candle::ZeroShotModel::ClipVitBasePatch32 => {
+                    let clip = match (weights, tokenizer) {
+                        (Some(w), Some(t)) => geoai_candle::CandleClip::from_files(w, t, dev_pref),
+                        (None, None) => geoai_candle::CandleClip::from_hub(dev_pref),
+                        _ => {
+                            return Err(
+                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
+                                    .into(),
+                            );
+                        }
+                    }
+                    .map_err(|e| format!("failed to load CLIP model: {e}"))?;
+                    CachedClassifier::Clip(clip)
+                }
+                geoai_candle::ZeroShotModel::SigLipBasePatch16_224 => {
+                    let siglip = match (weights, tokenizer) {
+                        (Some(w), Some(t)) => {
+                            geoai_candle::CandleSigLip::from_files(w, t, dev_pref)
+                        }
+                        (None, None) => geoai_candle::CandleSigLip::from_hub(dev_pref),
+                        _ => {
+                            return Err(
+                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
+                                    .into(),
+                            );
+                        }
+                    }
+                    .map_err(|e| format!("failed to load SigLIP model: {e}"))?;
+                    CachedClassifier::SigLip(siglip)
+                }
+            };
+            self.cached_classifier = Some((key, clf));
+        }
+        let (_, clf) = self
+            .cached_classifier
+            .as_mut()
+            .ok_or_else(|| "internal error: classifier missing after cache insert".to_string())?;
+        match clf {
+            CachedClassifier::Clip(c) => geoai::classify_raster(c, req),
+            CachedClassifier::SigLip(s) => geoai::classify_raster(s, req),
+        }
+        .map_err(|e| format!("classification failed: {e}"))
     }
 }
 
@@ -506,6 +737,241 @@ pub fn tool_definitions() -> Value {
                 "idempotentHint": true,
                 "openWorldHint": true
             }
+        },
+        {
+            "name": "change_detect_rasters",
+            "description": "Run dense DINOv2 patch-embedding change detection between two co-registered georeferenced rasters, writing a continuous Float32 cosine-distance GeoTIFF and optional thresholded change polygons.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before_path": {
+                        "type": "string",
+                        "description": "Earlier ('before') raster path or remote COG URL."
+                    },
+                    "after_path": {
+                        "type": "string",
+                        "description": "Later ('after') raster path or remote COG URL."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Output Float32 GeoTIFF path for continuous cosine-distance change intensity."
+                    },
+                    "polygons_path": {
+                        "type": "string",
+                        "description": "Optional output vector path (.geojson, .gpkg, .fgb) for thresholded change polygons."
+                    },
+                    "threshold": {
+                        "type": "number",
+                        "default": 0.35,
+                        "description": "Cosine-distance change threshold (0.0..=1.0) used when polygons_path is set."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": "dinov2-small",
+                        "description": "DINOv2 preset slug (dinov2-small, dinov2-base, dinov2-large)."
+                    },
+                    "weights": {
+                        "type": "string",
+                        "description": "Optional local .safetensors weights path."
+                    },
+                    "device": {
+                        "type": "string",
+                        "description": "Optional compute device override (auto, cpu, cuda, metal)."
+                    },
+                    "bands": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "minItems": 3,
+                        "maxItems": 3
+                    },
+                    "stretch": {
+                        "type": "string",
+                        "enum": ["auto", "u8", "minmax", "percentile"],
+                        "default": "auto"
+                    },
+                    "overview": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "tile_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 518
+                    },
+                    "overlap": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 64
+                    }
+                },
+                "required": ["before_path", "after_path", "output_path"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "semantic_segment_raster",
+            "description": "Run tiled SegFormer semantic segmentation on a local or remote raster, writing a UInt16 class GeoTIFF (.tif) or polygonized class vectors (.gpkg, .geojson, .fgb, .parquet, .shp).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "raster_path": {
+                        "type": "string",
+                        "description": "Local raster path or remote COG URL."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Output path (.tif for UInt16 class raster, or .gpkg/.geojson/.fgb/.parquet/.shp for polygons)."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Hugging Face repo ID (default: nvidia/segformer-b0-finetuned-ade-512-512)."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional SegFormer preset (segformer-b0..b5) used with local weights without config."
+                    },
+                    "weights": {
+                        "type": "string",
+                        "description": "Optional local .safetensors weights path."
+                    },
+                    "config": {
+                        "type": "string",
+                        "description": "Optional local config.json path (used with weights)."
+                    },
+                    "num_classes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 150
+                    },
+                    "device": {
+                        "type": "string"
+                    },
+                    "bands": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "minItems": 3,
+                        "maxItems": 3
+                    },
+                    "stretch": {
+                        "type": "string",
+                        "enum": ["auto", "u8", "minmax", "percentile"],
+                        "default": "auto"
+                    },
+                    "overview": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "tile_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 512
+                    },
+                    "overlap": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 64
+                    },
+                    "background_class": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "layer": {
+                        "type": "string",
+                        "default": "masks"
+                    },
+                    "simplify": {
+                        "type": "number"
+                    },
+                    "sieve": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0
+                    },
+                    "min_area": {
+                        "type": "number"
+                    },
+                    "dst_crs": {
+                        "type": "string"
+                    }
+                },
+                "required": ["raster_path", "output_path"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "classify_raster",
+            "description": "Run zero-shot vision-language classification (CLIP or SigLIP) on a local GeoTIFF or remote COG URL against candidate text labels.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "raster_path": {
+                        "type": "string",
+                        "description": "Local raster path or remote COG URL."
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Candidate text labels to rank against the raster."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": "clip-vit-b-32",
+                        "description": "Zero-shot model slug (clip-vit-b-32 or siglip-base-224)."
+                    },
+                    "weights": {
+                        "type": "string",
+                        "description": "Optional local .safetensors weights path (requires tokenizer)."
+                    },
+                    "tokenizer": {
+                        "type": "string",
+                        "description": "Optional local tokenizer.json path (requires weights)."
+                    },
+                    "device": {
+                        "type": "string"
+                    },
+                    "bands": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "minItems": 3,
+                        "maxItems": 3
+                    },
+                    "stretch": {
+                        "type": "string",
+                        "enum": ["auto", "u8", "minmax", "percentile"],
+                        "default": "auto"
+                    },
+                    "overview": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "max_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1024
+                    }
+                },
+                "required": ["raster_path", "labels"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
         }
     ])
 }
@@ -595,6 +1061,105 @@ struct AutoMaskRasterArgs {
     dst_crs: Option<String>,
     #[serde(default)]
     include_geojson: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeDetectRasterArgs {
+    before_path: String,
+    after_path: String,
+    output_path: String,
+    polygons_path: Option<String>,
+    #[serde(default = "default_change_threshold")]
+    threshold: f32,
+    #[serde(default = "default_dinov2_model")]
+    model: String,
+    weights: Option<String>,
+    device: Option<String>,
+    bands: Option<[usize; 3]>,
+    #[serde(default)]
+    stretch: Option<String>,
+    overview: Option<usize>,
+    #[serde(default = "default_dinov2_tile_size")]
+    tile_size: usize,
+    #[serde(default = "default_small_overlap")]
+    overlap: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticSegmentRasterArgs {
+    raster_path: String,
+    output_path: String,
+    repo: Option<String>,
+    model: Option<String>,
+    weights: Option<String>,
+    config: Option<String>,
+    #[serde(default = "default_num_classes")]
+    num_classes: usize,
+    device: Option<String>,
+    bands: Option<[usize; 3]>,
+    #[serde(default)]
+    stretch: Option<String>,
+    overview: Option<usize>,
+    #[serde(default = "default_segformer_tile_size")]
+    tile_size: usize,
+    #[serde(default = "default_small_overlap")]
+    overlap: usize,
+    background_class: Option<u16>,
+    #[serde(default = "default_layer")]
+    layer: String,
+    simplify: Option<f64>,
+    #[serde(default)]
+    sieve: usize,
+    min_area: Option<f64>,
+    dst_crs: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassifyRasterArgs {
+    raster_path: String,
+    labels: Vec<String>,
+    #[serde(default = "default_clip_model")]
+    model: String,
+    weights: Option<String>,
+    tokenizer: Option<String>,
+    device: Option<String>,
+    bands: Option<[usize; 3]>,
+    #[serde(default)]
+    stretch: Option<String>,
+    overview: Option<usize>,
+    #[serde(default = "default_tile_size")]
+    max_size: usize,
+}
+
+fn default_change_threshold() -> f32 {
+    0.35
+}
+
+fn default_dinov2_model() -> String {
+    "dinov2-small".into()
+}
+
+fn default_dinov2_tile_size() -> usize {
+    518
+}
+
+fn default_segformer_tile_size() -> usize {
+    512
+}
+
+fn default_small_overlap() -> usize {
+    64
+}
+
+fn default_num_classes() -> usize {
+    150
+}
+
+fn default_clip_model() -> String {
+    "clip-vit-b-32".into()
 }
 
 fn default_tile_size() -> usize {
@@ -917,6 +1482,146 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 resp["geojson"] = geojson_val;
             }
             Ok(resp)
+        }
+        "change_detect_rasters" => {
+            let args: ChangeDetectRasterArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid change_detect_rasters arguments: {e}"))?;
+            validate_output_path(&args.output_path, allowed_output_dir)?;
+            if let Some(ref poly_path) = args.polygons_path {
+                validate_output_path(poly_path, allowed_output_dir)?;
+            }
+            let stretch = parse_stretch(args.stretch.as_deref())?;
+            let mut req = ChangeDetectRequest::new(&args.before_path, &args.after_path);
+            req.read = RasterReadConfig {
+                bands: args.bands,
+                stretch,
+                overview: args.overview,
+            };
+            req.tile_grid = TileGridConfig {
+                tile_size: args.tile_size,
+                overlap: args.overlap,
+            };
+            if args.polygons_path.is_some() {
+                req.threshold = Some(args.threshold);
+            }
+            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let out = provider.run_change_detect(
+                &req,
+                &args.model,
+                weights_path.as_deref(),
+                args.device.as_deref(),
+            )?;
+            out.write_change_raster(&args.output_path)
+                .map_err(|e| format!("failed to write change map `{}`: {e}", args.output_path))?;
+            let polygon_count = if let Some(ref poly_path) = args.polygons_path {
+                out.write_polygons(poly_path)
+                    .map_err(|e| format!("failed to write polygons `{poly_path}`: {e}"))?;
+                out.layer.as_ref().map_or(0, |l| l.features.len())
+            } else {
+                0
+            };
+            Ok(json!({
+                "output_path": args.output_path,
+                "polygons_path": args.polygons_path,
+                "polygon_count": polygon_count,
+                "width": out.width,
+                "height": out.height,
+                "tile_count": out.tile_count,
+                "mean_change": out.mean_change,
+                "max_change": out.max_change,
+            }))
+        }
+        "semantic_segment_raster" => {
+            let args: SemanticSegmentRasterArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid semantic_segment_raster arguments: {e}"))?;
+            validate_output_path(&args.output_path, allowed_output_dir)?;
+            let stretch = parse_stretch(args.stretch.as_deref())?;
+            let dst_crs = parse_crs(args.dst_crs.as_deref())?;
+            let lower_out = args.output_path.to_ascii_lowercase();
+            let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
+
+            let mut req = SemanticSegmentRequest::new(&args.raster_path);
+            req.polygonize = !is_raster_out;
+            req.read = RasterReadConfig {
+                bands: args.bands,
+                stretch,
+                overview: args.overview,
+            };
+            req.tile_grid = TileGridConfig {
+                tile_size: args.tile_size,
+                overlap: args.overlap,
+            };
+            req.background_class = args.background_class;
+            req.vectorize = VectorizeOptions {
+                layer_name: args.layer,
+                simplify_tolerance: args.simplify,
+                sieve_threshold: args.sieve,
+                min_area_map: args.min_area,
+                dst_crs,
+                ..VectorizeOptions::default()
+            };
+            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let config_path = args.config.as_deref().map(PathBuf::from);
+            let out = provider.run_semantic_segment(
+                &req,
+                args.repo.as_deref(),
+                args.model.as_deref(),
+                weights_path.as_deref(),
+                config_path.as_deref(),
+                args.num_classes,
+                args.device.as_deref(),
+            )?;
+            out.write_output(&args.output_path)
+                .map_err(|e| format!("failed to write output `{}`: {e}", args.output_path))?;
+            Ok(json!({
+                "output_path": args.output_path,
+                "width": out.width,
+                "height": out.height,
+                "tile_count": out.tile_count,
+                "classes_found": out.class_histogram.len(),
+                "class_histogram": out.class_histogram,
+                "feature_count": if is_raster_out { 0 } else { out.layer.features.len() },
+            }))
+        }
+        "classify_raster" => {
+            let args: ClassifyRasterArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid classify_raster arguments: {e}"))?;
+            if args.labels.is_empty() {
+                return Err("classify_raster requires at least one label".into());
+            }
+            let stretch = parse_stretch(args.stretch.as_deref())?;
+            let mut req = ClassifyRequest::new(&args.raster_path, args.labels);
+            req.read = RasterReadConfig {
+                bands: args.bands,
+                stretch,
+                overview: args.overview,
+            };
+            req.max_size = args.max_size;
+            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let tokenizer_path = args.tokenizer.as_deref().map(PathBuf::from);
+            let out = provider.run_classify(
+                &req,
+                &args.model,
+                weights_path.as_deref(),
+                tokenizer_path.as_deref(),
+                args.device.as_deref(),
+            )?;
+            let scores: Vec<Value> = out
+                .scores
+                .iter()
+                .map(|s| {
+                    json!({
+                        "label": s.label,
+                        "score": s.score,
+                        "logit": s.logit,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "raster_path": args.raster_path,
+                "model": args.model,
+                "scores": scores,
+            }))
         }
         other => Err(format!("unknown tool `{other}`")),
     }

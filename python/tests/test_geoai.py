@@ -50,6 +50,24 @@ def test_version_and_list_models() -> None:
     names = [m["name"] for m in models]
     assert "mobile-sam" in names
     assert "sam-vit-b" in names
+    assert "dinov2-small" in names
+    assert "segformer-b0-ade" in names
+    assert "clip-vit-b-32" in names
+    assert "siglip-base-224" in names
+
+
+def test_vision_function_argument_validation(tmp_path: Path) -> None:
+    tif = tmp_path / "sample.tif"
+    _write_minimal_geotiff(tif)
+
+    with pytest.raises(ValueError, match="labels must contain at least one"):
+        geoai_rs.classify(tif, [])
+
+    with pytest.raises(ValueError, match="both weights and tokenizer"):
+        geoai_rs.classify(tif, ["buildings"], weights=tmp_path / "m.safetensors")
+
+    with pytest.raises(ValueError, match="unknown DINOv2 model"):
+        geoai_rs.change_detect(tif, tif, tmp_path / "out.tif", model="bad-dino")
 
 
 def test_inspect_raster_accepts_pathlib_path(tmp_path: Path) -> None:
@@ -162,6 +180,18 @@ def test_to_geodataframe_real_geopandas() -> None:
 
 
 def test_invalid_model_name_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="unknown model"):
+        geoai_rs.download_model("bogus-model")
+
+    with pytest.raises(ValueError, match="require `weights`"):
+        geoai_rs.semantic_segment("a.tif", "out.tif", model="segformer-b5")
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        geoai_rs.semantic_segment("a.tif", "out.tif", weights="w.safetensors", repo="nvidia/segformer-b0-finetuned-ade-512-512")
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        geoai_rs.semantic_segment("a.tif", "out.tif", weights="w.safetensors", config="config.json", model="segformer-b0")
+
     with pytest.raises(ValueError, match="unknown SAM model"):
         geoai_rs.Segmenter(model="does-not-exist")
 

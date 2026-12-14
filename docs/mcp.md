@@ -1,6 +1,6 @@
 # MCP Server
 
-`geoai-mcp` implements a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) stdio server so AI assistants (Claude Code, Claude Desktop, Cursor, VS Code, and custom agents) can inspect rasters and run interactive Segment Anything inference directly on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs).
+`geoai-mcp` implements a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) stdio server so AI assistants (Claude Code, Claude Desktop, Cursor, VS Code, and custom agents) can inspect rasters and run Segment Anything, DINOv2 change detection, SegFormer semantic segmentation, and CLIP/SigLIP zero-shot classification directly on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs).
 
 ## Starting the Server
 
@@ -14,7 +14,7 @@ Optional flags:
 
 - `--device auto|cpu|cuda|metal`: default compute device for model inference (default: `auto`).
 - `--cache-size <N>`: maximum number of encoded tile embeddings kept in the in-memory LRU cache (default: `8`).
-- `--output-dir <DIR>`: optional directory confining where `segment_prompts` and `auto_mask_raster` may write `output_path` files.
+- `--output-dir <DIR>`: optional directory confining where `segment_prompts`, `auto_mask_raster`, `change_detect_rasters`, and `semantic_segment_raster` may write output files.
 
 A standalone `geoai-mcp` binary is also provided by the `geoai-mcp` crate.
 
@@ -41,10 +41,13 @@ Add `geoai` to your MCP client configuration (for example `.mcp.json` or Claude 
 
 | Tool | Purpose |
 | --- | --- |
-| `list_models` | Lists available SAM presets (`mobile-sam`, `sam-vit-b`, `sam-vit-l`, `sam-vit-h`), local Hugging Face cache status, active device, and tile cache counts. |
+| `list_models` | Lists available model presets across SAM, DINOv2, SegFormer, CLIP, and SigLIP, local Hugging Face cache status, active device, and tile cache counts. |
 | `inspect_raster` | Reads metadata (dimensions, bands, data type, CRS, bounds, overviews, and planned tile count) from a local GeoTIFF or remote COG URL without downloading the entire file. |
 | `segment_prompts` | Runs point, background point, bounding box, or vector-file prompts on a raster, returning GeoJSON and/or writing GeoPackage, GeoJSON, FlatGeobuf, GeoParquet, or mask GeoTIFF output. |
 | `auto_mask_raster` | Runs tiled automatic mask generation over a whole scene or AOI bounding box, deduplicating masks across tile overlaps and writing vector or raster output. |
+| `change_detect_rasters` | Runs dense DINOv2 patch-embedding change detection between two co-registered rasters, writing a continuous cosine-distance GeoTIFF and optional change polygons. |
+| `semantic_segment_raster` | Runs tiled SegFormer semantic segmentation over a raster, returning GeoJSON and/or writing a `UInt16` class GeoTIFF or polygonized class vectors. |
+| `classify_raster` | Runs zero-shot CLIP or SigLIP classification on a raster against candidate text labels and returns ranked probabilities. |
 
 ## Embedding Cache Behavior
 
