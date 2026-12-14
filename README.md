@@ -37,6 +37,7 @@ stack.
   `mkl` features).
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
 - `crates/geoai-mcp`: Model Context Protocol (MCP) stdio server with cached tile embeddings.
+- `python/`: PyO3 + maturin Python bindings (`geoai-rs` on PyPI, `import geoai_rs`).
 - `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `info`, `models`, `mcp`).
 
 ## Development
