@@ -42,11 +42,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 
+# Fast WASM dev build profile (used by `node js/build.mjs <target> dev`).
+# Inherits from `release` (disabling incremental compilation and debug assertions) so
+# thin LTO runs and links cleanly on wasm32-unknown-unknown while staying much faster
+# than `wasm-release`.
 [profile.wasm-dev]
 inherits = "release"
 opt-level = 1
 lto = "thin"
 
+# Workaround for undefined `malloc`/`free` symbols when linking zlib-rs (via terrio's
+# default zlib-rs c-allocator feature) in wasm-dev builds. Single-CGU size optimization
+# lets LLVM dead-code-eliminate the unused C allocator path (see js/build.mjs).
 [profile.wasm-dev.package.zlib-rs]
 opt-level = "s"
 codegen-units = 1
@@ -69,6 +76,8 @@ opt-level = 3
 [profile.wasm-release.package.gemm-f32]
 opt-level = 3
 
+# Python wheel profile: uses thin LTO as a deliberate trade-off to cut multi-platform
+# CI wheel build times significantly while keeping release-level inner-loop optimization.
 [profile.wheel]
 inherits = "release"
 lto = "thin"

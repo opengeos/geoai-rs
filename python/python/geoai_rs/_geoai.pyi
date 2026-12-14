@@ -9,7 +9,6 @@ def list_models_json() -> str: ...
 def download_model_py(model: str = "mobile-sam") -> str: ...
 def inspect_raster_json(
     raster_path: str,
-    *,
     tile_size: int = 1024,
     overlap: int = 128,
 ) -> str: ...
@@ -18,16 +17,13 @@ class Segmenter:
     def __init__(
         self,
         model: str = "mobile-sam",
-        *,
         weights: str | None = None,
         device: str = "auto",
         cache_size: int = 8,
     ) -> None: ...
-    @classmethod
+    @staticmethod
     def from_bytes(
-        cls,
         weights_bytes: bytes,
-        *,
         model: str = "mobile-sam",
         device: str = "auto",
         cache_size: int = 8,

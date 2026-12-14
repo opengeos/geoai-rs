@@ -62,25 +62,38 @@ def inspect_raster(
     )
 
 
+def _extract_fc_crs(fc: dict[str, Any]) -> str | None:
+    """Extract a named CRS string from a GeoJSON FeatureCollection if present."""
+    crs_obj = fc.get("crs")
+    if isinstance(crs_obj, str):
+        return crs_obj
+    if isinstance(crs_obj, dict):
+        props = crs_obj.get("properties")
+        if isinstance(props, dict) and isinstance(props.get("name"), str):
+            return props["name"]
+    return None
+
+
 def to_geodataframe(result: dict[str, Any], *, crs: str | None = None) -> Any:
     """Convert a ``segment()`` / ``auto_mask()`` result dict or GeoJSON FeatureCollection
     into a :class:`geopandas.GeoDataFrame`.
 
-    Requires the optional ``geopandas`` package (``pip install geopandas``).
+    Requires the optional ``geopandas`` package (``pip install "geoai-rs[geo]"``).
     """
     try:
         import geopandas as gpd
     except ImportError as exc:
         raise ImportError(
-            "geopandas is required for to_geodataframe(); install it with `pip install geopandas`"
+            "geopandas is required for to_geodataframe(); "
+            'install it with `pip install "geoai-rs[geo]"` or `pip install geopandas`'
         ) from exc
 
     if result.get("type") == "FeatureCollection":
         fc = result
-        inferred_crs = crs
+        inferred_crs = crs or _extract_fc_crs(fc)
     elif "geojson" in result and isinstance(result["geojson"], dict):
         fc = result["geojson"]
-        inferred_crs = crs or result.get("crs") or result.get("dst_crs")
+        inferred_crs = crs or result.get("crs") or result.get("dst_crs") or _extract_fc_crs(fc)
     else:
         raise ValueError(
             "expected a GeoJSON FeatureCollection or a result dict containing a 'geojson' key "
@@ -88,6 +101,8 @@ def to_geodataframe(result: dict[str, Any], *, crs: str | None = None) -> Any:
         )
 
     features = fc.get("features", [])
+    if not features:
+        return gpd.GeoDataFrame(geometry=[], crs=inferred_crs)
     return gpd.GeoDataFrame.from_features(features, crs=inferred_crs)
 
 

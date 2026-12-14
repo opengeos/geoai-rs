@@ -77,6 +77,12 @@ def test_to_geodataframe_handles_feature_collection_and_result_dict(
     captured: dict[str, object] = {}
 
     class _FakeGeoDataFrame:
+        def __init__(self, *, geometry: list[object], crs: str | None = None) -> None:
+            captured["empty_geometry"] = geometry
+            captured["crs"] = crs
+            self.count = len(geometry)
+            self.crs = crs
+
         @classmethod
         def from_features(cls, features: list[object], crs: str | None = None) -> dict[str, object]:
             captured["features"] = features
@@ -88,6 +94,7 @@ def test_to_geodataframe_handles_feature_collection_and_result_dict(
 
     fc = {
         "type": "FeatureCollection",
+        "crs": {"type": "name", "properties": {"name": "EPSG:32610"}},
         "features": [
             {
                 "type": "Feature",
@@ -99,12 +106,27 @@ def test_to_geodataframe_handles_feature_collection_and_result_dict(
             }
         ],
     }
+    # Native result dict with top-level `crs` emitted by segment() / auto_mask().
     res = geoai_rs.to_geodataframe({"geojson": fc, "crs": "EPSG:4326"})
     assert res == {"count": 1, "crs": "EPSG:4326"}
     assert captured["crs"] == "EPSG:4326"
 
+    # Embedded GeoJSON named CRS is preserved when top-level `crs` is absent.
+    res_embedded = geoai_rs.to_geodataframe({"geojson": fc, "crs": None})
+    assert res_embedded == {"count": 1, "crs": "EPSG:32610"}
+    res_fc_embedded = geoai_rs.to_geodataframe(fc)
+    assert res_fc_embedded == {"count": 1, "crs": "EPSG:32610"}
+
+    # Explicit `crs=` overrides both top-level and embedded CRS.
     res_fc = geoai_rs.to_geodataframe(fc, crs="EPSG:3857")
     assert res_fc == {"count": 1, "crs": "EPSG:3857"}
+
+    # Empty FeatureCollection constructs GeoDataFrame(geometry=[], crs=...) cleanly.
+    empty_fc = {"type": "FeatureCollection", "features": []}
+    empty_gdf = geoai_rs.to_geodataframe(empty_fc, crs="EPSG:4326")
+    assert empty_gdf.count == 0
+    assert empty_gdf.crs == "EPSG:4326"
+    assert captured["empty_geometry"] == []
 
     with pytest.raises(ValueError, match="FeatureCollection"):
         geoai_rs.to_geodataframe({"feature_count": 1})

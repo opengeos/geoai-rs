@@ -372,6 +372,17 @@ impl PySegmenter {
                 out.write_output(path).map_err(|e| (false, e.to_string()))?;
             }
 
+            let output_crs = out
+                .layer
+                .crs_epsg()
+                .map(|e| format!("EPSG:{e}"))
+                .or_else(|| {
+                    req.vectorize
+                        .dst_crs
+                        .as_ref()
+                        .and_then(|c| c.authority_code())
+                })
+                .or_else(|| out.raster_crs.authority_code());
             let mut resp = serde_json::json!({
                 "feature_count": out.layer.features.len(),
                 "tile_count": out.tile_count,
@@ -379,6 +390,7 @@ impl PySegmenter {
                 "cache_misses": cached.cache_misses,
                 "cached_tiles": cached_tiles,
                 "output_path": output_path,
+                "crs": output_crs,
             });
             if emit_geojson {
                 let gj = out
@@ -480,10 +492,22 @@ impl PySegmenter {
                 out.write_output(path).map_err(|e| e.to_string())?;
             }
 
+            let output_crs = out
+                .layer
+                .crs_epsg()
+                .map(|e| format!("EPSG:{e}"))
+                .or_else(|| {
+                    req.vectorize
+                        .dst_crs
+                        .as_ref()
+                        .and_then(|c| c.authority_code())
+                })
+                .or_else(|| out.raster_crs.authority_code());
             let mut resp = serde_json::json!({
                 "feature_count": out.layer.features.len(),
                 "tile_count": out.tile_count,
                 "output_path": output_path,
+                "crs": output_crs,
                 "raster": out.raster_info,
             });
             if emit_geojson {

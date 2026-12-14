@@ -127,7 +127,7 @@ segment_raster(&mut sam, &req)?.write_vector("building.gpkg")?;
 ## Workspace Layout
 
 - `crates/geoai-core`: Runtime-independent types and vision traits (`GeoTransform`, `Prompt`, `TileGrid`, `AutoMaskConfig`, `BandStretch`, `Segmenter`, `ImageEmbedder`, `SemanticSegmenter`, `ZeroShotClassifier`, `Detector`).
-- `crates/geoai-candle`: Pure-Rust Candle backend with optional `cuda`, `metal`, `accelerate`, `mkl`, and `wasm` features.
+- `crates/geoai-candle`: Pure-Rust Candle backend with optional `cuda`, `metal`, `accelerate`, `mkl`, `vision-text` (CLIP/SigLIP tokenizer, enabled by default on native and omitted from `wasm`), and `wasm` features.
 - `crates/geoai-ort`: Optional ONNX Runtime backend (`--features ort`).
 - `crates/geoai`: High-level geospatial pipeline built on `terrio` and `geo`.
 - `crates/geoai-mcp`: Model Context Protocol (MCP) stdio server with cached tile embeddings.
