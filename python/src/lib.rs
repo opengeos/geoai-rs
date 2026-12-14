@@ -47,13 +47,15 @@ fn parse_crs(raw: Option<&str>) -> PyResult<Option<SpatialRef>> {
 }
 
 fn resolve_output_crs(out: &geoai::PipelineOutput, dst_crs: Option<&SpatialRef>) -> Option<String> {
-    out.layer
-        .crs_epsg()
-        .map(|e| format!("EPSG:{e}"))
-        .or_else(|| match dst_crs.filter(|c| !c.is_unknown()) {
-            Some(dst) => dst.authority_code(),
-            None => out.raster_crs.authority_code(),
-        })
+    if let Some(epsg) = out.layer.crs_epsg() {
+        return Some(format!("EPSG:{epsg}"));
+    }
+    // Features are reprojected only when both source and target CRSs are known
+    // (see crates/geoai/src/vectorize.rs), so dst_crs labels the output only then.
+    match dst_crs.filter(|d| !d.is_unknown() && !out.raster_crs.is_unknown()) {
+        Some(dst) => dst.authority_code(),
+        None => out.raster_crs.authority_code(),
+    }
 }
 
 /// Lists available SAM presets and their local Hugging Face cache status as a JSON string.

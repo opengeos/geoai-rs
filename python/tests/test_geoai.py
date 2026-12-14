@@ -132,6 +132,35 @@ def test_to_geodataframe_handles_feature_collection_and_result_dict(
         geoai_rs.to_geodataframe({"feature_count": 1})
 
 
+def test_to_geodataframe_real_geopandas() -> None:
+    gpd = pytest.importorskip("geopandas")
+    empty_fc = {"type": "FeatureCollection", "features": []}
+    empty_gdf = geoai_rs.to_geodataframe(empty_fc, crs="EPSG:4326")
+    assert isinstance(empty_gdf, gpd.GeoDataFrame)
+    assert len(empty_gdf) == 0
+    assert empty_gdf.crs is not None
+    assert empty_gdf.crs.to_string() == "EPSG:4326"
+
+    fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+                },
+                "properties": {"score": 0.95},
+            }
+        ],
+    }
+    gdf = geoai_rs.to_geodataframe({"geojson": fc, "crs": "EPSG:4326"})
+    assert isinstance(gdf, gpd.GeoDataFrame)
+    assert len(gdf) == 1
+    assert gdf.crs.to_string() == "EPSG:4326"
+    assert gdf["score"].iloc[0] == pytest.approx(0.95)
+
+
 def test_invalid_model_name_raises_value_error() -> None:
     with pytest.raises(ValueError, match="unknown SAM model"):
         geoai_rs.Segmenter(model="does-not-exist")
