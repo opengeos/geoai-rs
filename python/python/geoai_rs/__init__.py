@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
 from geoai_rs._geoai import (
     Segmenter as _NativeSegmenter,
@@ -15,7 +17,10 @@ from geoai_rs._geoai import (
     list_models_json,
 )
 
+PathLikeStr = str | os.PathLike[str]
+
 __all__ = [
+    "PathLikeStr",
     "Segmenter",
     "__version__",
     "auto_mask",
@@ -23,7 +28,16 @@ __all__ = [
     "inspect_raster",
     "list_models",
     "segment",
+    "to_geodataframe",
 ]
+
+
+def _as_path(value: PathLikeStr) -> str:
+    return os.fspath(value)
+
+
+def _as_opt_path(value: PathLikeStr | None) -> str | None:
+    return os.fspath(value) if value is not None else None
 
 
 def list_models() -> list[dict[str, Any]]:
@@ -37,13 +51,61 @@ def download_model(model: str = "mobile-sam") -> str:
 
 
 def inspect_raster(
-    raster_path: str,
+    raster_path: PathLikeStr,
     *,
     tile_size: int = 1024,
     overlap: int = 128,
 ) -> dict[str, Any]:
     """Inspect a local GeoTIFF or remote COG URL and return metadata and tile plan."""
-    return json.loads(inspect_raster_json(raster_path, tile_size=tile_size, overlap=overlap))
+    return json.loads(
+        inspect_raster_json(_as_path(raster_path), tile_size=tile_size, overlap=overlap)
+    )
+
+
+def _extract_fc_crs(fc: dict[str, Any]) -> str | None:
+    """Extract a named CRS string from a GeoJSON FeatureCollection if present."""
+    crs_obj = fc.get("crs")
+    if isinstance(crs_obj, str):
+        return crs_obj
+    if isinstance(crs_obj, dict):
+        props = crs_obj.get("properties")
+        if isinstance(props, dict) and isinstance(props.get("name"), str):
+            return props["name"]
+    return None
+
+
+def to_geodataframe(result: dict[str, Any], *, crs: str | None = None) -> Any:
+    """Convert a ``segment()`` / ``auto_mask()`` result dict or GeoJSON FeatureCollection
+    into a :class:`geopandas.GeoDataFrame`.
+
+    If ``crs`` is provided, it overrides any CRS metadata inferred from ``result`` without
+    reprojecting feature coordinates. Requires the optional ``geopandas`` package
+    (``pip install "geoai-rs[geo]"``).
+    """
+    try:
+        import geopandas as gpd
+    except ImportError as exc:
+        raise ImportError(
+            "geopandas is required for to_geodataframe(); "
+            'install it with `pip install "geoai-rs[geo]"` or `pip install geopandas`'
+        ) from exc
+
+    if result.get("type") == "FeatureCollection":
+        fc = result
+        inferred_crs = crs or _extract_fc_crs(fc)
+    elif "geojson" in result and isinstance(result["geojson"], dict):
+        fc = result["geojson"]
+        inferred_crs = crs or result.get("crs") or _extract_fc_crs(fc)
+    else:
+        raise ValueError(
+            "expected a GeoJSON FeatureCollection or a result dict containing a 'geojson' key "
+            "(pass include_geojson=True to auto_mask() when output_path is set)"
+        )
+
+    features = fc.get("features", [])
+    if not features:
+        return gpd.GeoDataFrame(geometry=[], crs=inferred_crs)
+    return gpd.GeoDataFrame.from_features(features, crs=inferred_crs)
 
 
 class Segmenter:
@@ -53,13 +115,13 @@ class Segmenter:
         self,
         model: str = "mobile-sam",
         *,
-        weights: str | None = None,
+        weights: PathLikeStr | None = None,
         device: str = "auto",
         cache_size: int = 8,
     ) -> None:
         self._inner = _NativeSegmenter(
             model=model,
-            weights=weights,
+            weights=_as_opt_path(weights),
             device=device,
             cache_size=cache_size,
         )
@@ -104,12 +166,12 @@ class Segmenter:
 
     def segment(
         self,
-        raster_path: str,
+        raster_path: PathLikeStr,
         *,
         points: list[tuple[float, float]] | None = None,
         bg_points: list[tuple[float, float]] | None = None,
         boxes: list[tuple[float, float, float, float]] | None = None,
-        prompts_file: str | None = None,
+        prompts_file: PathLikeStr | None = None,
         prompt_crs: str | None = None,
         bands: tuple[int, int, int] | None = None,
         stretch: str = "auto",
@@ -122,16 +184,16 @@ class Segmenter:
         sieve: int = 0,
         min_area: float | None = None,
         dst_crs: str | None = None,
-        output_path: str | None = None,
+        output_path: PathLikeStr | None = None,
         include_geojson: bool | None = None,
     ) -> dict[str, Any]:
         """Run prompted segmentation on a local GeoTIFF or remote COG URL."""
         raw = self._inner.segment_json(
-            raster_path,
+            _as_path(raster_path),
             points=points,
             bg_points=bg_points,
             boxes=boxes,
-            prompts_file=prompts_file,
+            prompts_file=_as_opt_path(prompts_file),
             prompt_crs=prompt_crs,
             bands=list(bands) if bands is not None else None,
             stretch=stretch,
@@ -144,15 +206,15 @@ class Segmenter:
             sieve=sieve,
             min_area=min_area,
             dst_crs=dst_crs,
-            output_path=output_path,
+            output_path=_as_opt_path(output_path),
             include_geojson=include_geojson,
         )
         return json.loads(raw)
 
     def auto_mask(
         self,
-        raster_path: str,
-        output_path: str | None = None,
+        raster_path: PathLikeStr,
+        output_path: PathLikeStr | None = None,
         *,
         aoi: tuple[float, float, float, float] | None = None,
         aoi_crs: str | None = None,
@@ -180,8 +242,8 @@ class Segmenter:
         keeping large multi-tile responses compact.
         """
         raw = self._inner.auto_mask_json(
-            raster_path,
-            output_path=output_path,
+            _as_path(raster_path),
+            output_path=_as_opt_path(output_path),
             aoi=aoi,
             aoi_crs=aoi_crs,
             bands=list(bands) if bands is not None else None,
@@ -205,14 +267,14 @@ class Segmenter:
 
     def segment_array(
         self,
-        image: np.ndarray,
+        image: npt.ArrayLike,
         *,
         points: list[tuple[float, float]] | None = None,
         bg_points: list[tuple[float, float]] | None = None,
         boxes: list[tuple[float, float, float, float]] | None = None,
         mask_threshold: float = 0.0,
         best_only: bool = True,
-    ) -> tuple[np.ndarray, list[float]]:
+    ) -> tuple[npt.NDArray[np.bool_], list[float]]:
         """Segment an ``(H, W, 3)`` ``uint8`` NumPy RGB array with pixel-space prompts."""
         arr = np.asarray(image)
         if arr.dtype != np.uint8:
@@ -229,10 +291,10 @@ class Segmenter:
 
 
 def segment(
-    raster_path: str,
+    raster_path: PathLikeStr,
     *,
     model: str = "mobile-sam",
-    weights: str | None = None,
+    weights: PathLikeStr | None = None,
     device: str = "auto",
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -242,11 +304,11 @@ def segment(
 
 
 def auto_mask(
-    raster_path: str,
-    output_path: str | None = None,
+    raster_path: PathLikeStr,
+    output_path: PathLikeStr | None = None,
     *,
     model: str = "mobile-sam",
-    weights: str | None = None,
+    weights: PathLikeStr | None = None,
     device: str = "auto",
     **kwargs: Any,
 ) -> dict[str, Any]:

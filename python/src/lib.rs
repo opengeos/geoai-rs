@@ -46,6 +46,18 @@ fn parse_crs(raw: Option<&str>) -> PyResult<Option<SpatialRef>> {
         .transpose()
 }
 
+fn resolve_output_crs(out: &geoai::PipelineOutput, dst_crs: Option<&SpatialRef>) -> Option<String> {
+    if let Some(epsg) = out.layer.crs_epsg() {
+        return Some(format!("EPSG:{epsg}"));
+    }
+    // Features are reprojected only when both source and target CRSs are known
+    // (see crates/geoai/src/vectorize.rs), so dst_crs labels the output only then.
+    match dst_crs.filter(|d| !d.is_unknown() && !out.raster_crs.is_unknown()) {
+        Some(dst) => dst.authority_code(),
+        None => out.raster_crs.authority_code(),
+    }
+}
+
 /// Lists available SAM presets and their local Hugging Face cache status as a JSON string.
 #[pyfunction]
 fn list_models_json() -> PyResult<String> {
@@ -372,6 +384,7 @@ impl PySegmenter {
                 out.write_output(path).map_err(|e| (false, e.to_string()))?;
             }
 
+            let output_crs = resolve_output_crs(&out, req.vectorize.dst_crs.as_ref());
             let mut resp = serde_json::json!({
                 "feature_count": out.layer.features.len(),
                 "tile_count": out.tile_count,
@@ -379,6 +392,7 @@ impl PySegmenter {
                 "cache_misses": cached.cache_misses,
                 "cached_tiles": cached_tiles,
                 "output_path": output_path,
+                "crs": output_crs,
             });
             if emit_geojson {
                 let gj = out
@@ -480,10 +494,12 @@ impl PySegmenter {
                 out.write_output(path).map_err(|e| e.to_string())?;
             }
 
+            let output_crs = resolve_output_crs(&out, req.vectorize.dst_crs.as_ref());
             let mut resp = serde_json::json!({
                 "feature_count": out.layer.features.len(),
                 "tile_count": out.tile_count,
                 "output_path": output_path,
+                "crs": output_crs,
                 "raster": out.raster_info,
             });
             if emit_geojson {

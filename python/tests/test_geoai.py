@@ -52,14 +52,113 @@ def test_version_and_list_models() -> None:
     assert "sam-vit-b" in names
 
 
-def test_inspect_raster(tmp_path: Path) -> None:
+def test_inspect_raster_accepts_pathlib_path(tmp_path: Path) -> None:
     tif = tmp_path / "sample.tif"
     _write_minimal_geotiff(tif, width=32, height=24)
-    info = geoai_rs.inspect_raster(str(tif), tile_size=16, overlap=4)
+    info = geoai_rs.inspect_raster(tif, tile_size=16, overlap=4)
     assert info["raster"]["width"] == 32
     assert info["raster"]["height"] == 24
     assert info["raster"]["bands"] == 3
     assert info["tile_plan"]["tile_count"] >= 4
+
+
+def test_typing_markers_present() -> None:
+    pkg_dir = Path(geoai_rs.__file__).resolve().parent
+    assert (pkg_dir / "py.typed").is_file()
+    assert (pkg_dir / "_geoai.pyi").is_file()
+
+
+def test_to_geodataframe_handles_feature_collection_and_result_dict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    captured: dict[str, object] = {}
+
+    class _FakeGeoDataFrame:
+        def __init__(self, *, geometry: list[object], crs: str | None = None) -> None:
+            captured["empty_geometry"] = geometry
+            captured["crs"] = crs
+            self.count = len(geometry)
+            self.crs = crs
+
+        @classmethod
+        def from_features(cls, features: list[object], crs: str | None = None) -> dict[str, object]:
+            captured["features"] = features
+            captured["crs"] = crs
+            return {"count": len(features), "crs": crs}
+
+    fake_gpd = types.SimpleNamespace(GeoDataFrame=_FakeGeoDataFrame)
+    monkeypatch.setitem(sys.modules, "geopandas", fake_gpd)
+
+    fc = {
+        "type": "FeatureCollection",
+        "crs": {"type": "name", "properties": {"name": "EPSG:32610"}},
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+                },
+                "properties": {"score": 0.95},
+            }
+        ],
+    }
+    # Native result dict with top-level `crs` emitted by segment() / auto_mask().
+    res = geoai_rs.to_geodataframe({"geojson": fc, "crs": "EPSG:4326"})
+    assert res == {"count": 1, "crs": "EPSG:4326"}
+    assert captured["crs"] == "EPSG:4326"
+
+    # Embedded GeoJSON named CRS is preserved when top-level `crs` is absent.
+    res_embedded = geoai_rs.to_geodataframe({"geojson": fc, "crs": None})
+    assert res_embedded == {"count": 1, "crs": "EPSG:32610"}
+    res_fc_embedded = geoai_rs.to_geodataframe(fc)
+    assert res_fc_embedded == {"count": 1, "crs": "EPSG:32610"}
+
+    # Explicit `crs=` overrides both top-level and embedded CRS.
+    res_fc = geoai_rs.to_geodataframe(fc, crs="EPSG:3857")
+    assert res_fc == {"count": 1, "crs": "EPSG:3857"}
+
+    # Empty FeatureCollection constructs GeoDataFrame(geometry=[], crs=...) cleanly.
+    empty_fc = {"type": "FeatureCollection", "features": []}
+    empty_gdf = geoai_rs.to_geodataframe(empty_fc, crs="EPSG:4326")
+    assert empty_gdf.count == 0
+    assert empty_gdf.crs == "EPSG:4326"
+    assert captured["empty_geometry"] == []
+
+    with pytest.raises(ValueError, match="FeatureCollection"):
+        geoai_rs.to_geodataframe({"feature_count": 1})
+
+
+def test_to_geodataframe_real_geopandas() -> None:
+    gpd = pytest.importorskip("geopandas")
+    empty_fc = {"type": "FeatureCollection", "features": []}
+    empty_gdf = geoai_rs.to_geodataframe(empty_fc, crs="EPSG:4326")
+    assert isinstance(empty_gdf, gpd.GeoDataFrame)
+    assert len(empty_gdf) == 0
+    assert empty_gdf.crs is not None
+    assert empty_gdf.crs.to_string() == "EPSG:4326"
+
+    fc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+                },
+                "properties": {"score": 0.95},
+            }
+        ],
+    }
+    gdf = geoai_rs.to_geodataframe({"geojson": fc, "crs": "EPSG:4326"})
+    assert isinstance(gdf, gpd.GeoDataFrame)
+    assert len(gdf) == 1
+    assert gdf.crs.to_string() == "EPSG:4326"
+    assert gdf["score"].iloc[0] == pytest.approx(0.95)
 
 
 def test_invalid_model_name_raises_value_error() -> None:

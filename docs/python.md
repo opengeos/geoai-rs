@@ -71,4 +71,13 @@ result = seg.auto_mask(
 print(result["feature_count"], result["tile_count"])
 ```
 
-Note that `Segmenter.segment()` includes `"geojson"` in the returned dict by default (`include_geojson=None` defaults to `True`), whereas `Segmenter.auto_mask()` omits inline `"geojson"` when `output_path` is provided to avoid duplicating large multi-tile outputs in memory (pass `include_geojson=True` to include it).
+Note that `Segmenter.segment()` includes `"geojson"` in the returned dict by default (`include_geojson=None` defaults to `True`), whereas `Segmenter.auto_mask()` omits inline `"geojson"` when `output_path` is provided to avoid duplicating large multi-tile outputs in memory (pass `include_geojson=True` to include it). All path arguments accept both `str` and `os.PathLike` (such as `pathlib.Path`), and the wheel bundles PEP 561 type stubs (`py.typed` and `_geoai.pyi`).
+
+## Converting Results to GeoPandas
+
+Convert any `segment()` / `auto_mask()` result dictionary containing `"geojson"` (or a raw GeoJSON `FeatureCollection`) into a `geopandas.GeoDataFrame` (install with `pip install "geoai-rs[geo]"`):
+
+```python
+gdf = geoai_rs.to_geodataframe(r2)
+print(gdf.head())
+```
