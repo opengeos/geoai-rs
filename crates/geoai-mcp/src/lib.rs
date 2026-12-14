@@ -803,5 +803,30 @@ mod tests {
             serde_json::from_str(&server.handle_line(&req_ok.to_string()).unwrap()).unwrap();
         assert_eq!(resp_ok["result"]["isError"], false);
         assert!(inside.exists());
+
+        #[cfg(unix)]
+        {
+            let outside_target = dir.path().join("symlink_target.geojson");
+            std::fs::write(&outside_target, "{}").unwrap();
+            let link = allowed.join("link.geojson");
+            std::os::unix::fs::symlink(&outside_target, &link).unwrap();
+            let req_link = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "segment_prompts",
+                    "arguments": {
+                        "raster_path": tif_path.to_str().unwrap(),
+                        "points": [[500_016.0, 4_200_016.0]],
+                        "output_path": link.to_str().unwrap()
+                    }
+                }
+            });
+            let resp_link: Value =
+                serde_json::from_str(&server.handle_line(&req_link.to_string()).unwrap()).unwrap();
+            assert_eq!(resp_link["result"]["isError"], true);
+            assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "{}");
+        }
     }
 }

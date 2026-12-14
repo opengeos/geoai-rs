@@ -16,6 +16,8 @@ pub struct TileCacheKey {
     pub bands: [usize; 3],
     /// Selected overview level (`None` for full resolution).
     pub overview: Option<usize>,
+    /// Requested window tile size in pixels.
+    pub tile_size: usize,
     /// Canonical string describing the pixel normalization stretch.
     pub stretch_key: String,
 }
@@ -28,6 +30,7 @@ impl TileCacheKey {
         model_key: impl Into<String>,
         bands: [usize; 3],
         overview: Option<usize>,
+        tile_size: usize,
         stretch: BandStretch,
     ) -> Self {
         let raster_path = raster_path.into();
@@ -38,6 +41,7 @@ impl TileCacheKey {
             model_key: model_key.into(),
             bands,
             overview,
+            tile_size,
             stretch_key: canonical_stretch_key(stretch),
         }
     }
@@ -271,9 +275,30 @@ mod tests {
     #[test]
     fn lru_eviction_and_promotion() {
         let mut cache = TileEmbeddingCache::new(2);
-        let k1 = TileCacheKey::new("a.tif", "m", [1, 2, 3], None, BandStretch::PassThroughU8);
-        let k2 = TileCacheKey::new("b.tif", "m", [1, 2, 3], None, BandStretch::PassThroughU8);
-        let k3 = TileCacheKey::new("c.tif", "m", [1, 2, 3], None, BandStretch::PassThroughU8);
+        let k1 = TileCacheKey::new(
+            "a.tif",
+            "m",
+            [1, 2, 3],
+            None,
+            1024,
+            BandStretch::PassThroughU8,
+        );
+        let k2 = TileCacheKey::new(
+            "b.tif",
+            "m",
+            [1, 2, 3],
+            None,
+            1024,
+            BandStretch::PassThroughU8,
+        );
+        let k3 = TileCacheKey::new(
+            "c.tif",
+            "m",
+            [1, 2, 3],
+            None,
+            1024,
+            BandStretch::PassThroughU8,
+        );
 
         cache.insert(
             k1.clone(),

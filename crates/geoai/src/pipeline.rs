@@ -249,11 +249,16 @@ fn prompt_level_pixels(prompts: &[Prompt], level_gt: &GeoTransform) -> Result<Ve
 }
 
 /// Runs prompted segmentation on a georeferenced raster, reusing cached tile
-/// embeddings from `cache` whenever an already-encoded tile covers the prompt
-/// cluster.
+/// embeddings from `cache` whenever an already-encoded tile with matching read
+/// settings and `tile_size` covers the prompt cluster.
 ///
 /// Interactive workflows (MCP sessions, GUI tools, iterative prompt refinement)
 /// avoid re-running the image encoder on follow-up prompts inside the same tile.
+/// Note that for window-independent stretches (`PassThroughU8`, `FixedRange`,
+/// `FixedPerBand`), reusing an already-encoded containing crop preserves the
+/// original tile framing for speed and can differ slightly from re-centering a
+/// fresh window on the updated prompts. Window-dependent stretches (`MinMax`,
+/// `Percentile`) only reuse an exact matching window.
 ///
 /// # Errors
 ///
@@ -293,6 +298,7 @@ pub fn segment_raster_cached<S: Segmenter>(
         model_key,
         resolved_bands,
         read_cfg.overview,
+        req.tile_size,
         resolved_stretch,
     );
 

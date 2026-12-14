@@ -673,6 +673,22 @@ fn validate_output_path(path: &str, allowed_dir: Option<&Path>) -> std::result::
             canonical_base.display()
         ));
     }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "output_path `{path}` cannot target a symbolic link when output_dir is set"
+            ));
+        }
+        let canonical_target = target
+            .canonicalize()
+            .map_err(|e| format!("failed to resolve output_path `{path}`: {e}"))?;
+        if !canonical_target.starts_with(&canonical_base) {
+            return Err(format!(
+                "output_path `{path}` resolves outside the configured output directory `{}`",
+                canonical_base.display()
+            ));
+        }
+    }
     Ok(())
 }
 
