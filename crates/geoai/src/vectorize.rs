@@ -1,6 +1,6 @@
 use geo::{
-    Area, BooleanOps, BoundingRect, Contains, Coord as GeoCoord, LineString, Point, Polygon,
-    Simplify,
+    Area, BooleanOps, BoundingRect, Contains, Coord as GeoCoord, InteriorPoint, LineString, Point,
+    Polygon, Simplify,
 };
 use geoai_core::{GeoTransform, Mask, PixelBox};
 use terrio::crs::SpatialRef;
@@ -176,12 +176,15 @@ pub(crate) fn extract_mask_polygons(
         ds = sieve(&ds, &sieve_opts)?;
         // Restore the exact tile affine (terrio::ops::sieve outputs a north-up grid).
         ds.set_geo_transform(transform.0);
-        let sieved_data: Vec<bool> = ds
-            .raster
-            .band_to_vec_f64(0)
-            .into_iter()
-            .map(|v| v != 0.0)
-            .collect();
+        let sieved_data: Vec<bool> = match &ds.raster.data {
+            RasterData::U8(v) => v.iter().map(|&b| b != 0).collect(),
+            _ => ds
+                .raster
+                .band_to_vec_f64(0)
+                .into_iter()
+                .map(|v| v != 0.0)
+                .collect(),
+        };
         let sieved_mask = Mask::new(mask.width(), mask.height(), sieved_data, mask.score())?;
         (sieved_mask, *transform, ds)
     } else {
@@ -218,6 +221,15 @@ pub(crate) fn extract_mask_polygons(
     }
     let multi_component = raw_polys.len() > 1;
 
+    // When a mask splits into multiple disconnected components, label connected
+    // components once in O(pixels) so each polygon crops only its own component
+    // without running O(pixels * vertices) point-in-polygon tests.
+    let comp_labels = if multi_component {
+        Some(label_connected_components(&work_mask, opts.eight_connected))
+    } else {
+        None
+    };
+
     let mut out = Vec::new();
     for raw_poly in raw_polys {
         let mut poly = raw_poly.clone();
@@ -242,16 +254,16 @@ pub(crate) fn extract_mask_polygons(
         };
         // Crop mask to this polygon's own connected component so overlapping bboxes
         // from sibling components never overwrite each other in `write_masks_raster`.
-        let cropped_mask = if !multi_component {
-            full_cropped.clone()
-        } else {
+        let cropped_mask = if let Some(ref labels) = comp_labels {
             raw_poly
                 .bounding_rect()
                 .and_then(|rect| {
                     polygon_pixel_box(rect, &work_gt, work_mask.width(), work_mask.height())
                 })
-                .map(|b| cropped_mask_for_component(&work_mask, &work_gt, b, &raw_poly))
+                .map(|b| cropped_mask_for_component(&work_mask, labels, &work_gt, b, &raw_poly))
                 .unwrap_or_else(|| full_cropped.clone())
+        } else {
+            full_cropped.clone()
         };
         out.push(ScoredPolygon {
             polygon: poly,
@@ -265,21 +277,97 @@ pub(crate) fn extract_mask_polygons(
     Ok(out)
 }
 
+fn label_connected_components(mask: &Mask, eight_connected: bool) -> Vec<u32> {
+    let w = mask.width();
+    let h = mask.height();
+    let mut labels = vec![0u32; w * h];
+    let mut next_label = 0u32;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let dirs_4: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    let dirs_8: [(isize, isize); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    let dirs: &[(isize, isize)] = if eight_connected { &dirs_8 } else { &dirs_4 };
+
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c;
+            if !mask.data()[idx] || labels[idx] != 0 {
+                continue;
+            }
+            next_label += 1;
+            labels[idx] = next_label;
+            stack.push((c, r));
+            while let Some((cc, cr)) = stack.pop() {
+                for &(dc, dr) in dirs {
+                    let nc = cc as isize + dc;
+                    let nr = cr as isize + dr;
+                    if nc < 0 || nr < 0 || nc >= w as isize || nr >= h as isize {
+                        continue;
+                    }
+                    let (nu, nru) = (nc as usize, nr as usize);
+                    let nidx = nru * w + nu;
+                    if mask.data()[nidx] && labels[nidx] == 0 {
+                        labels[nidx] = next_label;
+                        stack.push((nu, nru));
+                    }
+                }
+            }
+        }
+    }
+    labels
+}
+
 fn cropped_mask_for_component(
     mask: &Mask,
+    labels: &[u32],
     gt: &GeoTransform,
     bbox: PixelBox,
     component_poly: &Polygon<f64>,
 ) -> CroppedMask {
+    let w = mask.width();
+    // Locate this polygon's component label via a single interior point check, falling
+    // back to scanning the first pixel inside `component_poly` if needed.
+    let target_label = component_poly
+        .interior_point()
+        .and_then(|pt| gt.map_to_pixel(pt.x(), pt.y()).ok())
+        .and_then(|(c, r)| {
+            if c >= 0.0 && r >= 0.0 && (c as usize) < w && (r as usize) < mask.height() {
+                let lbl = labels[r as usize * w + c as usize];
+                (lbl != 0).then_some(lbl)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            for r in bbox.row_min..bbox.row_max.min(mask.height()) {
+                for c in bbox.col_min..bbox.col_max.min(w) {
+                    let lbl = labels[r * w + c];
+                    if lbl != 0 {
+                        let (mx, my) = gt.pixel_to_map(c as f64 + 0.5, r as f64 + 0.5);
+                        if component_poly.contains(&Point::new(mx, my)) {
+                            return Some(lbl);
+                        }
+                    }
+                }
+            }
+            None
+        });
+
     let mut cropped = CroppedMask::from_mask_box(mask, gt, bbox);
-    for r in 0..cropped.height {
-        for c in 0..cropped.width {
-            let idx = r * cropped.width + c;
-            if cropped.data[idx] {
-                let (mx, my) = cropped
-                    .transform
-                    .pixel_to_map(c as f64 + 0.5, r as f64 + 0.5);
-                if !component_poly.contains(&Point::new(mx, my)) {
+    if let Some(lbl) = target_label {
+        for r in 0..cropped.height {
+            let src_row = (bbox.row_min + r) * w;
+            for c in 0..cropped.width {
+                let idx = r * cropped.width + c;
+                if cropped.data[idx] && labels[src_row + bbox.col_min + c] != lbl {
                     cropped.data[idx] = false;
                 }
             }
@@ -487,6 +575,7 @@ pub fn detections_to_layer_and_masks(
     layer.add_field(FieldDef::new("class_id", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("label", FieldType::Text));
     layer.add_field(FieldDef::new("score", FieldType::Float).not_null());
+    layer.add_field(FieldDef::new("stability_score", FieldType::Float));
     layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
 
@@ -505,6 +594,10 @@ pub fn detections_to_layer_and_masks(
                 FieldValue::Integer(*class_id as i64),
                 FieldValue::Text(label.clone()),
                 FieldValue::Float(f64::from(sp.score)),
+                match sp.stability_score {
+                    Some(s) => FieldValue::Float(f64::from(s)),
+                    None => FieldValue::Null,
+                },
                 FieldValue::Integer(sp.area_px as i64),
                 FieldValue::Float(area_map),
             ];

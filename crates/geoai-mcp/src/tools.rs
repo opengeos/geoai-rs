@@ -121,6 +121,7 @@ pub struct CandleModelProvider {
     cached_dinov2: Option<(String, geoai_candle::CandleDinoV2)>,
     cached_segformer: Option<(String, geoai_candle::CandleSegFormer)>,
     cached_classifier: Option<(String, CachedClassifier)>,
+    resolved_devices: HashMap<String, String>,
 }
 
 #[cfg(feature = "candle")]
@@ -136,6 +137,7 @@ impl CandleModelProvider {
             cached_dinov2: None,
             cached_segformer: None,
             cached_classifier: None,
+            resolved_devices: HashMap::new(),
         }
     }
 
@@ -144,6 +146,19 @@ impl CandleModelProvider {
     pub fn with_max_loaded_models(mut self, max_loaded_models: usize) -> Self {
         self.max_loaded_models = max_loaded_models.max(1);
         self
+    }
+
+    fn canonical_device_key(&mut self, dev_pref: geoai_candle::DevicePreference) -> String {
+        let pref_key = format!("{dev_pref:?}");
+        if let Some(cached) = self.resolved_devices.get(&pref_key) {
+            return cached.clone();
+        }
+        let resolved = match geoai_candle::resolve_device(dev_pref) {
+            Ok(dev) => format!("{dev:?}"),
+            Err(_) => pref_key.clone(),
+        };
+        self.resolved_devices.insert(pref_key, resolved.clone());
+        resolved
     }
 }
 
@@ -169,14 +184,6 @@ fn file_fingerprint(path: Option<&Path>) -> String {
             format!("{}:{fp:?}", p.display())
         }
         None => "hub".into(),
-    }
-}
-
-#[cfg(feature = "candle")]
-fn canonical_device_key(dev_pref: geoai_candle::DevicePreference) -> String {
-    match geoai_candle::resolve_device(dev_pref) {
-        Ok(dev) => format!("{dev:?}"),
-        Err(_) => format!("{dev_pref:?}"),
     }
 }
 
@@ -233,7 +240,7 @@ impl ModelProvider for CandleModelProvider {
         let dev_pref: geoai_candle::DevicePreference =
             dev_str.parse().map_err(|e| format!("{e}"))?;
         let weights_key = file_fingerprint(weights);
-        let dev_key = canonical_device_key(dev_pref);
+        let dev_key = self.canonical_device_key(dev_pref);
         let key = format!("{}|{}|{}", sam_model.slug(), weights_key, dev_key);
 
         if self.loaded.contains_key(&key) {
@@ -287,7 +294,7 @@ impl ModelProvider for CandleModelProvider {
             "{}|{}|{}",
             dino_model.slug(),
             file_fingerprint(weights),
-            canonical_device_key(dev_pref)
+            self.canonical_device_key(dev_pref)
         );
         if self.cached_dinov2.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
             let embedder = match weights {
@@ -354,7 +361,7 @@ impl ModelProvider for CandleModelProvider {
             "{resolved_repo}|{resolved_preset}|{}|{}|{num_classes}|{}",
             file_fingerprint(weights),
             file_fingerprint(config),
-            canonical_device_key(dev_pref)
+            self.canonical_device_key(dev_pref)
         );
         if self.cached_segformer.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
             let segmenter = if let Some(weights_path) = weights {
@@ -405,7 +412,7 @@ impl ModelProvider for CandleModelProvider {
             parsed.slug(),
             file_fingerprint(weights),
             file_fingerprint(tokenizer),
-            canonical_device_key(dev_pref)
+            self.canonical_device_key(dev_pref)
         );
         if self.cached_classifier.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
             let clf = match parsed {

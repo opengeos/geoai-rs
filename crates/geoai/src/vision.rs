@@ -602,18 +602,26 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
             mask: None,
         };
         let raw_layer = polygonize(&ds, &poly_opts)?;
-        let dn_idx = raw_layer.schema.field_index("DN").unwrap_or(0);
+        let dn_idx = raw_layer.schema.field_index("DN").ok_or_else(|| {
+            GeoAiError::InvalidInput("polygonize output is missing expected `DN` field".into())
+        })?;
         let px_area = gt.pixel_area();
         let mut fid = 0u64;
 
         for feat in raw_layer.features {
-            let Some(FieldValue::Integer(dn)) = feat.attributes.get(dn_idx) else {
-                continue;
+            let dn = match feat.attributes.get(dn_idx) {
+                Some(FieldValue::Integer(v)) => *v,
+                Some(FieldValue::Float(v)) if v.is_finite() => v.round() as i64,
+                other => {
+                    return Err(GeoAiError::InvalidInput(format!(
+                        "unexpected polygonize `DN` attribute value: {other:?}"
+                    )));
+                }
             };
-            if *dn < 0 || *dn >= i64::from(u16::MAX) {
+            if dn < 0 || dn >= i64::from(u16::MAX) {
                 continue;
             }
-            let cid = *dn as u16;
+            let cid = dn as u16;
             if req.background_class == Some(cid) {
                 continue;
             }
