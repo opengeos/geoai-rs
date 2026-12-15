@@ -155,10 +155,20 @@ impl Segmenter for OrtSam {
         let resized_w = ((orig_w as f32 * scale).round() as usize).clamp(1, input_size);
         let resized_h = ((orig_h as f32 * scale).round() as usize).clamp(1, input_size);
 
+        let hw_pad = input_size
+            .checked_mul(input_size)
+            .ok_or_else(|| OrtError::InvalidConfig("SAM input_size dimensions overflow".into()))?;
+        let total_padded = 3usize
+            .checked_mul(hw_pad)
+            .filter(|&n| n <= 64 * 1024 * 1024)
+            .ok_or_else(|| {
+                OrtError::InvalidConfig(format!(
+                    "SAM input tensor (3x{input_size}x{input_size}) exceeds maximum element limit"
+                ))
+            })?;
         let resized = resize_rgb_to_chw_f32(tile.rgb(), orig_w, orig_h, resized_w, resized_h, 3);
-        let hw_pad = input_size * input_size;
         let hw_res = resized_w * resized_h;
-        let mut padded = vec![0.0f32; 3 * hw_pad];
+        let mut padded = vec![0.0f32; total_padded];
         let rescale = if self.config.rescale_to_unit {
             1.0 / 255.0
         } else {
@@ -201,7 +211,13 @@ impl Segmenter for OrtSam {
                 OrtError::InvalidOutput(format!("missing SAM encoder output `{name}`"))
             })?;
             let (shape, data) = val.try_extract_tensor::<f32>().map_err(OrtError::from)?;
-            let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+            if shape.iter().any(|&d| d < 0) {
+                return Err(OrtError::InvalidOutput(format!(
+                    "SAM encoder output `{name}` has negative dimension in shape {shape:?}"
+                ))
+                .into());
+            }
+            let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
             extracted.push((name.clone(), dims, data.to_vec()));
         }
         if extracted.is_empty() {
@@ -290,6 +306,12 @@ impl OrtSam {
                     row,
                     foreground,
                 } => {
+                    if !col.is_finite() || !row.is_finite() {
+                        return Err(OrtError::InvalidConfig(
+                            "point prompt coordinates must be finite".into(),
+                        )
+                        .into());
+                    }
                     coords.push(col as f32 * sx);
                     coords.push(row as f32 * sy);
                     labels.push(if foreground { 1.0 } else { 0.0 });
@@ -300,12 +322,24 @@ impl OrtSam {
                     col_max,
                     row_max,
                 } => {
+                    if !col_min.is_finite()
+                        || !row_min.is_finite()
+                        || !col_max.is_finite()
+                        || !row_max.is_finite()
+                    {
+                        return Err(OrtError::InvalidConfig(
+                            "box prompt coordinates must be finite".into(),
+                        )
+                        .into());
+                    }
                     has_box = true;
-                    coords.push(col_min as f32 * sx);
-                    coords.push(row_min as f32 * sy);
+                    let (x0, x1) = (col_min.min(col_max), col_min.max(col_max));
+                    let (y0, y1) = (row_min.min(row_max), row_min.max(row_max));
+                    coords.push(x0 as f32 * sx);
+                    coords.push(y0 as f32 * sy);
                     labels.push(2.0);
-                    coords.push(col_max as f32 * sx);
-                    coords.push(row_max as f32 * sy);
+                    coords.push(x1 as f32 * sx);
+                    coords.push(y1 as f32 * sy);
                     labels.push(3.0);
                 }
             }
@@ -350,8 +384,12 @@ impl OrtSam {
                     .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("mask_input") && !name.contains("has_") {
-                let t = Tensor::from_array(([1usize, 1, 256, 256], vec![0.0f32; 256 * 256]))
-                    .map_err(OrtError::from)?;
+                let mask_side = (self.config.input_size / 4).max(1);
+                let t = Tensor::from_array((
+                    [1usize, 1, mask_side, mask_side],
+                    vec![0.0f32; mask_side * mask_side],
+                ))
+                .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("has_mask_input") {
                 let t = Tensor::from_array(([1usize], vec![0.0f32])).map_err(OrtError::from)?;
@@ -435,8 +473,33 @@ impl OrtSam {
             vec![1.0; num_masks]
         };
 
-        let mut masks = Vec::with_capacity(num_masks);
-        for (m, &score) in scores.iter().enumerate() {
+        let selected_indices: Vec<usize> = if !options.multimask_output && scores.len() > 1 {
+            let best_idx = scores
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(idx, _)| idx);
+            vec![best_idx]
+        } else {
+            (0..scores.len()).collect()
+        };
+
+        let (valid_w, valid_h) = if mw == embeddings.orig_width && mh == embeddings.orig_height {
+            (mw, mh)
+        } else {
+            (
+                ((mw as f64 * embeddings.resized_width as f64 / self.config.input_size as f64)
+                    .round() as usize)
+                    .clamp(1, mw),
+                ((mh as f64 * embeddings.resized_height as f64 / self.config.input_size as f64)
+                    .round() as usize)
+                    .clamp(1, mh),
+            )
+        };
+
+        let mut masks = Vec::with_capacity(selected_indices.len());
+        for m in selected_indices {
+            let score = scores[m];
             let plane = &m_data[m * mh * mw..(m + 1) * mh * mw];
             let upsampled = unpad_and_resize_mask(
                 plane,
@@ -449,8 +512,11 @@ impl OrtSam {
                 embeddings.orig_height,
                 options.mask_threshold,
             );
-            let stability = compute_stability_score(
+            let stability = compute_stability_score_rect(
                 plane,
+                mw,
+                valid_w,
+                valid_h,
                 options.mask_threshold,
                 options.stability_score_offset,
             );
@@ -509,16 +575,31 @@ fn unpad_and_resize_mask(
     out
 }
 
-fn compute_stability_score(logits: &[f32], threshold: f32, offset: f32) -> f32 {
+fn compute_stability_score_rect(
+    logits: &[f32],
+    stride: usize,
+    valid_w: usize,
+    valid_h: usize,
+    threshold: f32,
+    offset: f32,
+) -> f32 {
+    let offset = offset.abs();
     let high = threshold + offset;
     let low = threshold - offset;
     let mut inter = 0usize;
     let mut union = 0usize;
-    for &v in logits {
-        if v > low {
-            union += 1;
-            if v > high {
-                inter += 1;
+    for r in 0..valid_h {
+        let row_start = r * stride;
+        let row_end = (row_start + valid_w).min(logits.len());
+        if row_start >= row_end {
+            break;
+        }
+        for &v in &logits[row_start..row_end] {
+            if v > low {
+                union += 1;
+                if v > high {
+                    inter += 1;
+                }
             }
         }
     }
@@ -544,5 +625,17 @@ mod tests {
         assert_eq!(mask.len(), 16 * 8);
         assert!(mask[0]);
         assert!(!mask[16 * 7 + 15]);
+    }
+
+    #[test]
+    fn stability_score_rect_ignores_padded_rows() {
+        let mut grid = vec![0.0f32; 16];
+        for v in &mut grid[0..4] {
+            *v = 5.0;
+        }
+        for v in &mut grid[4..8] {
+            *v = -5.0;
+        }
+        assert!((compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0) - 1.0).abs() < 1e-6);
     }
 }

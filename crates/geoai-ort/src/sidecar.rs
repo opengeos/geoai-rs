@@ -319,6 +319,21 @@ impl GeoAiOnnxMetadata {
             // Nested `normalization` blocks exported by Python `geoai` default to raw pixel scale
             // (`1.0`) when `scale`/`rescale_factor` is omitted.
             let rescale = norm.scale.or(norm.rescale_factor).unwrap_or(1.0);
+            if !rescale.is_finite() {
+                return Err(OrtError::InvalidConfig(format!(
+                    "normalization rescale factor must be finite, got {rescale}"
+                )));
+            }
+            if let Some(nd) = norm.nodata
+                && !nd.is_finite()
+            {
+                return Err(OrtError::InvalidConfig(format!(
+                    "normalization nodata must be finite, got {nd}"
+                )));
+            }
+            let nodata_mask: Option<Vec<bool>> = norm
+                .nodata
+                .map(|nd| chw.iter().map(|&v| is_nodata(v, Some(nd))).collect());
             let method = norm
                 .method
                 .as_deref()
@@ -333,11 +348,11 @@ impl GeoAiOnnxMetadata {
                         norm.resolved_mins(),
                         norm.resolved_maxs(),
                         norm.nodata,
-                    );
+                    )?;
                 }
                 "percentile" => match (&norm.p_low, &norm.p_high) {
                     (Some(ScalarOrVec::PerChannel(lo)), Some(ScalarOrVec::PerChannel(hi))) => {
-                        apply_minmax(&mut chw, channels, hw, Some(lo), Some(hi), norm.nodata);
+                        apply_minmax(&mut chw, channels, hw, Some(lo), Some(hi), norm.nodata)?;
                     }
                     (lo_opt, hi_opt) => {
                         let p_low = match lo_opt {
@@ -358,9 +373,14 @@ impl GeoAiOnnxMetadata {
                                 ));
                             }
                         };
-                        if !(p_low.is_finite() && p_high.is_finite() && p_low < p_high) {
+                        if !(p_low.is_finite()
+                            && p_high.is_finite()
+                            && (0.0..=100.0).contains(&p_low)
+                            && (0.0..=100.0).contains(&p_high)
+                            && p_low < p_high)
+                        {
                             return Err(OrtError::InvalidConfig(format!(
-                                "invalid percentile bounds p_low={p_low}, p_high={p_high}"
+                                "invalid percentile bounds p_low={p_low}, p_high={p_high} (must satisfy 0 <= p_low < p_high <= 100)"
                             )));
                         }
                         apply_percentile(&mut chw, channels, hw, p_low, p_high, norm.nodata);
@@ -380,7 +400,7 @@ impl GeoAiOnnxMetadata {
                         norm.resolved_mins(),
                         norm.resolved_maxs(),
                         norm.nodata,
-                    );
+                    )?;
                     apply_zscore(&mut chw, channels, hw, mean, std, 1.0)?;
                 }
                 "zscore" | "welford" => {
@@ -405,6 +425,13 @@ impl GeoAiOnnxMetadata {
                     return Err(OrtError::InvalidConfig(format!(
                         "unsupported normalization method `{other}` in .onnx.json sidecar"
                     )));
+                }
+            }
+            if let Some(mask) = nodata_mask {
+                for (v, is_nd) in chw.iter_mut().zip(mask) {
+                    if is_nd {
+                        *v = 0.0;
+                    }
                 }
             }
         } else {
@@ -503,7 +530,12 @@ fn apply_zscore(
     }
     for ch in 0..channels {
         let m = mean[ch];
-        let s = std[ch].max(1e-6);
+        let s = std[ch];
+        if !m.is_finite() || !s.is_finite() || s <= 0.0 {
+            return Err(OrtError::InvalidConfig(format!(
+                "z-score normalization requires finite mean and positive finite std for channel {ch} (got mean={m}, std={s})"
+            )));
+        }
         let plane = &mut chw[ch * hw..(ch + 1) * hw];
         for v in plane {
             *v = (*v * rescale - m) / s;
@@ -519,28 +551,67 @@ fn apply_minmax(
     mins: Option<&[f32]>,
     maxs: Option<&[f32]>,
     nodata: Option<f32>,
-) {
+) -> Result<()> {
+    if let Some(m) = mins
+        && m.len() < channels
+    {
+        return Err(OrtError::InvalidConfig(format!(
+            "minmax normalization mins has {} values, expected at least {channels}",
+            m.len()
+        )));
+    }
+    if let Some(m) = maxs
+        && m.len() < channels
+    {
+        return Err(OrtError::InvalidConfig(format!(
+            "minmax normalization maxs has {} values, expected at least {channels}",
+            m.len()
+        )));
+    }
     for ch in 0..channels {
         let plane = &mut chw[ch * hw..(ch + 1) * hw];
-        let lo = mins.and_then(|v| v.get(ch)).copied().unwrap_or_else(|| {
-            plane
+        let lo = match mins {
+            Some(v) => {
+                let x = v[ch];
+                if !x.is_finite() {
+                    return Err(OrtError::InvalidConfig(format!(
+                        "minmax normalization mins[{ch}] must be finite, got {x}"
+                    )));
+                }
+                x
+            }
+            None => plane
                 .iter()
                 .copied()
                 .filter(|&v| !is_nodata(v, nodata))
-                .fold(f32::INFINITY, f32::min)
-        });
-        let hi = maxs.and_then(|v| v.get(ch)).copied().unwrap_or_else(|| {
-            plane
+                .fold(f32::INFINITY, f32::min),
+        };
+        let hi = match maxs {
+            Some(v) => {
+                let x = v[ch];
+                if !x.is_finite() {
+                    return Err(OrtError::InvalidConfig(format!(
+                        "minmax normalization maxs[{ch}] must be finite, got {x}"
+                    )));
+                }
+                x
+            }
+            None => plane
                 .iter()
                 .copied()
                 .filter(|&v| !is_nodata(v, nodata))
-                .fold(f32::NEG_INFINITY, f32::max)
-        });
+                .fold(f32::NEG_INFINITY, f32::max),
+        };
         if !lo.is_finite() || !hi.is_finite() {
             for v in plane {
                 *v = 0.0;
             }
             continue;
+        }
+        if lo > hi {
+            return Err(OrtError::InvalidConfig(format!(
+                "minmax normalization bounds inverted for channel {ch}: min={lo} > max={hi}"
+            )));
         }
         let span = (hi - lo).max(1e-6);
         for v in plane {
@@ -551,6 +622,7 @@ fn apply_minmax(
             }
         }
     }
+    Ok(())
 }
 
 fn apply_percentile(
@@ -574,15 +646,13 @@ fn apply_percentile(
             }
             continue;
         }
-        valid.sort_by(f32::total_cmp);
-        let lo_idx = (((p_low.clamp(0.0, 100.0) / 100.0) * (valid.len() - 1) as f32).round()
-            as usize)
-            .min(valid.len() - 1);
-        let hi_idx = (((p_high.clamp(0.0, 100.0) / 100.0) * (valid.len() - 1) as f32).round()
-            as usize)
-            .min(valid.len() - 1);
-        let lo = valid[lo_idx];
-        let hi = valid[hi_idx];
+        let last = valid.len() - 1;
+        let lo_idx =
+            ((f64::from(p_low.clamp(0.0, 100.0)) / 100.0 * last as f64).round() as usize).min(last);
+        let hi_idx = ((f64::from(p_high.clamp(0.0, 100.0)) / 100.0 * last as f64).round() as usize)
+            .min(last);
+        let (_, &mut lo, _) = valid.select_nth_unstable_by(lo_idx, f32::total_cmp);
+        let (_, &mut hi, _) = valid.select_nth_unstable_by(hi_idx, f32::total_cmp);
         let span = (hi - lo).max(1e-6);
         for v in plane {
             if is_nodata(*v, nodata) {
@@ -709,5 +779,67 @@ mod tests {
         };
         let (mm_buf, _) = mm.preprocess_tile(&tile).unwrap();
         assert!(mm_buf.iter().all(|&v| (v - 128.0 / 255.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn preprocess_tile_zeros_nodata_across_methods_and_rejects_invalid_params() {
+        // 2x1 tile: pixel 0 is RGB(0, 0, 0) (nodata = 0.0), pixel 1 is RGB(100, 100, 100).
+        let tile = ImageTile::new(
+            2,
+            1,
+            vec![0, 0, 0, 100, 100, 100],
+            GeoTransform::north_up(0.0, 1.0, 1.0, 1.0),
+        )
+        .unwrap();
+
+        for method in ["both", "zscore", "none"] {
+            let meta = GeoAiOnnxMetadata {
+                input_height: Some(1),
+                input_width: Some(2),
+                normalization: Some(OnnxNormalization {
+                    method: Some(method.into()),
+                    mean: Some(vec![0.5, 0.5, 0.5]),
+                    std: Some(vec![0.5, 0.5, 0.5]),
+                    mins: Some(vec![0.0, 0.0, 0.0]),
+                    maxs: Some(vec![200.0, 200.0, 200.0]),
+                    nodata: Some(0.0),
+                    ..OnnxNormalization::default()
+                }),
+                ..GeoAiOnnxMetadata::default()
+            };
+            let (buf, _) = meta.preprocess_tile(&tile).unwrap();
+            // Pixel 0 in every channel must be strictly 0.0 (nodata zeroed after normalization).
+            assert_eq!(buf[0], 0.0, "method={method} ch0 nodata");
+            assert_eq!(buf[2], 0.0, "method={method} ch1 nodata");
+            assert_eq!(buf[4], 0.0, "method={method} ch2 nodata");
+        }
+
+        // Non-positive std rejected.
+        let bad_std = GeoAiOnnxMetadata {
+            input_height: Some(1),
+            input_width: Some(2),
+            normalization: Some(OnnxNormalization {
+                method: Some("zscore".into()),
+                mean: Some(vec![0.0, 0.0, 0.0]),
+                std: Some(vec![0.0, 1.0, 1.0]),
+                ..OnnxNormalization::default()
+            }),
+            ..GeoAiOnnxMetadata::default()
+        };
+        assert!(bad_std.preprocess_tile(&tile).is_err());
+
+        // Out-of-range percentile rejected.
+        let bad_pct = GeoAiOnnxMetadata {
+            input_height: Some(1),
+            input_width: Some(2),
+            normalization: Some(OnnxNormalization {
+                method: Some("percentile".into()),
+                p_low: Some(ScalarOrVec::Scalar(10.0)),
+                p_high: Some(ScalarOrVec::Scalar(150.0)),
+                ..OnnxNormalization::default()
+            }),
+            ..GeoAiOnnxMetadata::default()
+        };
+        assert!(bad_pct.preprocess_tile(&tile).is_err());
     }
 }

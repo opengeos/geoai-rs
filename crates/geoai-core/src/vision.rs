@@ -120,7 +120,7 @@ pub fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
         nb += yf * yf;
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom <= f64::EPSILON {
+    if !dot.is_finite() || !denom.is_finite() || denom <= f64::EPSILON {
         0.0
     } else {
         (dot / denom).clamp(-1.0, 1.0) as f32
@@ -391,5 +391,15 @@ mod tests {
         assert!((x1 - 500_030.0).abs() < 1e-6);
         assert!((y0 - 4_200_060.0).abs() < 1e-6);
         assert!((y1 - 4_200_080.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cosine_sim_returns_zero_on_non_finite_inputs() {
+        assert_eq!(cosine_sim(&[f32::NAN, 1.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(cosine_sim(&[f32::INFINITY, 1.0], &[1.0, 1.0]), 0.0);
+        assert_eq!(
+            cosine_sim(&[f32::MAX, f32::MAX], &[f32::MAX, f32::MAX]),
+            1.0
+        );
     }
 }

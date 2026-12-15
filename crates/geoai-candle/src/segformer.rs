@@ -170,7 +170,7 @@ impl CandleSegFormer {
         device: DevicePreference,
     ) -> Result<Self> {
         let dev = resolve_device(device)?;
-        let vb = VarBuilder::from_buffered_safetensors(bytes.to_vec(), DType::F32, &dev)?;
+        let vb = VarBuilder::from_slice_safetensors(bytes, DType::F32, &dev)?;
         Self::from_var_builder(config, num_labels, class_names, vb, dev)
     }
 
@@ -182,10 +182,11 @@ impl CandleSegFormer {
         vb: VarBuilder,
         device: Device,
     ) -> Result<Self> {
-        if num_labels == 0 {
-            return Err(CandleError::InvalidConfig(
-                "SegFormer num_labels must be at least 1".into(),
-            ));
+        if num_labels == 0 || num_labels > usize::from(u16::MAX) + 1 {
+            return Err(CandleError::InvalidConfig(format!(
+                "SegFormer num_labels ({num_labels}) must be in 1..={}",
+                usize::from(u16::MAX) + 1
+            )));
         }
         validate_segformer_config(config)?;
         let model = SemanticSegmentationModel::new(config, num_labels, vb)?;
@@ -269,11 +270,14 @@ impl SemanticSegmenter for CandleSegFormer {
 }
 
 fn validate_segformer_config(config: &SegFormerConfig) -> Result<()> {
+    const MAX_ENCODER_BLOCKS: usize = 16;
+    const MAX_BLOCK_DEPTH: usize = 256;
+
     let blocks = config.num_encoder_blocks;
-    if blocks == 0 {
-        return Err(CandleError::InvalidConfig(
-            "SegFormer num_encoder_blocks must be at least 1".into(),
-        ));
+    if blocks == 0 || blocks > MAX_ENCODER_BLOCKS {
+        return Err(CandleError::InvalidConfig(format!(
+            "SegFormer num_encoder_blocks ({blocks}) must be in 1..={MAX_ENCODER_BLOCKS}"
+        )));
     }
     let checks: [(&str, usize); 7] = [
         ("depths", config.depths.len()),
@@ -288,6 +292,31 @@ fn validate_segformer_config(config: &SegFormerConfig) -> Result<()> {
         if len < blocks {
             return Err(CandleError::InvalidConfig(format!(
                 "SegFormer config.{name} has length {len}, expected at least {blocks}"
+            )));
+        }
+    }
+    for i in 0..blocks {
+        if config.depths[i] == 0 || config.depths[i] > MAX_BLOCK_DEPTH {
+            return Err(CandleError::InvalidConfig(format!(
+                "SegFormer config.depths[{i}] ({}) must be in 1..={MAX_BLOCK_DEPTH}",
+                config.depths[i]
+            )));
+        }
+        if config.hidden_sizes[i] == 0
+            || config.num_attention_heads[i] == 0
+            || config.sr_ratios[i] == 0
+            || config.patch_sizes[i] == 0
+            || config.strides[i] == 0
+            || config.mlp_ratios[i] == 0
+        {
+            return Err(CandleError::InvalidConfig(format!(
+                "SegFormer encoder block {i} hyperparameters must all be non-zero"
+            )));
+        }
+        if !config.hidden_sizes[i].is_multiple_of(config.num_attention_heads[i]) {
+            return Err(CandleError::InvalidConfig(format!(
+                "SegFormer config.hidden_sizes[{i}] ({}) must be divisible by num_attention_heads[{i}] ({})",
+                config.hidden_sizes[i], config.num_attention_heads[i]
             )));
         }
     }
@@ -306,26 +335,54 @@ fn logits_to_semantic_map(
     num_classes: usize,
     class_names: Vec<String>,
 ) -> Result<SemanticMap> {
-    // logits: [1, C, H, W] -> softmax over dim 1 -> [C, H, W]
-    let probs = candle_nn::ops::softmax(logits, 1)?.squeeze(0)?;
-    let flat = probs.flatten_all()?.to_vec1::<f32>()?;
-    let hw = width * height;
-    let mut class_ids = vec![0u16; hw];
-    let mut confidences = vec![0.0f32; hw];
-
-    for px in 0..hw {
-        let mut best_c = 0usize;
-        let mut best_p = f32::NEG_INFINITY;
-        for c in 0..num_classes {
-            let p = flat[c * hw + px];
-            if p > best_p {
-                best_p = p;
-                best_c = c;
+    if num_classes == 1 {
+        let flat = logits
+            .squeeze(0)?
+            .squeeze(0)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut class_ids = Vec::with_capacity(flat.len());
+        let mut confidences = Vec::with_capacity(flat.len());
+        for v in flat {
+            let p = 1.0 / (1.0 + (-v).exp());
+            if v > 0.0 {
+                class_ids.push(1u16);
+                confidences.push(p.clamp(0.0, 1.0));
+            } else {
+                class_ids.push(0u16);
+                confidences.push((1.0 - p).clamp(0.0, 1.0));
             }
         }
-        class_ids[px] = best_c as u16;
-        confidences[px] = best_p.clamp(0.0, 1.0);
+        let names = if class_names.len() >= 2 {
+            class_names
+        } else {
+            let fg = class_names
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "foreground".into());
+            vec!["background".into(), fg]
+        };
+        return SemanticMap::new(width, height, 2, class_ids, confidences, names)
+            .map_err(|e| CandleError::InvalidConfig(e.to_string()));
     }
+
+    // logits: [1, C, H, W] -> softmax over dim 1 -> [C, H, W], then reduce on-device so
+    // only [H, W] class IDs and confidences are copied to CPU RAM.
+    let probs = candle_nn::ops::softmax(logits, 1)?.squeeze(0)?;
+    let argmax_u32 = probs
+        .argmax(0)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<u32>()?;
+    let max_probs = probs
+        .max(0)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+    let class_ids: Vec<u16> = argmax_u32.into_iter().map(|c| c as u16).collect();
+    let confidences: Vec<f32> = max_probs.into_iter().map(|p| p.clamp(0.0, 1.0)).collect();
 
     SemanticMap::new(
         width,
@@ -377,5 +434,74 @@ mod tests {
         assert_eq!((map.width, map.height, map.num_classes), (48, 40, 3));
         assert_eq!(map.class_ids.len(), 48 * 40);
         assert_eq!(map.class_name(1), "building");
+    }
+
+    #[test]
+    fn validate_segformer_config_rejects_zero_and_excessive_fields() {
+        let mut cfg = SegFormerModel::B0.config();
+        cfg.num_attention_heads[0] = 0;
+        assert!(validate_segformer_config(&cfg).is_err());
+
+        let mut cfg = SegFormerModel::B0.config();
+        cfg.hidden_sizes[0] = 0;
+        assert!(validate_segformer_config(&cfg).is_err());
+
+        let mut cfg = SegFormerModel::B0.config();
+        cfg.hidden_sizes[0] = 33;
+        cfg.num_attention_heads[0] = 2;
+        assert!(validate_segformer_config(&cfg).is_err());
+
+        let mut cfg = SegFormerModel::B0.config();
+        cfg.num_encoder_blocks = 100;
+        assert!(validate_segformer_config(&cfg).is_err());
+
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        assert!(
+            CandleSegFormer::from_var_builder(
+                &SegFormerModel::B0.config(),
+                usize::from(u16::MAX) + 2,
+                vec![],
+                vb,
+                Device::Cpu,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn logits_to_semantic_map_supports_binary_sigmoid_and_multiclass_argmax() {
+        // Binary (C = 1): negative -> class 0, positive -> class 1.
+        let bin_logits =
+            Tensor::from_vec(vec![-3.0f32, 3.0, 0.0, 2.0], (1, 1, 2, 2), &Device::Cpu).unwrap();
+        let bin_map =
+            logits_to_semantic_map(&bin_logits, 2, 2, 1, vec!["building".into()]).unwrap();
+        assert_eq!(bin_map.num_classes, 2);
+        assert_eq!(bin_map.class_ids, vec![0, 1, 0, 1]);
+        assert_eq!(bin_map.class_name(0), "background");
+        assert_eq!(bin_map.class_name(1), "building");
+        assert!(bin_map.confidences[0] > 0.9);
+        assert!(bin_map.confidences[1] > 0.9);
+
+        // Multi-class (C = 3): verify on-device argmax/max match expected classes.
+        let mc_logits = Tensor::from_vec(
+            vec![
+                5.0f32, 0.0, 0.0, 0.0, // class 0
+                0.0, 6.0, 0.0, 1.0, // class 1
+                0.0, 0.0, 7.0, 2.0, // class 2
+            ],
+            (1, 3, 2, 2),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let mc_map = logits_to_semantic_map(
+            &mc_logits,
+            2,
+            2,
+            3,
+            vec!["a".into(), "b".into(), "c".into()],
+        )
+        .unwrap();
+        assert_eq!(mc_map.class_ids, vec![0, 1, 2, 2]);
+        assert!(mc_map.confidences.iter().all(|&c| c > 0.5 && c <= 1.0));
     }
 }

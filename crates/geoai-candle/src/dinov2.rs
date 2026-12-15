@@ -124,7 +124,7 @@ impl CandleDinoV2 {
         device: DevicePreference,
     ) -> Result<Self> {
         let dev = resolve_device(device)?;
-        let vb = VarBuilder::from_buffered_safetensors(bytes.to_vec(), DType::F32, &dev)?;
+        let vb = VarBuilder::from_slice_safetensors(bytes, DType::F32, &dev)?;
         Self::from_var_builder(variant, vb, dev)
     }
 
@@ -234,6 +234,11 @@ pub(crate) fn preprocess_rgb_imagenet(
 ) -> Result<Tensor> {
     let h = tile.height();
     let w = tile.width();
+    if h == 0 || w == 0 || target_h == 0 || target_w == 0 {
+        return Err(CandleError::InvalidPrompt(
+            "image tile and target dimensions must be non-zero".into(),
+        ));
+    }
     let rgb = tile.rgb();
     let mut chw = vec![0.0f32; 3 * h * w];
     let hw = h * w;
@@ -315,5 +320,13 @@ mod tests {
         let (rows, cols, changes) = emb.patch_change_map(&emb).unwrap();
         assert_eq!((rows, cols), (2, 2));
         assert_eq!(changes.len(), 4);
+    }
+
+    #[test]
+    fn preprocess_rgb_imagenet_rejects_zero_size_tile() {
+        let tile =
+            ImageTile::new(0, 0, vec![], GeoTransform::north_up(0.0, 0.0, 1.0, 1.0)).unwrap();
+        let err = preprocess_rgb_imagenet(&tile, 28, 28, IMAGENET_MEAN, IMAGENET_STD, &Device::Cpu);
+        assert!(err.is_err());
     }
 }
