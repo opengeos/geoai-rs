@@ -44,6 +44,9 @@ function Install-GeoAi {
     $base = $env:GEOAI_DOWNLOAD_URL
     if (-not $base) { $base = "https://github.com/$repo/releases/download/$version" }
     $base = $base.TrimEnd("/")
+    if ($base -notmatch '^https://') {
+        throw "Refusing non-HTTPS GEOAI_DOWNLOAD_URL: $base"
+    }
     $name = "geoai-cli-$version-$target"
 
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
@@ -93,7 +96,7 @@ function Install-GeoAi {
         try {
             $userPath = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             if (-not (& $hasInstallDir $userPath)) {
-                $entries = @($userPath -split ";" | Where-Object { $_ }) + @($installDir)
+                $entries = @($installDir) + @($userPath -split ";" | Where-Object { $_ })
                 $newPath = $entries -join ";"
                 $regKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
                 $pathUpdated = $true
@@ -122,7 +125,7 @@ public static extern IntPtr SendMessageTimeout(
         }
         # This session too (the script runs in the caller's, with irm | iex), which may predate
         # the user PATH having it.
-        if (-not (& $hasInstallDir $env:Path)) { $env:Path = "$env:Path;$installDir" }
+        if (-not (& $hasInstallDir $env:Path)) { $env:Path = "$installDir;$env:Path" }
     }
     & (Join-Path $installDir "geoai.exe") --version
 }
