@@ -230,7 +230,14 @@ fn decode_prompt_cluster<S: Segmenter>(
     }
 }
 
-fn prompt_level_pixels(prompts: &[Prompt], level_gt: &GeoTransform) -> Result<Vec<(f64, f64)>> {
+fn prompt_level_pixels(
+    prompts: &[Prompt],
+    level_gt: &GeoTransform,
+    level_w: usize,
+    level_h: usize,
+) -> Result<Vec<(f64, f64)>> {
+    let w = level_w as f64;
+    let h = level_h as f64;
     let mut coords = Vec::with_capacity(prompts.len() * 2);
     for prompt in prompts {
         match prompt.to_pixel(level_gt)? {
@@ -241,12 +248,27 @@ fn prompt_level_pixels(prompts: &[Prompt], level_gt: &GeoTransform) -> Result<Ve
                 col_max,
                 row_max,
             } => {
-                coords.push((col_min, row_min));
-                coords.push((col_max, row_max));
+                coords.push((col_min.clamp(0.0, w), row_min.clamp(0.0, h)));
+                coords.push((col_max.clamp(0.0, w), row_max.clamp(0.0, h)));
             }
         }
     }
     Ok(coords)
+}
+
+/// Computes the exact tile count of a [`TileGrid`] in `O(1)` without allocating windows.
+pub(crate) fn grid_tile_count(grid: &TileGrid) -> usize {
+    let aoi = grid.aoi();
+    let cfg = grid.config();
+    let stride = cfg.tile_size - cfg.overlap;
+    let axis = |len: usize| {
+        if len <= cfg.tile_size {
+            1
+        } else {
+            1 + (len - cfg.tile_size).div_ceil(stride)
+        }
+    };
+    axis(aoi.width).saturating_mul(axis(aoi.height))
 }
 
 /// Runs prompted segmentation on a georeferenced raster, reusing cached tile
@@ -318,7 +340,7 @@ pub fn segment_raster_cached<S: Segmenter>(
     let mut cache_misses = 0usize;
 
     for (cluster_idx, (window, cluster_prompts)) in clusters.into_iter().enumerate() {
-        let level_pixels = prompt_level_pixels(&cluster_prompts, &level_gt)?;
+        let level_pixels = prompt_level_pixels(&cluster_prompts, &level_gt, level_w, level_h)?;
         let exact_window = stretch_is_window_dependent.then_some(window);
 
         let (embeddings, tile_gt, valid) = if let Some(hit) =
@@ -453,9 +475,15 @@ pub fn auto_mask_raster<S: Segmenter>(
         None => TileGrid::new(level_w, level_h, req.tile_grid)?,
     };
 
+    const MAX_AUTO_MASK_TILES: usize = 16_384;
+    let planned_tiles = grid_tile_count(&grid);
+    if planned_tiles > MAX_AUTO_MASK_TILES {
+        return Err(GeoAiError::InvalidInput(format!(
+            "tile grid has {planned_tiles} tiles (limit {MAX_AUTO_MASK_TILES}); increase tile_size, reduce overlap, or restrict with an AOI/overview"
+        )));
+    }
     let windows = grid.windows();
-    let planned_tiles = windows.len();
-    if planned_tiles == 0 {
+    if windows.is_empty() {
         return Err(GeoAiError::InvalidInput(
             "tile grid produced no windows".into(),
         ));
@@ -532,9 +560,9 @@ pub fn auto_mask_raster<S: Segmenter>(
 }
 
 /// Drops a mask clipped at an internal tile seam only when its span perpendicular
-/// to that seam is narrower than `overlap`, meaning the neighboring tile covers
-/// the whole object unclipped. Objects wider than `overlap` are retained on both
-/// sides and resolved by cross-tile polygon deduplication so they are never lost.
+/// to that seam is strictly narrower than `overlap - 2 * margin`, guaranteeing the
+/// neighboring tile covers the whole object outside its own border margin. Wider
+/// objects are retained on both sides and resolved by cross-tile polygon deduplication.
 fn should_drop_clipped_seam_mask(
     mask: &Mask,
     margin: usize,
@@ -547,14 +575,15 @@ fn should_drop_clipped_seam_mask(
     let Some(bbox) = mask.bbox() else {
         return true;
     };
+    let safe_span = overlap.saturating_sub(margin.saturating_mul(2));
     let touches_x = (check_left && bbox.col_min <= margin)
         || (check_right && bbox.col_max >= mask.width().saturating_sub(margin));
-    if touches_x && bbox.width() < overlap {
+    if touches_x && bbox.width() < safe_span {
         return true;
     }
     let touches_y = (check_top && bbox.row_min <= margin)
         || (check_bottom && bbox.row_max >= mask.height().saturating_sub(margin));
-    touches_y && bbox.height() < overlap
+    touches_y && bbox.height() < safe_span
 }
 
 #[cfg(test)]
@@ -807,5 +836,25 @@ mod tests {
         let mut seg = BrightBoxSegmenter;
         let out = auto_mask_raster(&mut seg, &req).unwrap();
         assert!(!out.layer.features.is_empty());
+    }
+
+    #[test]
+    fn seam_object_between_overlap_minus_2margin_and_overlap_is_not_double_dropped() {
+        // Tile 0: [0..40], Tile 1: [24..64] (overlap = 16, margin = 4 -> overlap - 2*margin = 8).
+        // Object spans cols [26..38] (width 12): within margin 4 of Tile 0's right edge (40-4=36)
+        // AND within margin 4 of Tile 1's left edge (24+4=28). Previously dropped from both tiles.
+        let mut mask_t0 = vec![false; 40 * 40];
+        let mut mask_t1 = vec![false; 40 * 40];
+        for r in 10..20 {
+            for c in 26..38 {
+                mask_t0[r * 40 + c] = true;
+                mask_t1[r * 40 + (c - 24)] = true;
+            }
+        }
+        let m0 = Mask::new(40, 40, mask_t0, 0.95).unwrap();
+        let m1 = Mask::new(40, 40, mask_t1, 0.95).unwrap();
+        let dropped_t0 = should_drop_clipped_seam_mask(&m0, 4, 16, false, false, true, false);
+        let dropped_t1 = should_drop_clipped_seam_mask(&m1, 4, 16, true, false, false, false);
+        assert!(!(dropped_t0 && dropped_t1));
     }
 }

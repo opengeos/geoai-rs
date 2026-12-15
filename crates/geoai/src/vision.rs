@@ -1,18 +1,25 @@
 use std::collections::HashMap;
 
+use geo::{Area, Simplify};
 use geoai_core::{
     ClassificationScore, GeoTransform, ImageEmbedder, Mask, PixelWindow, SemanticSegmenter,
     TileGrid, TileGridConfig, ZeroShotClassifier,
 };
 use terrio::crs::SpatialRef;
+use terrio::ops::polygonize::{PolygonizeOptions, polygonize};
+use terrio::ops::sieve::{SieveMask, SieveOptions, sieve};
 use terrio::raster::{DataType, Raster, RasterData};
 use terrio::{
     Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer, RasterDataset,
     RasterWriteOptions, VectorWriteOptions,
 };
 
+use crate::pipeline::grid_tile_count;
 use crate::raster::{for_each_prefetched_tile, for_each_prefetched_tile_pair};
-use crate::vectorize::{VectorizeOptions, build_layer_and_masks, extract_mask_polygons};
+use crate::vectorize::{
+    VectorizeOptions, build_layer_and_masks, extract_mask_polygons, geo_polygon_to_terrio,
+    terrio_geom_to_geo_polygons,
+};
 use crate::{GeoAiError, GeoRaster, RasterInfo, RasterReadConfig, Result};
 
 /// Safety limit on full-raster dense outputs (`256M` pixels).
@@ -162,17 +169,20 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
             "before ({bw}x{bh}) and after ({aw}x{ah}) rasters must have identical dimensions"
         )));
     }
-    let gt_scale = b_gt.0[1]
-        .hypot(b_gt.0[4])
-        .max(b_gt.0[2].hypot(b_gt.0[5]))
-        .max(1.0);
-    let gt_tol = 1e-4 * gt_scale;
-    if b_gt
-        .0
-        .iter()
-        .zip(a_gt.0.iter())
-        .any(|(x, y)| (x - y).abs() > gt_tol)
-    {
+    let px_x = b_gt.0[1].hypot(b_gt.0[4]).max(f64::EPSILON);
+    let px_y = b_gt.0[2].hypot(b_gt.0[5]).max(f64::EPSILON);
+    let max_dim = bw.max(bh).max(1) as f64;
+    let origin_tol_x = 1e-3 * px_x;
+    let origin_tol_y = 1e-3 * px_y;
+    let coeff_tol_x = 1e-3 * px_x / max_dim;
+    let coeff_tol_y = 1e-3 * px_y / max_dim;
+    let gt_mismatch = (b_gt.0[0] - a_gt.0[0]).abs() > origin_tol_x
+        || (b_gt.0[3] - a_gt.0[3]).abs() > origin_tol_y
+        || (b_gt.0[1] - a_gt.0[1]).abs() > coeff_tol_x
+        || (b_gt.0[2] - a_gt.0[2]).abs() > coeff_tol_y
+        || (b_gt.0[4] - a_gt.0[4]).abs() > coeff_tol_x
+        || (b_gt.0[5] - a_gt.0[5]).abs() > coeff_tol_y;
+    if gt_mismatch {
         return Err(GeoAiError::InvalidInput(
             "before and after rasters must share the same pixel grid (geotransforms differ)".into(),
         ));
@@ -203,27 +213,31 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
     };
 
     let grid = TileGrid::new(bw, bh, req.tile_grid)?;
-    if grid.windows().len() > MAX_VISION_TILES {
+    let planned_tiles = grid_tile_count(&grid);
+    if planned_tiles > MAX_VISION_TILES {
         return Err(GeoAiError::InvalidInput(format!(
-            "tile grid has {} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap",
-            grid.windows().len()
+            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap"
         )));
     }
     let mut sum_buf = vec![0.0f32; total_px];
     let mut count_buf = vec![0u32; total_px];
     let mut sim_sum = 0.0f64;
+    let mut processed_tiles = 0usize;
 
     let windows = grid.windows();
-    let tile_count = windows.len();
     for_each_prefetched_tile_pair(
         &mut before,
         &mut after,
         &windows,
         &shared_cfg,
         |_tile_idx, win, b_tile, b_valid, a_tile, a_valid| {
+            if !b_valid.iter().zip(a_valid.iter()).any(|(&a, &b)| a && b) {
+                return Ok(());
+            }
             let b_emb = embedder.embed_tile(&b_tile)?;
             let a_emb = embedder.embed_tile(&a_tile)?;
             sim_sum += f64::from(b_emb.cosine_similarity(&a_emb));
+            processed_tiles += 1;
 
             let (gh, gw, patch_diff) = b_emb.patch_change_map(&a_emb).ok_or_else(|| {
                 GeoAiError::InvalidInput(
@@ -256,35 +270,38 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
         },
     )?;
 
-    let mut change_map = vec![-1.0f32; total_px];
+    // Convert `sum_buf` in place into `change_map` to avoid holding a third full-raster f32 buffer.
     let mut valid_count = 0usize;
     let mut valid_sum = 0.0f64;
     let mut max_change = 0.0f32;
     for i in 0..total_px {
         if count_buf[i] > 0 {
             let v = sum_buf[i] / count_buf[i] as f32;
-            change_map[i] = v;
+            sum_buf[i] = v;
             valid_sum += f64::from(v);
             valid_count += 1;
             if v > max_change {
                 max_change = v;
             }
+        } else {
+            sum_buf[i] = -1.0;
         }
     }
+    let change_map = sum_buf;
     let mean_change = if valid_count > 0 {
         (valid_sum / valid_count as f64) as f32
     } else {
         0.0
     };
-    let global_similarity = if tile_count > 0 {
-        (sim_sum / tile_count as f64) as f32
+    let global_similarity = if processed_tiles > 0 {
+        (sim_sum / processed_tiles as f64) as f32
     } else {
         0.0
     };
 
     let crs = before_crs;
     let layer = if let Some(thresh) = req.threshold {
-        let valid_mask: Vec<bool> = count_buf.iter().map(|&c| c > 0).collect();
+        let valid_mask: Vec<bool> = count_buf.into_iter().map(|c| c > 0).collect();
         let bin: Vec<bool> = change_map
             .iter()
             .zip(valid_mask.iter())
@@ -296,6 +313,7 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
         let (built, _) = build_layer_and_masks(polys, &crs, &req.vectorize)?;
         Some(built)
     } else {
+        drop(count_buf);
         None
     };
 
@@ -305,7 +323,7 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
         change_map,
         transform: b_gt,
         crs,
-        tile_count,
+        tile_count: processed_tiles,
         mean_change,
         max_change,
         global_similarity,
@@ -448,23 +466,33 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     };
 
     let grid = TileGrid::new(w, h, req.tile_grid)?;
-    if grid.windows().len() > MAX_VISION_TILES {
+    let planned_tiles = grid_tile_count(&grid);
+    if planned_tiles > MAX_VISION_TILES {
         return Err(GeoAiError::InvalidInput(format!(
-            "tile grid has {} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap",
-            grid.windows().len()
+            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap"
         )));
     }
-    let mut class_ids = vec![u16::MAX; total_px];
-    let mut best_dist = vec![f32::INFINITY; total_px];
-    let mut model_class_names: Vec<String> = Vec::new();
-
     let windows = grid.windows();
+    let needs_blend = windows.len() > 1 && req.tile_grid.overlap > 0;
+    let mut class_ids = vec![u16::MAX; total_px];
+    let mut best_dist = if needs_blend {
+        vec![f32::INFINITY; total_px]
+    } else {
+        Vec::new()
+    };
+    let mut model_class_names: Vec<String> = Vec::new();
+    let mut processed_tiles = 0usize;
+
     for_each_prefetched_tile(
         &mut raster,
         &windows,
         &read_cfg,
         |_tile_idx, win, tile, valid| {
+            if !valid.iter().any(|&v| v) {
+                return Ok(());
+            }
             let map = segmenter.segment_semantic(&tile)?;
+            processed_tiles += 1;
             let expected_len = win.width * win.height;
             if map.width != win.width
                 || map.height != win.height
@@ -498,11 +526,15 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
                         ));
                     }
                     let dst = (win.row_off + row) * w + (win.col_off + col);
-                    let dx = col as f32 - cx;
-                    let dy = row as f32 - cy;
-                    let dist = dx * dx + dy * dy;
-                    if dist < best_dist[dst] {
-                        best_dist[dst] = dist;
+                    if needs_blend {
+                        let dx = col as f32 - cx;
+                        let dy = row as f32 - cy;
+                        let dist = dx * dx + dy * dy;
+                        if dist < best_dist[dst] {
+                            best_dist[dst] = dist;
+                            class_ids[dst] = cid;
+                        }
+                    } else {
                         class_ids[dst] = cid;
                     }
                 }
@@ -510,6 +542,7 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
             Ok(())
         },
     )?;
+    drop(best_dist);
 
     let mut class_histogram: HashMap<u16, usize> = HashMap::new();
     for &cid in &class_ids {
@@ -528,21 +561,73 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
 
-    if req.polygonize {
-        let valid_mask: Vec<bool> = class_ids.iter().map(|&v| v != u16::MAX).collect();
-        let mut sorted_classes: Vec<u16> = class_histogram.keys().copied().collect();
-        sorted_classes.sort_unstable();
+    if req.polygonize && !class_histogram.is_empty() {
+        // Run multi-class sieve and polygonize in a single pass over the UInt16 class raster
+        // instead of repeating a full-raster pass for every predicted class.
+        let (min_x, min_y, _, _) = gt.bounds(w, h);
+        let cell_x = gt.0[1].hypot(gt.0[4]).max(f64::EPSILON);
+        let cell_y = gt.0[2].hypot(gt.0[5]).max(f64::EPSILON);
+        let raster_u16 = Raster {
+            cols: w,
+            rows: h,
+            bands: 1,
+            x_min: min_x,
+            y_min: min_y,
+            cell_size_x: cell_x,
+            cell_size_y: cell_y,
+            nodata: f64::from(u16::MAX),
+            data_type: DataType::U16,
+            crs: crs.to_crs_info(),
+            metadata: Vec::new(),
+            data: RasterData::U16(class_ids.clone()),
+        };
+        let mut ds = RasterDataset::new(raster_u16, true);
+        ds.set_geo_transform(gt.0);
+        if req.vectorize.sieve_threshold > 1 {
+            let sieve_opts = SieveOptions {
+                band: 1,
+                threshold: req.vectorize.sieve_threshold,
+                eight_connected: req.vectorize.eight_connected,
+                mask: SieveMask::Default,
+            };
+            ds = sieve(&ds, &sieve_opts)?;
+            ds.set_geo_transform(gt.0);
+        }
+        let poly_opts = PolygonizeOptions {
+            band: 0,
+            field_name: "DN".into(),
+            layer_name: req.vectorize.layer_name.clone(),
+            connectedness8: req.vectorize.eight_connected,
+            ignore_nodata: false,
+            mask: None,
+        };
+        let raw_layer = polygonize(&ds, &poly_opts)?;
+        let dn_idx = raw_layer.schema.field_index("DN").ok_or_else(|| {
+            GeoAiError::InvalidInput("polygonize output is missing expected `DN` field".into())
+        })?;
+        let px_area = gt.pixel_area();
         let mut fid = 0u64;
-        for cid in sorted_classes {
+
+        for feat in raw_layer.features {
+            let dn = match feat.attributes.get(dn_idx) {
+                Some(FieldValue::Integer(v)) => *v,
+                Some(FieldValue::Float(v)) if v.is_finite() => v.round() as i64,
+                other => {
+                    return Err(GeoAiError::InvalidInput(format!(
+                        "unexpected polygonize `DN` attribute value: {other:?}"
+                    )));
+                }
+            };
+            if dn < 0 || dn >= i64::from(u16::MAX) {
+                continue;
+            }
+            let cid = dn as u16;
             if req.background_class == Some(cid) {
                 continue;
             }
-            let bin: Vec<bool> = class_ids.iter().map(|&v| v == cid).collect();
-            let mask = Mask::new(w, h, bin, 1.0)?;
-            let mut class_opts = req.vectorize.clone();
-            class_opts.dst_crs = None;
-            let polys = extract_mask_polygons(&mask, &gt, &crs, Some(&valid_mask), 0, &class_opts)?;
-            let (class_layer, _) = build_layer_and_masks(polys, &crs, &class_opts)?;
+            let Some(geom) = feat.geometry else {
+                continue;
+            };
             let label = req
                 .class_labels
                 .get(&cid)
@@ -550,26 +635,35 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
                 .or_else(|| model_class_names.get(usize::from(cid)).cloned())
                 .unwrap_or_else(|| format!("class_{cid}"));
 
-            for feat in class_layer.features {
+            for mut poly in terrio_geom_to_geo_polygons(&geom) {
+                if let Some(tol) = req.vectorize.simplify_tolerance
+                    && tol > 0.0
+                {
+                    poly = poly.simplify(tol);
+                }
+                let area_map = poly.unsigned_area();
+                if area_map <= 0.0 {
+                    continue;
+                }
+                if let Some(min_area) = req.vectorize.min_area_map
+                    && area_map < min_area
+                {
+                    continue;
+                }
+                let area_px = if px_area > 0.0 {
+                    (area_map / px_area).round().max(1.0) as i64
+                } else {
+                    1
+                };
                 fid += 1;
-                let area_px = feat
-                    .attributes
-                    .get(3)
-                    .cloned()
-                    .unwrap_or(FieldValue::Integer(0));
-                let area_map = feat
-                    .attributes
-                    .get(4)
-                    .cloned()
-                    .unwrap_or(FieldValue::Float(0.0));
                 let mut out_feat = Feature::new();
                 out_feat.fid = fid;
-                out_feat.geometry = feat.geometry;
+                out_feat.geometry = Some(geo_polygon_to_terrio(&poly));
                 out_feat.attributes = vec![
                     FieldValue::Integer(i64::from(cid)),
                     FieldValue::Text(label.clone()),
-                    area_px,
-                    area_map,
+                    FieldValue::Integer(area_px),
+                    FieldValue::Float(area_map),
                 ];
                 layer.push(out_feat);
             }
@@ -597,7 +691,7 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
         class_histogram,
         transform: gt,
         crs,
-        tile_count: grid.windows().len(),
+        tile_count: processed_tiles,
         layer,
         raster_info: raster.info(),
     })
@@ -649,6 +743,11 @@ pub fn classify_raster<C: ZeroShotClassifier>(
             "classify_raster requires at least one candidate label".into(),
         ));
     }
+    if req.max_size == 0 {
+        return Err(GeoAiError::InvalidInput(
+            "classify_raster max_size must be non-zero".into(),
+        ));
+    }
     let mut raster = GeoRaster::open(&req.raster_path)?;
     let info = raster.info();
 
@@ -660,8 +759,15 @@ pub fn classify_raster<C: ZeroShotClassifier>(
             .overviews
             .iter()
             .enumerate()
-            .find(|&(_, &(ow, oh))| ow.max(oh) <= req.max_size)
-            .or_else(|| info.overviews.iter().enumerate().next_back())
+            .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= req.max_size)
+            .max_by_key(|&(_, &(ow, oh))| ow.max(oh))
+            .or_else(|| {
+                info.overviews
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0)
+                    .min_by_key(|&(_, &(ow, oh))| ow.max(oh))
+            })
     {
         cfg.overview = Some(idx);
     }
@@ -872,5 +978,44 @@ mod tests {
         let cls = classify_raster(&mut MockClassifier, &creq).unwrap();
         assert_eq!(cls.scores.len(), 2);
         assert_eq!(cls.scores[0].label, "forest");
+    }
+
+    #[test]
+    fn change_detect_rejects_shifted_geographic_4326_rasters() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a_4326.tif");
+        let b_path = dir.path().join("b_4326.tif");
+
+        let write_geo = |path: &std::path::Path, origin_x: f64| {
+            let gt = [origin_x, 1e-5, 0.0, 47.0, 0.0, -1e-5];
+            let raster = Raster {
+                cols: 8,
+                rows: 8,
+                bands: 3,
+                x_min: origin_x,
+                y_min: 47.0 - 8.0 * 1e-5,
+                cell_size_x: 1e-5,
+                cell_size_y: 1e-5,
+                nodata: 0.0,
+                data_type: DataType::U8,
+                crs: SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
+                metadata: Vec::new(),
+                data: RasterData::U8(vec![50u8; 8 * 8 * 3]),
+            };
+            let mut ds = RasterDataset::new(raster, true);
+            ds.set_geo_transform(gt);
+            terrio::write_raster_dataset(
+                &ds,
+                path.to_str().unwrap(),
+                &RasterWriteOptions::default(),
+            )
+            .unwrap();
+        };
+
+        // Shift by 5 pixels (5e-5 degrees < 1e-4 old tolerance): must be rejected.
+        write_geo(&a_path, -117.0);
+        write_geo(&b_path, -117.0 + 5e-5);
+        let req = ChangeDetectRequest::new(a_path.to_str().unwrap(), b_path.to_str().unwrap());
+        assert!(change_detect_rasters(&mut MockEmbedder, &req).is_err());
     }
 }

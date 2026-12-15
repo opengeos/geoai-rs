@@ -201,10 +201,17 @@ impl GeoRaster {
             BandStretch::MinMax | BandStretch::Percentile { .. } => {
                 let (_, unique_bands, map_idx) = self.resolve_bands(config)?;
                 let overviews = self.inner.overviews();
-                let (sample_ovr, sample_win) = if !overviews.is_empty() {
-                    let coarsest = overviews.len() - 1;
-                    let (w, h) = overviews[coarsest];
-                    (Some(coarsest), Window::new(0, 0, w.min(1024), h.min(1024)))
+                let coarsest_ovr = overviews
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(w, h))| w > 0 && h > 0)
+                    .min_by_key(|&(_, &(w, h))| w.saturating_mul(h));
+                let (sample_ovr, sample_win) = if let Some((coarsest, &(w, h))) = coarsest_ovr {
+                    let sw = w.min(1024);
+                    let sh = h.min(1024);
+                    let col_off = (w - sw) / 2;
+                    let row_off = (h - sh) / 2;
+                    (Some(coarsest), Window::new(col_off, row_off, sw, sh))
                 } else {
                     let (w, h, _) = self.level_geometry(config.overview)?;
                     let sw = w.min(1024);
@@ -221,14 +228,16 @@ impl GeoRaster {
                 let data = self.inner.read_window_f32(sample_win, &opts)?;
                 let n = sample_win.width * sample_win.height;
                 let band_slice = |idx: usize| &data[idx * n..(idx + 1) * n];
-                let ranges = compute_rgb_ranges(
-                    [
-                        band_slice(map_idx[0]),
-                        band_slice(map_idx[1]),
-                        band_slice(map_idx[2]),
-                    ],
-                    stretch,
-                )?;
+                let r_slice = band_slice(map_idx[0]);
+                let g_slice = band_slice(map_idx[1]);
+                let b_slice = band_slice(map_idx[2]);
+                let any_valid = (0..n).any(|i| {
+                    r_slice[i].is_finite() && g_slice[i].is_finite() && b_slice[i].is_finite()
+                });
+                if !any_valid {
+                    return Ok(stretch);
+                }
+                let ranges = compute_rgb_ranges([r_slice, g_slice, b_slice], stretch)?;
                 Ok(BandStretch::FixedPerBand { ranges })
             }
         }
@@ -445,12 +454,22 @@ impl GeoRaster {
     ) -> Result<PixelWindow> {
         let (level_w, level_h, level_gt) = self.level_geometry(overview)?;
         let (x0, y0, x1, y1) = bounds;
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Err(GeoAiError::InvalidInput(
+                "AOI bounds coordinates must be finite".into(),
+            ));
+        }
         let mut col_min = f64::INFINITY;
         let mut row_min = f64::INFINITY;
         let mut col_max = f64::NEG_INFINITY;
         let mut row_max = f64::NEG_INFINITY;
         for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
             let (c, r) = level_gt.map_to_pixel(x, y)?;
+            if !c.is_finite() || !r.is_finite() {
+                return Err(GeoAiError::InvalidInput(
+                    "AOI bounds mapped to non-finite pixel coordinates".into(),
+                ));
+            }
             col_min = col_min.min(c);
             row_min = row_min.min(r);
             col_max = col_max.max(c);
@@ -488,7 +507,13 @@ fn validate_prompt_in_bounds(
     let h = level_h as f64;
     match prompt.to_pixel(gt)? {
         PixelPrompt::Point { col, row, .. } => {
-            if col < 0.0 || row < 0.0 || col >= w || row >= h {
+            if !col.is_finite()
+                || !row.is_finite()
+                || col < 0.0
+                || row < 0.0
+                || col >= w
+                || row >= h
+            {
                 return Err(GeoAiError::InvalidInput(format!(
                     "prompt {idx} falls outside raster pixel bounds ({level_w} x {level_h})"
                 )));
@@ -501,7 +526,15 @@ fn validate_prompt_in_bounds(
             col_max,
             row_max,
         } => {
-            if col_max < 0.0 || row_max < 0.0 || col_min >= w || row_min >= h {
+            if !col_min.is_finite()
+                || !row_min.is_finite()
+                || !col_max.is_finite()
+                || !row_max.is_finite()
+                || col_max <= 0.0
+                || row_max <= 0.0
+                || col_min >= w
+                || row_min >= h
+            {
                 return Err(GeoAiError::InvalidInput(format!(
                     "box prompt {idx} falls outside raster pixel bounds ({level_w} x {level_h})"
                 )));

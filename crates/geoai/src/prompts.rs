@@ -156,7 +156,7 @@ pub fn load_prompts_from_vector(
                         });
                     }
                 }
-                Geometry::Polygon { .. } | Geometry::MultiPolygon(_) => {
+                Geometry::Polygon { .. } => {
                     if !foreground {
                         return Err(GeoAiError::InvalidInput(format!(
                             "polygon feature {} in '{path}' is labelled as background, but SAM box prompts are foreground only",
@@ -170,6 +170,36 @@ pub fn load_prompts_from_vector(
                             x1: bbox.max_x,
                             y1: bbox.max_y,
                         });
+                    }
+                }
+                Geometry::MultiPolygon(parts) => {
+                    if !foreground {
+                        return Err(GeoAiError::InvalidInput(format!(
+                            "polygon feature {} in '{path}' is labelled as background, but SAM box prompts are foreground only",
+                            feature.fid
+                        )));
+                    }
+                    for (exterior, _) in parts {
+                        if !exterior.0.is_empty() {
+                            let mut min_x = f64::INFINITY;
+                            let mut min_y = f64::INFINITY;
+                            let mut max_x = f64::NEG_INFINITY;
+                            let mut max_y = f64::NEG_INFINITY;
+                            for c in &exterior.0 {
+                                min_x = min_x.min(c.x);
+                                min_y = min_y.min(c.y);
+                                max_x = max_x.max(c.x);
+                                max_y = max_y.max(c.y);
+                            }
+                            if min_x.is_finite() && max_x.is_finite() {
+                                layer_prompts.push(Prompt::Box {
+                                    x0: min_x,
+                                    y0: min_y,
+                                    x1: max_x,
+                                    y1: max_y,
+                                });
+                            }
+                        }
                     }
                 }
                 _ => {}

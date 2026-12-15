@@ -1156,13 +1156,16 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
         read_cfg.stretch = Some(raster.resolve_global_stretch(&read_cfg)?);
     }
 
-    // Store tight bounding-box-cropped masks paired with their map bounds and tile index so
-    // memory stays proportional to object area and cross-tile overlap duplicates can be pruned.
+    // Store tight bounding-box-cropped masks paired with class metadata, map bounds, and
+    // tile index so memory stays proportional to object area and cross-tile overlap
+    // duplicates are pruned per class without suppressing same-tile detections.
     struct DetectCandidate {
         mask: Mask,
         gt: GeoTransform,
         bounds: (f64, f64, f64, f64),
         tile_idx: usize,
+        class_id: usize,
+        label: String,
     }
 
     let mut candidates: Vec<DetectCandidate> = Vec::new();
@@ -1198,6 +1201,8 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
                         gt: tight_gt,
                         bounds,
                         tile_idx,
+                        class_id: item.detection.class_id,
+                        label: item.detection.label,
                     });
                 }
             }
@@ -1237,26 +1242,28 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
                         gt: box_gt,
                         bounds,
                         tile_idx,
+                        class_id: det.class_id,
+                        label: det.label,
                     });
                 }
             }
         }
     }
 
-    // Greedy cross-tile box-IoU deduplication (highest score wins) ensures raster `.tif`
-    // outputs (`out.masks`) stay deduplicated 1-to-1 before `masks_to_layer` polygonizes
-    // and runs exact polygon deduplication on vector outputs.
-    candidates.sort_by(|a, b| {
-        b.mask
-            .score()
-            .partial_cmp(&a.mask.score())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // Greedy class-aware cross-tile box-IoU deduplication (highest score wins, NaN last).
+    candidates.sort_by(
+        |a, b| match (a.mask.score().is_nan(), b.mask.score().is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.mask.score().total_cmp(&a.mask.score()),
+        },
+    );
     let iou_thresh = vec_opts.cross_tile_iou_thresh;
     let mut kept: Vec<DetectCandidate> = Vec::with_capacity(candidates.len());
     for cand in candidates {
         let duplicate = kept.iter().any(|existing| {
-            if cand.tile_idx == existing.tile_idx {
+            if cand.tile_idx == existing.tile_idx || cand.class_id != existing.class_id {
                 return false;
             }
             let (ax0, ay0, ax1, ay1) = cand.bounds;
@@ -1279,17 +1286,15 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut mask_pairs: Vec<(Mask, GeoTransform)> = Vec::with_capacity(kept.len());
-    let mut cropped_masks: Vec<geoai::CroppedMask> = Vec::with_capacity(kept.len());
-    for item in kept {
-        if let Some(cropped) = geoai::CroppedMask::from_mask(&item.mask, &item.gt) {
-            cropped_masks.push(cropped);
-            mask_pairs.push((item.mask, item.gt));
-        }
-    }
-
+    // Polygonize deduplicated detections preserving `class_id` and `label` while keeping
+    // `layer` and `masks` 1-to-1 without suppressing overlapping same-tile detections.
     let crs = raster.crs();
-    let layer = geoai::masks_to_layer(&mask_pairs, &crs, &vec_opts)?;
+    let det_items: Vec<(Mask, GeoTransform, usize, String)> = kept
+        .into_iter()
+        .map(|item| (item.mask, item.gt, item.class_id, item.label))
+        .collect();
+    let (layer, cropped_masks) = geoai::detections_to_layer_and_masks(&det_items, &crs, &vec_opts)?;
+
     let out = geoai::PipelineOutput {
         layer,
         masks: cropped_masks,

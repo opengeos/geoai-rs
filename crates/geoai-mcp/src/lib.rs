@@ -1,8 +1,9 @@
 //! Model Context Protocol (MCP) stdio server for `geoai-rs`.
 //!
-//! Exposes four pure-Rust geospatial inference tools (`list_models`, `inspect_raster`,
-//! `segment_prompts`, `auto_mask_raster`) over newline-delimited JSON-RPC 2.0 on stdio,
-//! keeping loaded model weights and recent tile image embeddings cached across calls.
+//! Exposes seven pure-Rust geospatial inference tools (`list_models`, `inspect_raster`,
+//! `segment_prompts`, `auto_mask_raster`, `change_detect_rasters`, `semantic_segment_raster`,
+//! `classify_raster`) over newline-delimited JSON-RPC 2.0 on stdio, keeping loaded model
+//! weights and recent tile image embeddings cached across calls.
 
 mod tools;
 
@@ -41,8 +42,8 @@ const SERVER_INSTRUCTIONS: &str = "geoai-rs runs pure-Rust GeoAI inference (Segm
 pub struct ServerConfig {
     /// Maximum number of encoded tile embeddings kept in the LRU cache (default `8`).
     pub tile_cache_capacity: usize,
-    /// Optional directory restricting where `segment_prompts` and `auto_mask_raster`
-    /// may write `output_path` files. When `None`, any path writable by the process is allowed.
+    /// Optional directory restricting where tool `output_path` and `polygons_path` files
+    /// may be written. When `None`, any path writable by the process is allowed.
     pub output_dir: Option<PathBuf>,
 }
 
@@ -136,30 +137,49 @@ impl<P: ModelProvider> McpServer<P> {
             ));
         };
 
-        let id = obj.get("id").cloned();
+        let raw_id = obj.get("id");
+        let id = match raw_id {
+            None => None,
+            Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(v.clone()),
+            Some(_) => {
+                return Some(error_value(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    "jsonrpc id must be a string, number, or null".into(),
+                ));
+            }
+        };
         let is_notification = id.is_none();
 
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return (!is_notification).then(|| {
-                error_value(
-                    id.unwrap_or(Value::Null),
-                    INVALID_REQUEST,
-                    "jsonrpc field must be \"2.0\"".into(),
-                )
-            });
+            return Some(error_value(
+                id.unwrap_or(Value::Null),
+                INVALID_REQUEST,
+                "jsonrpc field must be \"2.0\"".into(),
+            ));
         }
 
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return (!is_notification).then(|| {
-                error_value(
-                    id.unwrap_or(Value::Null),
-                    INVALID_REQUEST,
-                    "missing string method field".into(),
-                )
-            });
+            return Some(error_value(
+                id.unwrap_or(Value::Null),
+                INVALID_REQUEST,
+                "missing string method field".into(),
+            ));
         };
 
-        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+        let params = match obj.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(v @ Value::Object(_)) => v.clone(),
+            Some(_) => {
+                return (!is_notification).then(|| {
+                    error_value(
+                        id.unwrap_or(Value::Null),
+                        INVALID_PARAMS,
+                        "jsonrpc params must be an object".into(),
+                    )
+                });
+            }
+        };
 
         // Notifications receive no reply.
         if is_notification {
@@ -1027,5 +1047,43 @@ mod tests {
             cls_resp["result"]["structuredContent"]["scores"][0]["label"],
             "buildings"
         );
+    }
+
+    #[test]
+    fn jsonrpc_rejects_malformed_requests_without_id_and_caps_params() {
+        let mut server = McpServer::new(MockProvider::new(), ServerConfig::default());
+
+        // Malformed object lacking jsonrpc/method without id must return INVALID_REQUEST (-32600).
+        let resp: Value =
+            serde_json::from_str(&server.handle_line(r#"{"foo":"bar"}"#).unwrap()).unwrap();
+        assert_eq!(resp["error"]["code"], INVALID_REQUEST);
+        assert_eq!(resp["id"], Value::Null);
+
+        // Non-scalar id must return INVALID_REQUEST.
+        let bad_id: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_id["error"]["code"], INVALID_REQUEST);
+
+        // Oversized points_per_side must be rejected before running inference.
+        let bad_am = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "auto_mask_raster",
+                "arguments": {
+                    "raster_path": "scene.tif",
+                    "output_path": "out.gpkg",
+                    "points_per_side": 500
+                }
+            }
+        });
+        let am_resp: Value =
+            serde_json::from_str(&server.handle_line(&bad_am.to_string()).unwrap()).unwrap();
+        assert_eq!(am_resp["result"]["isError"], true);
     }
 }
