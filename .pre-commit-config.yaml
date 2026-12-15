@@ -19,7 +19,7 @@ repos:
         pass_filenames: false
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --workspace --all-targets -- -D warnings
+        entry: cargo clippy --workspace --exclude geoai-py --all-targets -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false

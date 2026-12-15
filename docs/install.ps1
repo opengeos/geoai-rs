@@ -3,7 +3,7 @@
 #     powershell -ExecutionPolicy ByPass -c "irm https://rust.opengeoai.org/install.ps1 | iex"
 #
 # Settings, from the environment:
-#   GEOAI_VERSION         the release to install (0.2.0 or v0.2.0); the latest by default
+#   GEOAI_VERSION         the release to install (0.3.1 or v0.3.1); the latest by default
 #   GEOAI_INSTALL_DIR     where to put the binary; %USERPROFILE%\.local\bin by default
 #   GEOAI_DOWNLOAD_URL    the directory the archives are downloaded from, for a mirror; the
 #                         GitHub release by default
@@ -28,17 +28,25 @@ function Install-GeoAi {
     $version = $env:GEOAI_VERSION
     if (-not $version) {
         try {
-            $version = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name
+            $headers = @{ "User-Agent" = "geoai-installer" }
+            $version = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers $headers).tag_name
         } catch {
             throw "Could not find the latest release of $repo; set GEOAI_VERSION to the version to install"
         }
     }
     $version = "v" + $version.TrimStart("v")
+    if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' -or $version.Contains('..')) {
+        throw "Invalid GEOAI_VERSION '$version'; expected semver like v0.3.1"
+    }
 
     $installDir = $env:GEOAI_INSTALL_DIR
     if (-not $installDir) { $installDir = Join-Path $env:USERPROFILE ".local\bin" }
     $base = $env:GEOAI_DOWNLOAD_URL
     if (-not $base) { $base = "https://github.com/$repo/releases/download/$version" }
+    $base = $base.TrimEnd("/")
+    if ($base -notmatch '^https://') {
+        throw "Refusing non-HTTPS GEOAI_DOWNLOAD_URL: $base"
+    }
     $name = "geoai-cli-$version-$target"
 
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
@@ -52,7 +60,14 @@ function Install-GeoAi {
         } catch {
             throw "Could not download geoai $version for $target ($($_.Exception.Message)); install it with cargo install geoai-cli"
         }
-        $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split "\s+")[0]
+        $checksumRaw = Get-Content "$zip.sha256" -Raw
+        if ([string]::IsNullOrWhiteSpace($checksumRaw)) {
+            throw "Empty checksum file for $name.zip"
+        }
+        $expected = ($checksumRaw.Trim() -split "\s+")[0]
+        if ($expected -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "Invalid SHA-256 checksum format in $name.zip.sha256"
+        }
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected.ToUpper()) {
             throw "Checksum mismatch for $name.zip"
         }
@@ -65,25 +80,52 @@ function Install-GeoAi {
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    $normInstallDir = $installDir.TrimEnd("\")
+    $hasInstallDir = {
+        param([string]$pathValue)
+        ($pathValue -split ";") | Where-Object { $_.TrimEnd("\") -ieq $normInstallDir }
+    }
+
     if ($env:GEOAI_NO_MODIFY_PATH) {
-        if (-not (($env:Path -split ";") -contains $installDir)) {
+        if (-not (& $hasInstallDir $env:Path)) {
             Write-Host "geoai-installer: $installDir is not on your PATH"
         }
     } else {
         $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+        $pathUpdated = $false
         try {
             $userPath = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            if (-not (($userPath -split ";") -contains $installDir)) {
-                $newPath = (@($installDir) + ($userPath -split ";" | Where-Object { $_ })) -join ";"
+            if (-not (& $hasInstallDir $userPath)) {
+                $entries = @($installDir) + @($userPath -split ";" | Where-Object { $_ })
+                $newPath = $entries -join ";"
                 $regKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                $pathUpdated = $true
                 Write-Host "geoai-installer: added $installDir to your PATH"
             }
         } finally {
             $regKey.Close()
         }
+        if ($pathUpdated) {
+            try {
+                if (-not ("GeoAi.NativeMethods" -as [type])) {
+                    Add-Type -Namespace "GeoAi" -Name "NativeMethods" -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+                }
+                $result = [UIntPtr]::Zero
+                [void][GeoAi.NativeMethods]::SendMessageTimeout(
+                    [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$result
+                )
+            } catch {
+                # Best-effort broadcast; new logon sessions still read the registry value.
+            }
+        }
         # This session too (the script runs in the caller's, with irm | iex), which may predate
         # the user PATH having it.
-        if (-not (($env:Path -split ";") -contains $installDir)) { $env:Path = "$installDir;$env:Path" }
+        if (-not (& $hasInstallDir $env:Path)) { $env:Path = "$installDir;$env:Path" }
     }
     & (Join-Path $installDir "geoai.exe") --version
 }

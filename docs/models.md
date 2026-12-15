@@ -4,7 +4,7 @@
 
 ## Why Candle
 
-1. **Zero C++/Python/GDAL runtime**: Builds cleanly with `cargo` on Linux, macOS, and Windows with default features, and for WebAssembly (`wasm32-unknown-unknown`) when compiled with `--no-default-features` (disabling the native-only `hub` / `hf-hub` blocking client) and loading weights via `CandleSam::from_safetensors_bytes`.
+1. **Zero C++/Python/GDAL runtime**: Builds cleanly with `cargo` on Linux, macOS, and Windows with default features, and for WebAssembly (`wasm32-unknown-unknown`) when compiled with `--no-default-features --features wasm` (disabling the native-only `hub` / `hf-hub` blocking client and `vision-text` tokenizer) and loading weights via `CandleSam::from_safetensors_bytes`.
 2. **WASM compatibility**: Both GeoLibre (browser) and RustGIS plugins (`wasm32-unknown-unknown`) can run MobileSAM directly in WebAssembly.
 3. **Two-stage embedding cache**: Image encoding runs once per tile; prompt decoding runs in milliseconds for interactive refinement and dense auto-mask point grids.
 4. **Native accelerators**: Enable `metal`, `accelerate`, `cuda`, or `mkl` via Cargo features.

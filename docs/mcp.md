@@ -46,7 +46,7 @@ Add `geoai` to your MCP client configuration (for example `.mcp.json` or Claude 
 | `segment_prompts` | Runs point, background point, bounding box, or vector-file prompts on a raster, returning GeoJSON and/or writing GeoPackage, GeoJSON, FlatGeobuf, GeoParquet, or mask GeoTIFF output. |
 | `auto_mask_raster` | Runs tiled automatic mask generation over a whole scene or AOI bounding box, deduplicating masks across tile overlaps and writing vector or raster output. |
 | `change_detect_rasters` | Runs dense DINOv2 patch-embedding change detection between two co-registered rasters, writing a continuous cosine-distance GeoTIFF and optional change polygons. |
-| `semantic_segment_raster` | Runs tiled SegFormer semantic segmentation over a raster, returning GeoJSON and/or writing a `UInt16` class GeoTIFF or polygonized class vectors. |
+| `semantic_segment_raster` | Runs tiled SegFormer semantic segmentation over a raster, writing a `UInt16` class GeoTIFF or polygonized class vectors and returning summary counts and class histograms. |
 | `classify_raster` | Runs zero-shot CLIP or SigLIP classification on a raster against candidate text labels and returns ranked probabilities. |
 
 ## Embedding Cache Behavior

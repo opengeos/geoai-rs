@@ -107,7 +107,7 @@ On first run, `geoai` automatically downloads safetensors weights from Hugging F
 - **SegFormer**: Hugging Face repos containing root-level `config.json` and a single `model.safetensors` file passed via `--repo` (for example `nvidia/segformer-b0-finetuned-ade-512-512`)
 - **CLIP / SigLIP**: `sentence-transformers/clip-ViT-B-32` + `openai/clip-vit-base-patch32` (`clip-vit-b-32`), `google/siglip-base-patch16-224` (`siglip-base-224`)
 
-You can pre-download SAM weights, inspect cached file paths, or pass local `.safetensors` files for fully offline runs:
+You can pre-download model weights, inspect cached file paths, or pass local `.safetensors` files (along with companion `config.json` for SegFormer or `tokenizer.json` for CLIP/SigLIP) for fully offline runs:
 
 ```bash
 geoai models list
