@@ -242,6 +242,7 @@ export class GeoAiControl implements MapLibreControlLike {
     }
     let run: Promise<boolean> | null = null;
     run = (async () => {
+      let client: GeoAiWorkerClient | null = null;
       try {
         this.setStatus("Loading MobileSAM weights into Web Worker...");
         if (!this.client) {
@@ -250,7 +251,7 @@ export class GeoAiControl implements MapLibreControlLike {
             wasmBinaryUrl: this.wasmBinaryUrl,
           });
         }
-        const client = this.client;
+        client = this.client;
         const info = await client.initFromUrl(
           this.weightsUrl,
           "mobile-sam",
@@ -263,8 +264,10 @@ export class GeoAiControl implements MapLibreControlLike {
         this.setStatus(`Loaded ${info.modelSlug} (geoai-wasm ${info.version}).`);
         return true;
       } catch (err) {
-        this.modelLoaded = false;
-        this.setStatus(`Model load failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (this.client === client) {
+          this.modelLoaded = false;
+          this.setStatus(`Model load failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
         return false;
       } finally {
         if (this.initInFlight === run) {
