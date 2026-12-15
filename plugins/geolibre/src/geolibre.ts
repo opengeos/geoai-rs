@@ -11,7 +11,7 @@ let currentPosition: ControlPosition = "top-right";
 export const plugin: GeoLibrePlugin<GeoAiControl> = {
   id: "geoai-geolibre",
   name: "GeoAI Segment Anything",
-  version: "0.2.0",
+  version: "0.3.0",
   activate(app: GeoLibreAppAPI) {
     if (!activeControl) {
       activeControl = new GeoAiControl();

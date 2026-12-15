@@ -2,6 +2,20 @@
 
 All notable changes to `geoai-rs` will be documented in this file.
 
+## [0.3.0] - 2026-12-14
+
+Completes roadmap milestones M5, M6, and M7 ([Issue #18](https://github.com/opengeos/geoai-rs/issues/18)) across WebAssembly size optimization, multi-model parity in Python/MCP/CLI, opt-in ONNX CLI commands, COG tile prefetching, live browser playground, one-line installers, and benchmarks.
+
+### Highlights
+
+- **Smaller & Faster WebAssembly (`geoai-wasm`)**: Gated `tokenizers` / CLIP / SigLIP behind `geoai-candle`'s `vision-text` feature (omitted from `wasm`), trimming `geoai-wasm` (`wasm-release`) to `9.31 MiB` raw / `3.30 MiB` gzipped, and added `[profile.wasm-dev]` so fast local `node js/build.mjs web dev` builds link cleanly.
+- **Faster Releases & Apple Silicon Acceleration**: Switched `[profile.wheel]` to `lto = "thin"`, added `Swatinem/rust-cache` and wheel `pytest` smoke tests in `.github/workflows/release-build.yml`, and enabled `--features accelerate` on prebuilt `aarch64-apple-darwin` CLI binaries and Python wheels.
+- **Python Ergonomics & Multi-Model Parity (`geoai-rs` on PyPI)**: Added PEP 561 type stubs (`py.typed` + `_geoai.pyi`), `os.PathLike` support, resolved output `crs`, `to_geodataframe()` (`pip install "geoai-rs[geo]"`), and `change_detect()`, `semantic_segment()`, and `classify()` bindings alongside `Segmenter`.
+- **MCP Multi-Model Parity (`geoai-mcp`)**: Added `change_detect_rasters`, `semantic_segment_raster`, and `classify_raster` tools with model caching and `--output-dir` sandboxing, plus `family` metadata in `list_models`.
+- **Unified `geoai models` & Opt-In ONNX CLI (`--features ort`)**: Expanded `geoai models list | download | path` across SAM, DINOv2, SegFormer, CLIP, and SigLIP, and added opt-in `--onnx-encoder`/`--onnx-decoder` (SAM 2/3), `semantic-segment --onnx`, and `geoai detect` (with optional `--refine-sam`).
+- **COG Tile Prefetching**: Overlapped multi-tile raster reads on a bounded scoped background thread in `auto_mask_raster`, `semantic_segment_raster`, and `change_detect_rasters` while preserving deterministic tile order.
+- **Live Browser Playground, One-Line Installers & Benchmarks**: Added the zero-backend WASM playground at <https://rust.opengeoai.org/demo/>, SHA-256 integrity-checked CLI installers (`https://rust.opengeoai.org/install.sh` and `install.ps1`), `[package.metadata.binstall]` for `cargo binstall geoai-cli`, and reproducible benchmarks in `docs/benchmarks.md`.
+
 ## [0.2.0] - 2026-12-14
 
 Completes roadmap milestones M3 and M4 across MCP, WebAssembly, Python bindings, additional pure-Rust Candle vision models, and the optional ONNX Runtime backend.
