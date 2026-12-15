@@ -240,7 +240,8 @@ export class GeoAiControl implements MapLibreControlLike {
     if (this.initInFlight) {
       return this.initInFlight;
     }
-    const run = (async () => {
+    let run: Promise<boolean> | null = null;
+    run = (async () => {
       try {
         this.setStatus("Loading MobileSAM weights into Web Worker...");
         if (!this.client) {
