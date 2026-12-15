@@ -1,6 +1,8 @@
+import inspect
 import struct
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import geoai_rs
@@ -197,8 +199,68 @@ def test_invalid_model_name_raises_value_error() -> None:
 
 
 def test_segment_array_rejects_non_uint8() -> None:
-    import numpy as np
-
     seg = object.__new__(geoai_rs.Segmenter)
     with pytest.raises(TypeError, match="expected a uint8 RGB array"):
         seg.segment_array(np.zeros((16, 16, 3), dtype=np.float32), points=[(8.0, 8.0)])
+
+
+def test_geo_result_geo_interface() -> None:
+    fc = {"type": "FeatureCollection", "features": []}
+    res = geoai_rs.GeoResult({"feature_count": 0, "geojson": fc, "crs": "EPSG:4326"})
+    assert isinstance(res, dict)
+    assert res.__geo_interface__ == fc
+
+    no_gj = geoai_rs.GeoResult({"feature_count": 0})
+    with pytest.raises(AttributeError, match="inline 'geojson'"):
+        _ = no_gj.__geo_interface__
+
+
+def test_segment_and_auto_mask_expose_explicit_signatures() -> None:
+    seg_params = inspect.signature(geoai_rs.segment).parameters
+    assert "points" in seg_params and "dst_crs" in seg_params
+    assert all(p.kind != inspect.Parameter.VAR_KEYWORD for p in seg_params.values())
+    am_params = inspect.signature(geoai_rs.auto_mask).parameters
+    assert "aoi" in am_params and "points_per_side" in am_params
+    assert all(p.kind != inspect.Parameter.VAR_KEYWORD for p in am_params.values())
+
+
+def test_stateful_classes_and_search_validation(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown DINOv2 model"):
+        geoai_rs.ChangeDetector(model="bad-dino")
+    with pytest.raises(ValueError, match="require `weights`"):
+        geoai_rs.SemanticSegmenter(model="segformer-b0")
+    with pytest.raises(ValueError, match="both weights and tokenizer"):
+        geoai_rs.ZeroShotClassifier(weights=tmp_path / "clip.safetensors")
+
+    tif = tmp_path / "sample.tif"
+    _write_minimal_geotiff(tif)
+    shared = tmp_path / "same.gpkg"
+    with pytest.raises(ValueError, match="must be distinct files"):
+        geoai_rs.change_detect(tif, tif, shared, polygons_path=shared)
+    with pytest.raises(ValueError, match="query must be non-empty"):
+        geoai_rs.search(tif, "   ")
+    with pytest.raises(ValueError, match="top_k must be non-zero"):
+        geoai_rs.search(tif, "solar panels", top_k=0)
+
+
+def test_stateful_classes_reject_non_uint8_arrays() -> None:
+    u8 = np.zeros((16, 16, 3), dtype=np.uint8)
+    f32 = np.zeros((16, 16, 3), dtype=np.float32)
+
+    cd = object.__new__(geoai_rs.ChangeDetector)
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        cd.embed_array(f32)
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        cd.change_detect_arrays(f32, u8)
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        cd.change_detect_arrays(u8, f32)
+
+    sem = object.__new__(geoai_rs.SemanticSegmenter)
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        sem.segment_array(f32)
+
+    zs = object.__new__(geoai_rs.ZeroShotClassifier)
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        zs.classify_array(f32, ["buildings"])
+    with pytest.raises(TypeError, match="expected a uint8 RGB array"):
+        zs.rank_arrays([f32], "buildings")
