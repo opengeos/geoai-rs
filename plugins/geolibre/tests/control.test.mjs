@@ -45,3 +45,29 @@ test("plugin.activate is idempotent and does not add duplicate map controls", ()
   plugin.deactivate(fakeApp);
   assert.equal(removed.length, 1);
 });
+
+test("GeoAiControl.initWasm re-initializes when the underlying worker client failed", async () => {
+  const ctrl = new GeoAiControl({ mode: "wasm" });
+  let initCalls = 0;
+  let failed = true;
+  ctrl.client = {
+    get failed() {
+      return failed;
+    },
+    async initFromUrl() {
+      initCalls += 1;
+      failed = false;
+      return { modelSlug: "mobile-sam", version: "0.3.1" };
+    },
+  };
+  ctrl.modelLoaded = true;
+
+  const ok = await ctrl.initWasm();
+  assert.equal(ok, true);
+  assert.equal(initCalls, 1);
+
+  // Subsequent call while healthy must reuse the loaded session.
+  const ok2 = await ctrl.initWasm();
+  assert.equal(ok2, true);
+  assert.equal(initCalls, 1);
+});

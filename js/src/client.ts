@@ -86,6 +86,11 @@ export class GeoAiWorkerClient {
     return worker;
   }
 
+  /** Whether the underlying Web Worker has crashed and requires re-initialization. */
+  get failed(): boolean {
+    return this.workerError !== null;
+  }
+
   private rejectAllPending(err: Error): void {
     for (const call of this.pending.values()) {
       call.reject(err);

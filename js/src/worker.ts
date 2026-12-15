@@ -98,5 +98,7 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
       const resp: WorkerResponse = { id: req.id, ok: false, error: message };
       workerScope.postMessage(resp);
     }
+  }).catch(() => {
+    // Keep the request queue alive even if posting a response throws.
   });
 };

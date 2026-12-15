@@ -234,7 +234,7 @@ export class GeoAiControl implements MapLibreControlLike {
       this.setStatus(`Backend mode active (${this.backendUrl}).`);
       return false;
     }
-    if (this.modelLoaded && this.client) {
+    if (this.modelLoaded && this.client && !this.client.failed) {
       return true;
     }
     if (this.initInFlight) {
@@ -299,7 +299,7 @@ export class GeoAiControl implements MapLibreControlLike {
     }
     this.encodeInFlight = true;
     try {
-      if (!this.modelLoaded || !this.client) {
+      if (!this.modelLoaded || !this.client || this.client.failed) {
         const ok = await this.initWasm();
         if (!ok) return;
       }
