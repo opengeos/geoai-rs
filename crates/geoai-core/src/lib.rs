@@ -23,7 +23,7 @@ pub use error::{Error, Result};
 pub use image::{ImageTile, Mask, PixelBox};
 pub use normalize::{BandStretch, compute_rgb_ranges, normalize_rgb_f32};
 pub use prompt::{PixelPrompt, Prompt};
-pub use segmenter::{SegmentOptions, Segmenter};
+pub use segmenter::{SegmentOptions, Segmenter, compute_stability_score_rect};
 pub use tile_grid::{PixelWindow, TileGrid, TileGridConfig};
 pub use transform::GeoTransform;
 pub use vision::{

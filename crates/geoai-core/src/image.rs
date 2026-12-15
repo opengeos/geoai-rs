@@ -263,23 +263,28 @@ impl Mask {
                 }
             }
         }
-        let union = self_area + other_area - inter;
+        let union = (self_area as u128 + other_area as u128).saturating_sub(inter as u128);
         if union == 0 {
             0.0
         } else {
-            inter as f32 / union as f32
+            (inter as f64 / union as f64) as f32
         }
     }
 
     /// Extracts the mask cropped tightly to `bbox` in row-major order.
     pub fn crop(&self, bbox: PixelBox) -> Vec<bool> {
+        let c0 = bbox.col_min.min(self.width);
+        let r0 = bbox.row_min.min(self.height);
         let c1 = bbox.col_max.min(self.width);
         let r1 = bbox.row_max.min(self.height);
-        let w = c1.saturating_sub(bbox.col_min);
-        let h = r1.saturating_sub(bbox.row_min);
+        let w = c1.saturating_sub(c0);
+        let h = r1.saturating_sub(r0);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(w * h);
-        for row in bbox.row_min..r1 {
-            let start = row * self.width + bbox.col_min;
+        for row in r0..r1 {
+            let start = row * self.width + c0;
             out.extend_from_slice(&self.data[start..start + w]);
         }
         out
@@ -405,5 +410,53 @@ mod tests {
         let mut mask = Mask::new(2, 2, vec![true, true, true, false], 0.9).unwrap();
         mask.apply_valid_mask(&[true, false, true, true]).unwrap();
         assert_eq!(mask.data(), &[true, false, true, false]);
+    }
+
+    #[test]
+    fn mask_crop_handles_out_of_bounds_and_inverted_boxes() {
+        let mask = Mask::new(10, 10, vec![true; 100], 0.9).unwrap();
+        assert!(
+            mask.crop(PixelBox {
+                col_min: 15,
+                row_min: 9,
+                col_max: 20,
+                row_max: 10,
+            })
+            .is_empty()
+        );
+        assert!(
+            mask.crop(PixelBox {
+                col_min: usize::MAX,
+                row_min: 0,
+                col_max: usize::MAX,
+                row_max: 1,
+            })
+            .is_empty()
+        );
+        assert!(
+            mask.crop(PixelBox {
+                col_min: 8,
+                row_min: 8,
+                col_max: 4,
+                row_max: 4,
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn mask_iou_with_boxes_handles_inconsistent_and_large_areas() {
+        let mask = Mask::new(2, 2, vec![true; 4], 0.9).unwrap();
+        let full = PixelBox {
+            col_min: 0,
+            row_min: 0,
+            col_max: 2,
+            row_max: 2,
+        };
+        // Should not underflow or overflow even with mismatched caller-supplied areas.
+        let iou_small = mask.iou_with_boxes(full, 0, &mask, full, 0);
+        assert_eq!(iou_small, 0.0);
+        let iou_huge = mask.iou_with_boxes(full, usize::MAX, &mask, full, usize::MAX);
+        assert!(iou_huge.is_finite() && iou_huge >= 0.0);
     }
 }

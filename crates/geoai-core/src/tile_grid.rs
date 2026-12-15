@@ -79,12 +79,21 @@ impl TileGrid {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfig`] when the window has zero extent, `tile_size == 0`,
-    /// or `overlap >= tile_size`.
+    /// or `overlap >= tile_size`, or [`Error::DimensionOverflow`] when `col_off + width`
+    /// or `row_off + height` overflows `usize`.
     pub fn for_window(aoi: PixelWindow, config: TileGridConfig) -> Result<Self> {
         if aoi.width == 0 || aoi.height == 0 {
             return Err(Error::InvalidConfig(
                 "raster or AOI dimensions must be non-zero".into(),
             ));
+        }
+        if aoi.col_off.checked_add(aoi.width).is_none()
+            || aoi.row_off.checked_add(aoi.height).is_none()
+        {
+            return Err(Error::DimensionOverflow {
+                width: aoi.width,
+                height: aoi.height,
+            });
         }
         if config.tile_size == 0 {
             return Err(Error::InvalidConfig("tile_size must be non-zero".into()));
@@ -108,6 +117,13 @@ impl TileGrid {
         self.config
     }
 
+    /// Returns the total number of tiles in `O(1)` without allocating windows.
+    #[must_use]
+    pub fn tile_count(&self) -> usize {
+        axis_count(self.aoi.width, self.config)
+            .saturating_mul(axis_count(self.aoi.height, self.config))
+    }
+
     /// Generates row-major overlapping tile windows covering the AOI.
     pub fn windows(&self) -> Vec<PixelWindow> {
         let cols = axis_ranges(self.aoi.col_off, self.aoi.width, self.config);
@@ -127,17 +143,26 @@ impl TileGrid {
     }
 }
 
+fn axis_count(len: usize, cfg: TileGridConfig) -> usize {
+    if len <= cfg.tile_size {
+        return 1;
+    }
+    let stride = cfg.tile_size - cfg.overlap;
+    let remaining = len - cfg.tile_size;
+    1 + remaining.div_ceil(stride)
+}
+
 fn axis_ranges(start: usize, len: usize, cfg: TileGridConfig) -> Vec<(usize, usize)> {
     if len <= cfg.tile_size {
         return vec![(start, len)];
     }
     let stride = cfg.tile_size - cfg.overlap;
     let end = start + len;
-    let mut ranges = Vec::new();
+    let last_start = end - cfg.tile_size;
+    let mut ranges = Vec::with_capacity(axis_count(len, cfg));
     let mut pos = start;
     loop {
-        if pos + cfg.tile_size >= end {
-            let last_start = end - cfg.tile_size;
+        if pos >= last_start {
             if ranges.last().copied() != Some((last_start, cfg.tile_size)) {
                 ranges.push((last_start, cfg.tile_size));
             }
@@ -214,5 +239,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn for_window_rejects_overflow_and_handles_high_offsets() {
+        let cfg = TileGridConfig {
+            tile_size: 1024,
+            overlap: 128,
+        };
+        assert!(
+            TileGrid::for_window(
+                PixelWindow {
+                    col_off: usize::MAX - 10,
+                    row_off: 0,
+                    width: 20,
+                    height: 10,
+                },
+                cfg
+            )
+            .is_err()
+        );
+
+        let high = TileGrid::for_window(
+            PixelWindow {
+                col_off: usize::MAX - 2000,
+                row_off: usize::MAX - 1500,
+                width: 2000,
+                height: 1500,
+            },
+            cfg,
+        )
+        .unwrap();
+        let windows = high.windows();
+        assert_eq!(high.tile_count(), windows.len());
+        assert_eq!(windows.len(), 6);
+        assert_eq!(windows.last().unwrap().end_col(), usize::MAX);
+        assert_eq!(windows.last().unwrap().end_row(), usize::MAX);
+    }
+
+    #[test]
+    fn tile_count_matches_windows_len() {
+        for (w, h, ts, ov) in [
+            (1, 1, 1024, 128),
+            (1024, 1024, 1024, 128),
+            (1025, 1025, 1024, 128),
+            (2000, 1500, 1024, 128),
+            (5000, 3000, 512, 64),
+        ] {
+            let grid = TileGrid::new(
+                w,
+                h,
+                TileGridConfig {
+                    tile_size: ts,
+                    overlap: ov,
+                },
+            )
+            .unwrap();
+            assert_eq!(grid.tile_count(), grid.windows().len());
+        }
     }
 }

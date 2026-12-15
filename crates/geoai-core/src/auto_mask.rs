@@ -95,11 +95,7 @@ pub fn nms_masks(masks: Vec<Mask>, iou_thresh: f32) -> Vec<Mask> {
             Some((m, b, area))
         })
         .collect();
-    indexed.sort_by(|a, b| {
-        b.0.score()
-            .partial_cmp(&a.0.score())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    indexed.sort_by(|a, b| cmp_score_desc(a.0.score(), b.0.score()));
 
     let mut kept: Vec<(Mask, PixelBox, usize)> = Vec::new();
     for (candidate, cand_box, cand_area) in indexed {
@@ -149,6 +145,15 @@ pub fn auto_mask_tile_with_valid<S: Segmenter>(
     valid_mask: Option<&[bool]>,
     config: &AutoMaskConfig,
 ) -> Result<Vec<Mask>> {
+    let expected_pixels = tile.width() * tile.height();
+    if let Some(valid) = valid_mask
+        && valid.len() != expected_pixels
+    {
+        return Err(Error::BufferSize {
+            expected: expected_pixels,
+            actual: valid.len(),
+        });
+    }
     let grid = build_point_grid(tile.width(), tile.height(), config.points_per_side)?;
     let embeddings = segmenter.encode_tile(tile)?;
     let decode_opts = SegmentOptions {
@@ -159,13 +164,28 @@ pub fn auto_mask_tile_with_valid<S: Segmenter>(
 
     let mut candidates = Vec::new();
     for prompt in grid {
+        if let (
+            Some(valid),
+            PixelPrompt::Point {
+                col,
+                row,
+                foreground: _,
+            },
+        ) = (valid_mask, prompt)
+        {
+            let c = (col.floor() as usize).min(tile.width() - 1);
+            let r = (row.floor() as usize).min(tile.height() - 1);
+            if !valid[r * tile.width() + c] {
+                continue;
+            }
+        }
         let masks = segmenter.decode(&embeddings, &[prompt], &decode_opts)?;
         for mut mask in masks {
-            if mask.score() < config.pred_iou_thresh {
+            if !mask.score().is_finite() || mask.score() < config.pred_iou_thresh {
                 continue;
             }
             if let Some(stab) = mask.stability_score()
-                && stab < config.stability_score_thresh
+                && (!stab.is_finite() || stab < config.stability_score_thresh)
             {
                 continue;
             }
@@ -180,6 +200,15 @@ pub fn auto_mask_tile_with_valid<S: Segmenter>(
     }
 
     Ok(nms_masks(candidates, config.box_nms_thresh))
+}
+
+fn cmp_score_desc(a: f32, b: f32) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
 }
 
 #[cfg(test)]
@@ -271,5 +300,81 @@ mod tests {
                 foreground: true,
             }
         );
+    }
+
+    #[test]
+    fn nms_masks_handles_nan_scores_without_panicking() {
+        let mut masks = Vec::new();
+        for i in 0..25 {
+            let score = if i % 5 == 0 {
+                f32::NAN
+            } else {
+                0.5 + (i as f32) * 0.01
+            };
+            masks.push(Mask::new(4, 4, vec![true; 16], score).unwrap());
+        }
+        let kept = nms_masks(masks, 0.9);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].score().is_finite());
+    }
+
+    #[test]
+    fn auto_mask_validates_valid_mask_early_skips_nodata_and_filters_nan() {
+        struct NanAndCountSeg {
+            encode_calls: usize,
+            decode_calls: usize,
+            return_nan: bool,
+        }
+        impl Segmenter for NanAndCountSeg {
+            type Embeddings = (usize, usize);
+            fn encode_tile(&mut self, tile: &ImageTile) -> Result<Self::Embeddings> {
+                self.encode_calls += 1;
+                Ok((tile.width(), tile.height()))
+            }
+            fn decode(
+                &mut self,
+                &(w, h): &Self::Embeddings,
+                _prompts: &[PixelPrompt],
+                _options: &SegmentOptions,
+            ) -> Result<Vec<Mask>> {
+                self.decode_calls += 1;
+                let score = if self.return_nan { f32::NAN } else { 0.95 };
+                Ok(vec![
+                    Mask::new(w, h, vec![true; w * h], score)?.with_stability_score(0.95),
+                ])
+            }
+        }
+
+        let gt = GeoTransform::north_up(0.0, 4.0, 1.0, 1.0);
+        let tile = ImageTile::new(4, 4, vec![0; 4 * 4 * 3], gt).unwrap();
+        let cfg = AutoMaskConfig {
+            points_per_side: 2,
+            min_mask_region_area: 1,
+            ..Default::default()
+        };
+
+        // Wrong valid_mask length fails BEFORE encode_tile is called.
+        let mut seg = NanAndCountSeg {
+            encode_calls: 0,
+            decode_calls: 0,
+            return_nan: false,
+        };
+        let err = auto_mask_tile_with_valid(&mut seg, &tile, Some(&[true; 3]), &cfg);
+        assert!(err.is_err());
+        assert_eq!(seg.encode_calls, 0);
+
+        // All-NoData valid_mask skips all grid point decodes.
+        let masks = auto_mask_tile_with_valid(&mut seg, &tile, Some(&[false; 16]), &cfg).unwrap();
+        assert!(masks.is_empty());
+        assert_eq!(seg.decode_calls, 0);
+
+        // NaN scores are rejected instead of bypassing pred_iou_thresh.
+        let mut nan_seg = NanAndCountSeg {
+            encode_calls: 0,
+            decode_calls: 0,
+            return_nan: true,
+        };
+        let masks = auto_mask_tile_with_valid(&mut nan_seg, &tile, None, &cfg).unwrap();
+        assert!(masks.is_empty());
     }
 }

@@ -132,7 +132,7 @@ impl CandleClip {
             CandleError::InvalidConfig(format!("failed parsing CLIP tokenizer: {e}"))
         })?;
         let dev = resolve_device(device)?;
-        let vb = VarBuilder::from_buffered_safetensors(weights_bytes.to_vec(), DType::F32, &dev)?;
+        let vb = VarBuilder::from_slice_safetensors(weights_bytes, DType::F32, &dev)?;
         Self::from_var_builder(ClipConfig::vit_base_patch32(), vb, tokenizer, dev)
     }
 
@@ -216,6 +216,58 @@ impl ZeroShotClassifier for CandleClip {
         let probs = softmax_slice(&raw_logits);
         Ok(build_sorted_scores(labels, &raw_logits, &probs))
     }
+
+    fn rank_tiles(
+        &mut self,
+        tiles: &[&ImageTile],
+        query: &str,
+    ) -> geoai_core::Result<Vec<(usize, f32)>> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        const BATCH_SIZE: usize = 16;
+        let input_ids = self
+            .tokenize_batch(&[query])
+            .map_err(CandleError::into_core)?;
+        let mut ranked = Vec::with_capacity(tiles.len());
+        for (chunk_idx, chunk) in tiles.chunks(BATCH_SIZE).enumerate() {
+            let mut batch_tensors = Vec::with_capacity(chunk.len());
+            for tile in chunk {
+                batch_tensors.push(
+                    preprocess_rgb_imagenet(
+                        tile,
+                        self.image_size,
+                        self.image_size,
+                        CLIP_MEAN,
+                        CLIP_STD,
+                        &self.device,
+                    )
+                    .map_err(CandleError::into_core)?,
+                );
+            }
+            let pixel_batch =
+                Tensor::cat(&batch_tensors, 0).map_err(|e| CandleError::Candle(e).into_core())?;
+            let (_logits_per_text, logits_per_image) = self
+                .model
+                .forward(&pixel_batch, &input_ids)
+                .map_err(|e| CandleError::Candle(e).into_core())?;
+            let scores = logits_per_image
+                .squeeze(1)
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| CandleError::Candle(e).into_core())?;
+            let base = chunk_idx * BATCH_SIZE;
+            for (offset, score) in scores.into_iter().enumerate() {
+                ranked.push((base + offset, score));
+            }
+        }
+        ranked.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.1.total_cmp(&a.1),
+        });
+        Ok(ranked)
+    }
 }
 
 /// Pure-Rust Candle SigLIP zero-shot classifier implementing [`ZeroShotClassifier`].
@@ -270,7 +322,7 @@ impl CandleSigLip {
             CandleError::InvalidConfig(format!("failed parsing SigLIP tokenizer: {e}"))
         })?;
         let dev = resolve_device(device)?;
-        let vb = VarBuilder::from_buffered_safetensors(weights_bytes.to_vec(), DType::F32, &dev)?;
+        let vb = VarBuilder::from_slice_safetensors(weights_bytes, DType::F32, &dev)?;
         Self::from_var_builder(SigLipConfig::base_patch16_224(), vb, tokenizer, dev)
     }
 
@@ -325,14 +377,14 @@ impl ZeroShotClassifier for CandleSigLip {
         )
         .map_err(CandleError::into_core)?;
         // HF SigLIP uses padding="max_length" and unmasked final-token pooling, so every
-        // sequence is padded to `self.max_seq_len` for batch-independent scores.
+        // sequence is padded to `self.max_seq_len` while preserving the terminal `</s>` token.
         let input_ids = tokenize_padded(
             &self.tokenizer,
             labels,
             self.pad_id,
             self.max_seq_len,
             true,
-            false,
+            true,
             &self.device,
         )
         .map_err(CandleError::into_core)?;
@@ -350,6 +402,65 @@ impl ZeroShotClassifier for CandleSigLip {
             .map(|&x| 1.0 / (1.0 + (-x).exp()))
             .collect();
         Ok(build_sorted_scores(labels, &raw_logits, &probs))
+    }
+
+    fn rank_tiles(
+        &mut self,
+        tiles: &[&ImageTile],
+        query: &str,
+    ) -> geoai_core::Result<Vec<(usize, f32)>> {
+        if tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        const BATCH_SIZE: usize = 16;
+        let input_ids = tokenize_padded(
+            &self.tokenizer,
+            &[query],
+            self.pad_id,
+            self.max_seq_len,
+            true,
+            true,
+            &self.device,
+        )
+        .map_err(CandleError::into_core)?;
+        let mut ranked = Vec::with_capacity(tiles.len());
+        for (chunk_idx, chunk) in tiles.chunks(BATCH_SIZE).enumerate() {
+            let mut batch_tensors = Vec::with_capacity(chunk.len());
+            for tile in chunk {
+                batch_tensors.push(
+                    preprocess_rgb_imagenet(
+                        tile,
+                        self.image_size,
+                        self.image_size,
+                        SIGLIP_MEAN,
+                        SIGLIP_STD,
+                        &self.device,
+                    )
+                    .map_err(CandleError::into_core)?,
+                );
+            }
+            let pixel_batch =
+                Tensor::cat(&batch_tensors, 0).map_err(|e| CandleError::Candle(e).into_core())?;
+            let (_logits_per_text, logits_per_image) = self
+                .model
+                .forward(&pixel_batch, &input_ids)
+                .map_err(|e| CandleError::Candle(e).into_core())?;
+            let scores = logits_per_image
+                .squeeze(1)
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| CandleError::Candle(e).into_core())?;
+            let base = chunk_idx * BATCH_SIZE;
+            for (offset, score) in scores.into_iter().enumerate() {
+                ranked.push((base + offset, score));
+            }
+        }
+        ranked.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.1.total_cmp(&a.1),
+        });
+        Ok(ranked)
     }
 }
 
@@ -554,5 +665,58 @@ mod tests {
             .unwrap()
             .score;
         assert!((b1 - b2).abs() < 1e-5, "SigLIP score shifted: {b1} vs {b2}");
+
+        // rank_tiles batched override should match single-tile classify_tile logits.
+        let tile2 = ImageTile::new(
+            32,
+            32,
+            vec![40u8; 32 * 32 * 3],
+            GeoTransform::north_up(0.0, 32.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let tiles = [&tile, &tile2];
+        let ranked_clip = clip.rank_tiles(&tiles, "buildings").unwrap();
+        assert_eq!(ranked_clip.len(), 2);
+        for &(idx, score) in &ranked_clip {
+            let single = clip.classify_tile(tiles[idx], &["buildings"]).unwrap()[0].logit;
+            assert!(
+                (score - single).abs() < 1e-4,
+                "CLIP rank_tiles mismatch for tile {idx}: {score} vs {single}"
+            );
+        }
+        assert!(ranked_clip[0].1 >= ranked_clip[1].1);
+
+        let ranked_sig = siglip.rank_tiles(&tiles, "buildings").unwrap();
+        assert_eq!(ranked_sig.len(), 2);
+        for &(idx, score) in &ranked_sig {
+            let single = siglip.classify_tile(tiles[idx], &["buildings"]).unwrap()[0].logit;
+            assert!(
+                (score - single).abs() < 1e-4,
+                "SigLIP rank_tiles mismatch for tile {idx}: {score} vs {single}"
+            );
+        }
+        assert!(ranked_sig[0].1 >= ranked_sig[1].1);
+    }
+
+    #[test]
+    fn tokenize_padded_preserves_terminal_eos_for_siglip_long_prompts() {
+        let tok = test_tokenizer();
+        // 5 tokens ending with "water" (id = 4); truncating to max_seq_len = 4 with
+        // preserve_terminal_token = true must retain the terminal token in slot 3.
+        let ids = tokenize_padded(
+            &tok,
+            &["buildings forest buildings buildings water"],
+            1,
+            4,
+            true,
+            true,
+            &Device::Cpu,
+        )
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<u32>()
+        .unwrap();
+        assert_eq!(ids, vec![2, 3, 2, 4]);
     }
 }

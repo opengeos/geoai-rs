@@ -257,34 +257,56 @@ impl CandleSam {
         )?;
 
         let num_masks = low_res_masks.dim(1)?;
+        let low_res_h = low_res_masks.dim(2)?;
+        let low_res_w = low_res_masks.dim(3)?;
+        let valid_w = ((low_res_w as f64 * embeddings.resized_width as f64 / IMAGE_SIZE as f64)
+            .round() as usize)
+            .clamp(1, low_res_w);
+        let valid_h = ((low_res_h as f64 * embeddings.resized_height as f64 / IMAGE_SIZE as f64)
+            .round() as usize)
+            .clamp(1, low_res_h);
         let ious = iou_preds.get(0)?.to_vec1::<f32>()?;
 
-        // Compute stability scores on the 256x256 decoder logits (matching
-        // candle-transformers' SAM implementation, 16x cheaper than full-res).
+        // Compute stability scores on only the unpadded sub-rectangle of the 256x256
+        // decoder logits so zero-padded regions on non-square tiles never corrupt scores.
         let mut stabilities = Vec::with_capacity(num_masks);
         let low_res_flat = low_res_masks.get(0)?.to_device(&Device::Cpu)?;
         for m in 0..num_masks {
             let logits = low_res_flat.get(m)?.flatten_all()?.to_vec1::<f32>()?;
-            stabilities.push(compute_stability_score(
+            stabilities.push(geoai_core::compute_stability_score_rect(
                 &logits,
+                low_res_w,
+                valid_w,
+                valid_h,
                 options.mask_threshold,
                 options.stability_score_offset,
             ));
         }
 
         // Post-process masks on-device: upsample to 1024x1024 -> crop unpadded region ->
-        // make contiguous before bilinear resize -> resize to original tile -> threshold to u8.
-        let upsampled = low_res_masks
-            .upsample_bilinear2d(IMAGE_SIZE, IMAGE_SIZE, false)?
-            .i((
-                ..,
-                ..,
-                ..embeddings.resized_height,
-                ..embeddings.resized_width,
-            ))?
-            .contiguous()?
-            .upsample_bilinear2d(embeddings.original_height, embeddings.original_width, false)?
-            .get(0)?;
+        // resize to original tile (skipping no-op crops/resizes) -> threshold to u8.
+        let upsampled_1024 = low_res_masks.upsample_bilinear2d(IMAGE_SIZE, IMAGE_SIZE, false)?;
+        let unpadded =
+            if embeddings.resized_height == IMAGE_SIZE && embeddings.resized_width == IMAGE_SIZE {
+                upsampled_1024
+            } else {
+                upsampled_1024.i((
+                    ..,
+                    ..,
+                    ..embeddings.resized_height,
+                    ..embeddings.resized_width,
+                ))?
+            };
+        let upsampled = if embeddings.original_height == embeddings.resized_height
+            && embeddings.original_width == embeddings.resized_width
+        {
+            unpadded.get(0)?
+        } else {
+            unpadded
+                .contiguous()?
+                .upsample_bilinear2d(embeddings.original_height, embeddings.original_width, false)?
+                .get(0)?
+        };
         let thresh =
             Tensor::new(options.mask_threshold, &self.device)?.broadcast_as(upsampled.shape())?;
         let binary_u8 = upsampled
@@ -363,6 +385,12 @@ impl Segmenter for CandleSam {
                     row,
                     foreground,
                 } => {
+                    if !col.is_finite() || !row.is_finite() {
+                        return Err(CandleError::InvalidPrompt(
+                            "point prompt coordinates must be finite".into(),
+                        )
+                        .into_core());
+                    }
                     points.push(((col * scale_x) as f32, (row * scale_y) as f32, foreground));
                 }
                 PixelPrompt::Box {
@@ -371,11 +399,23 @@ impl Segmenter for CandleSam {
                     col_max,
                     row_max,
                 } => {
+                    if !col_min.is_finite()
+                        || !row_min.is_finite()
+                        || !col_max.is_finite()
+                        || !row_max.is_finite()
+                    {
+                        return Err(CandleError::InvalidPrompt(
+                            "box prompt coordinates must be finite".into(),
+                        )
+                        .into_core());
+                    }
+                    let (x0, x1) = (col_min.min(col_max), col_min.max(col_max));
+                    let (y0, y1) = (row_min.min(row_max), row_min.max(row_max));
                     boxes.push([
-                        (col_min * scale_x) as f32,
-                        (row_min * scale_y) as f32,
-                        (col_max * scale_x) as f32,
-                        (row_max * scale_y) as f32,
+                        (x0 * scale_x) as f32,
+                        (y0 * scale_y) as f32,
+                        (x1 * scale_x) as f32,
+                        (y1 * scale_y) as f32,
                     ]);
                 }
             }
@@ -395,10 +435,11 @@ impl Segmenter for CandleSam {
             all
         };
 
-        masks.sort_by(|a, b| {
-            b.score()
-                .partial_cmp(&a.score())
-                .unwrap_or(std::cmp::Ordering::Equal)
+        masks.sort_by(|a, b| match (a.score().is_nan(), b.score().is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.score().total_cmp(&a.score()),
         });
         Ok(masks)
     }
@@ -417,24 +458,16 @@ pub(crate) fn resized_longest_side(
 }
 
 /// Computes SAM's mask stability score from raw logits.
+#[cfg(test)]
 pub(crate) fn compute_stability_score(logits: &[f32], threshold: f32, offset: f32) -> f32 {
-    let high_thresh = threshold + offset;
-    let low_thresh = threshold - offset;
-    let mut intersections = 0usize;
-    let mut unions = 0usize;
-    for &v in logits {
-        if v > low_thresh {
-            unions += 1;
-            if v > high_thresh {
-                intersections += 1;
-            }
-        }
-    }
-    if unions == 0 {
-        0.0
-    } else {
-        intersections as f32 / unions as f32
-    }
+    geoai_core::compute_stability_score_rect(
+        logits,
+        logits.len(),
+        logits.len(),
+        1,
+        threshold,
+        offset,
+    )
 }
 
 #[cfg(test)]
@@ -457,6 +490,23 @@ mod tests {
         let soft = [2.0, 0.5, -0.5, -2.0];
         // > 1.0: 1 value; > -1.0: 3 values -> 1/3
         assert!((compute_stability_score(&soft, 0.0, 1.0) - (1.0 / 3.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stability_score_rect_ignores_zero_padded_region() {
+        // 4x4 grid where top 4x2 (valid region) has sharp logits (+5/-5) and bottom 4x2
+        // (padded area) has uncertain logits (0.0) that would otherwise tank stability.
+        let mut grid = vec![0.0f32; 16];
+        for v in &mut grid[0..4] {
+            *v = 5.0;
+        }
+        for v in &mut grid[4..8] {
+            *v = -5.0;
+        }
+        let rect_score = geoai_core::compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0);
+        assert!((rect_score - 1.0).abs() < 1e-6);
+        let full_score = compute_stability_score(&grid, 0.0, 1.0);
+        assert!(full_score < 0.5);
     }
 
     /// Opt-in end-to-end parity test against real MobileSAM weights on a clean synthetic

@@ -132,11 +132,21 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
 
         let (class_ids, confidences) =
             logits_to_semantic(logits, num_classes, lw, lh, tile.width(), tile.height());
-        let class_names = self.metadata.class_names(num_classes);
+        let (out_classes, class_names) = if num_classes == 1 {
+            let mut names = self.metadata.class_names(2);
+            if self.metadata.id2label.len() == 1
+                && let Some(fg) = self.metadata.id2label.get("0").cloned()
+            {
+                names = vec!["background".into(), fg];
+            }
+            (2, names)
+        } else {
+            (num_classes, self.metadata.class_names(num_classes))
+        };
         SemanticMap::new(
             tile.width(),
             tile.height(),
-            num_classes,
+            out_classes,
             class_ids,
             confidences,
             class_names,
@@ -372,12 +382,23 @@ impl OrtImageClassifier {
                 "configured classifier output `{output_name}` not found in model outputs"
             ))
         })?;
-        let (_, logits) = out_val.try_extract_tensor::<f32>()?;
-        if logits.is_empty() {
-            return Err(OrtError::InvalidOutput(
-                "empty classification logits".into(),
-            ));
+        let (out_shape, logits) = out_val.try_extract_tensor::<f32>()?;
+        let num_classes = match out_shape.as_ref() {
+            [c] if *c > 0 => *c as usize,
+            [1, c] if *c > 0 => *c as usize,
+            _ => {
+                return Err(OrtError::InvalidOutput(format!(
+                    "expected 1D [C] or 2D [1, C] classification logits, got {out_shape:?}"
+                )));
+            }
+        };
+        if logits.len() < num_classes {
+            return Err(OrtError::InvalidOutput(format!(
+                "classification logits length {} smaller than expected {num_classes}",
+                logits.len()
+            )));
         }
+        let logits = &logits[..num_classes];
         if logits.iter().any(|v| !v.is_finite()) {
             return Err(OrtError::InvalidOutput(
                 "classification logits contain non-finite values".into(),
@@ -415,6 +436,20 @@ pub(crate) fn logits_to_semantic(
     let mut confidences = Vec::with_capacity(dst_w * dst_h);
     let mut row_vals = vec![0.0f32; num_classes];
 
+    // Precompute horizontal bilinear interpolation parameters once instead of per row.
+    let x_interp: Vec<(usize, usize, f32)> = (0..dst_w)
+        .map(|c| {
+            let sx = if lw == dst_w {
+                c as f32
+            } else {
+                ((c as f32 + 0.5) * lw as f32 / dst_w as f32 - 0.5).clamp(0.0, (lw - 1) as f32)
+            };
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(lw - 1);
+            (x0, x1, sx - x0 as f32)
+        })
+        .collect();
+
     for r in 0..dst_h {
         let sy = if lh == dst_h {
             r as f32
@@ -425,16 +460,25 @@ pub(crate) fn logits_to_semantic(
         let y1 = (y0 + 1).min(lh - 1);
         let fy = sy - y0 as f32;
 
-        for c in 0..dst_w {
-            let sx = if lw == dst_w {
-                c as f32
-            } else {
-                ((c as f32 + 0.5) * lw as f32 / dst_w as f32 - 0.5).clamp(0.0, (lw - 1) as f32)
-            };
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(lw - 1);
-            let fx = sx - x0 as f32;
+        if num_classes == 1 {
+            let plane = &logits[..hw];
+            for &(x0, x1, fx) in &x_interp {
+                let top = plane[y0 * lw + x0] * (1.0 - fx) + plane[y0 * lw + x1] * fx;
+                let bot = plane[y1 * lw + x0] * (1.0 - fx) + plane[y1 * lw + x1] * fx;
+                let v = top * (1.0 - fy) + bot * fy;
+                let p = sigmoid(v);
+                if v > 0.0 {
+                    class_ids.push(1u16);
+                    confidences.push(p.clamp(0.0, 1.0));
+                } else {
+                    class_ids.push(0u16);
+                    confidences.push((1.0 - p).clamp(0.0, 1.0));
+                }
+            }
+            continue;
+        }
 
+        for &(x0, x1, fx) in &x_interp {
             let mut best_c = 0usize;
             let mut max_v = f32::NEG_INFINITY;
             for (ch, slot) in row_vals.iter_mut().enumerate() {
@@ -477,12 +521,12 @@ pub(crate) fn decode_detr_outputs(
             "expected [1, Q, C] logits and [1, Q, 4] boxes, got {l_shape:?} and {b_shape:?}"
         )));
     }
-    if l_shape[0] == 0 || b_shape[0] == 0 || l_shape[2] == 0 {
+    if l_shape[0] != 1 || b_shape[0] != 1 || l_shape[1] != b_shape[1] || l_shape[2] == 0 {
         return Err(OrtError::InvalidOutput(format!(
-            "empty detector output shapes: {l_shape:?} and {b_shape:?}"
+            "mismatched or empty detector output shapes: {l_shape:?} and {b_shape:?}"
         )));
     }
-    let num_queries = l_shape[1].min(b_shape[1]);
+    let num_queries = l_shape[1];
     let num_classes = l_shape[2];
     let needed_logits = num_queries
         .checked_mul(num_classes)
@@ -514,28 +558,47 @@ pub(crate) fn decode_detr_outputs(
     let names = metadata.class_names(num_classes);
 
     let mut dets = Vec::new();
+    let fg_classes = if has_bg && num_classes > 1 {
+        num_classes - 1
+    } else {
+        num_classes
+    };
     for q in 0..num_queries {
         let q_logits = &logits[q * num_classes..(q + 1) * num_classes];
         // Use softmax for DETR heads with an explicit background/no-object class; use
         // independent per-class sigmoid for multi-label / GroundingDINO-style heads.
-        let probs = if has_bg && num_classes > 1 {
-            softmax(q_logits)
+        let (best_c, best_score) = if has_bg && num_classes > 1 {
+            let max_v = q_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_exp = 0.0f32;
+            for &v in q_logits {
+                sum_exp += (v - max_v).exp();
+            }
+            let mut best_c = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (c, &v) in q_logits[..fg_classes].iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_c = c;
+                }
+            }
+            let score = if sum_exp > 0.0 {
+                (best_v - max_v).exp() / sum_exp
+            } else {
+                0.0
+            };
+            (best_c, score)
         } else {
-            q_logits.iter().copied().map(sigmoid).collect()
+            let mut best_c = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (c, &v) in q_logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_c = c;
+                }
+            }
+            (best_c, sigmoid(best_v))
         };
-
-        let mut best_c = 0usize;
-        let mut best_score = 0.0f32;
-        for (c, &p) in probs.iter().enumerate() {
-            if has_bg && c == num_classes - 1 {
-                continue;
-            }
-            if p > best_score {
-                best_score = p;
-                best_c = c;
-            }
-        }
-        if best_score < score_threshold {
+        if !best_score.is_finite() || best_score < score_threshold {
             continue;
         }
 
@@ -594,12 +657,15 @@ pub(crate) fn decode_detr_outputs(
 fn select_detector_outputs(out_names: &[String]) -> (&String, &String) {
     let logits_idx = out_names
         .iter()
-        .position(|n| n.contains("logit") || n.contains("score"))
+        .position(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("logit") || lower.contains("score")
+        })
         .unwrap_or(0);
     let boxes_idx = out_names
         .iter()
         .enumerate()
-        .find(|&(i, n)| i != logits_idx && n.contains("box"))
+        .find(|&(i, n)| i != logits_idx && n.to_ascii_lowercase().contains("box"))
         .map(|(i, _)| i)
         .unwrap_or_else(|| if logits_idx == 0 { 1 } else { 0 });
     (&out_names[logits_idx], &out_names[boxes_idx])
@@ -610,28 +676,13 @@ fn class_aware_nms(mut dets: Vec<Detection>, iou_thresh: f32) -> Vec<Detection> 
     let mut kept: Vec<Detection> = Vec::new();
     for cand in dets {
         let suppressed = kept.iter().any(|existing| {
-            existing.class_id == cand.class_id && box_iou(existing.bbox, cand.bbox) > iou_thresh
+            existing.class_id == cand.class_id && existing.bbox.iou(&cand.bbox) > iou_thresh
         });
         if !suppressed {
             kept.push(cand);
         }
     }
     kept
-}
-
-fn box_iou(a: PixelBox, b: PixelBox) -> f32 {
-    let x0 = a.col_min.max(b.col_min);
-    let y0 = a.row_min.max(b.row_min);
-    let x1 = a.col_max.min(b.col_max);
-    let y1 = a.row_max.min(b.row_max);
-    if x1 <= x0 || y1 <= y0 {
-        return 0.0;
-    }
-    let inter = ((x1 - x0) * (y1 - y0)) as f32;
-    let area_a = (a.width() * a.height()) as f32;
-    let area_b = (b.width() * b.height()) as f32;
-    let union = area_a + area_b - inter;
-    if union <= 0.0 { 0.0 } else { inter / union }
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -713,5 +764,41 @@ mod tests {
         assert_eq!(ids[0], 0);
         assert_eq!(ids[15], 1);
         assert!(confs.iter().all(|&c| (0.5..=1.0).contains(&c)));
+    }
+
+    #[test]
+    fn logits_to_semantic_handles_binary_single_channel_sigmoid() {
+        let logits = vec![-4.0f32, 4.0, 0.0, 2.0];
+        let (ids, confs) = logits_to_semantic(&logits, 1, 2, 2, 2, 2);
+        assert_eq!(ids, vec![0, 1, 0, 1]);
+        assert!(confs[0] > 0.95);
+        assert!(confs[1] > 0.95);
+    }
+
+    #[test]
+    fn detector_helpers_handle_mixed_case_and_shape_mismatches() {
+        let names = vec!["Boxes".to_string(), "Logits".to_string()];
+        let (l, b) = select_detector_outputs(&names);
+        assert_eq!(l, "Logits");
+        assert_eq!(b, "Boxes");
+
+        let meta = GeoAiOnnxMetadata::default();
+        assert!(
+            decode_detr_outputs(
+                &[1.0; 6],
+                &[1, 3, 2],
+                &[0.5; 8],
+                &[1, 2, 4],
+                BoxFormat::CxcywhNorm,
+                100,
+                100,
+                100,
+                100,
+                &meta,
+                0.5,
+                0.5,
+            )
+            .is_err()
+        );
     }
 }
