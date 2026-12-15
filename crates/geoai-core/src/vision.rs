@@ -271,7 +271,12 @@ pub trait ZeroShotClassifier {
             let score = scores.first().map_or(0.0, |s| s.logit);
             ranked.push((idx, score));
         }
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.1.total_cmp(&a.1),
+        });
         Ok(ranked)
     }
 }

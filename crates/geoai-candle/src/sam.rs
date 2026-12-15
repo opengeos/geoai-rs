@@ -273,7 +273,7 @@ impl CandleSam {
         let low_res_flat = low_res_masks.get(0)?.to_device(&Device::Cpu)?;
         for m in 0..num_masks {
             let logits = low_res_flat.get(m)?.flatten_all()?.to_vec1::<f32>()?;
-            stabilities.push(compute_stability_score_rect(
+            stabilities.push(geoai_core::compute_stability_score_rect(
                 &logits,
                 low_res_w,
                 valid_w,
@@ -457,47 +457,17 @@ pub(crate) fn resized_longest_side(
     (new_w.min(target_longest), new_h.min(target_longest))
 }
 
-/// Computes SAM's mask stability score over the unpadded `valid_w x valid_h`
-/// top-left sub-rectangle of a `stride`-wide logit grid.
-pub(crate) fn compute_stability_score_rect(
-    logits: &[f32],
-    stride: usize,
-    valid_w: usize,
-    valid_h: usize,
-    threshold: f32,
-    offset: f32,
-) -> f32 {
-    let offset = offset.abs();
-    let high_thresh = threshold + offset;
-    let low_thresh = threshold - offset;
-    let mut intersections = 0usize;
-    let mut unions = 0usize;
-    for r in 0..valid_h {
-        let row_start = r * stride;
-        let row_end = (row_start + valid_w).min(logits.len());
-        if row_start >= row_end {
-            break;
-        }
-        for &v in &logits[row_start..row_end] {
-            if v > low_thresh {
-                unions += 1;
-                if v > high_thresh {
-                    intersections += 1;
-                }
-            }
-        }
-    }
-    if unions == 0 {
-        0.0
-    } else {
-        intersections as f32 / unions as f32
-    }
-}
-
 /// Computes SAM's mask stability score from raw logits.
 #[cfg(test)]
 pub(crate) fn compute_stability_score(logits: &[f32], threshold: f32, offset: f32) -> f32 {
-    compute_stability_score_rect(logits, logits.len(), logits.len(), 1, threshold, offset)
+    geoai_core::compute_stability_score_rect(
+        logits,
+        logits.len(),
+        logits.len(),
+        1,
+        threshold,
+        offset,
+    )
 }
 
 #[cfg(test)]
@@ -533,7 +503,7 @@ mod tests {
         for v in &mut grid[4..8] {
             *v = -5.0;
         }
-        let rect_score = compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0);
+        let rect_score = geoai_core::compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0);
         assert!((rect_score - 1.0).abs() < 1e-6);
         let full_score = compute_stability_score(&grid, 0.0, 1.0);
         assert!(full_score < 0.5);

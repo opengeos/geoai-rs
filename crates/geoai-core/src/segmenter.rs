@@ -67,3 +67,41 @@ pub trait Segmenter {
         self.decode(&embeddings, prompts, &SegmentOptions::default())
     }
 }
+
+/// Computes SAM's mask stability score over the unpadded `valid_w x valid_h`
+/// top-left sub-rectangle of a `stride`-wide raw logit grid.
+#[must_use]
+pub fn compute_stability_score_rect(
+    logits: &[f32],
+    stride: usize,
+    valid_w: usize,
+    valid_h: usize,
+    threshold: f32,
+    offset: f32,
+) -> f32 {
+    let offset = offset.abs();
+    let high_thresh = threshold + offset;
+    let low_thresh = threshold - offset;
+    let mut intersections = 0usize;
+    let mut unions = 0usize;
+    for r in 0..valid_h {
+        let row_start = r * stride;
+        let row_end = (row_start + valid_w).min(logits.len());
+        if row_start >= row_end {
+            break;
+        }
+        for &v in &logits[row_start..row_end] {
+            if v > low_thresh {
+                unions += 1;
+                if v > high_thresh {
+                    intersections += 1;
+                }
+            }
+        }
+    }
+    if unions == 0 {
+        0.0
+    } else {
+        intersections as f32 / unions as f32
+    }
+}

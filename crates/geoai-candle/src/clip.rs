@@ -260,7 +260,12 @@ impl ZeroShotClassifier for CandleClip {
                 ranked.push((base + offset, score));
             }
         }
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.1.total_cmp(&a.1),
+        });
         Ok(ranked)
     }
 }
@@ -449,7 +454,12 @@ impl ZeroShotClassifier for CandleSigLip {
                 ranked.push((base + offset, score));
             }
         }
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.1.total_cmp(&a.1),
+        });
         Ok(ranked)
     }
 }
@@ -664,10 +674,28 @@ mod tests {
             GeoTransform::north_up(0.0, 32.0, 1.0, 1.0),
         )
         .unwrap();
-        let ranked_clip = clip.rank_tiles(&[&tile, &tile2], "buildings").unwrap();
+        let tiles = [&tile, &tile2];
+        let ranked_clip = clip.rank_tiles(&tiles, "buildings").unwrap();
         assert_eq!(ranked_clip.len(), 2);
-        let ranked_sig = siglip.rank_tiles(&[&tile, &tile2], "buildings").unwrap();
+        for &(idx, score) in &ranked_clip {
+            let single = clip.classify_tile(tiles[idx], &["buildings"]).unwrap()[0].logit;
+            assert!(
+                (score - single).abs() < 1e-4,
+                "CLIP rank_tiles mismatch for tile {idx}: {score} vs {single}"
+            );
+        }
+        assert!(ranked_clip[0].1 >= ranked_clip[1].1);
+
+        let ranked_sig = siglip.rank_tiles(&tiles, "buildings").unwrap();
         assert_eq!(ranked_sig.len(), 2);
+        for &(idx, score) in &ranked_sig {
+            let single = siglip.classify_tile(tiles[idx], &["buildings"]).unwrap()[0].logit;
+            assert!(
+                (score - single).abs() < 1e-4,
+                "SigLIP rank_tiles mismatch for tile {idx}: {score} vs {single}"
+            );
+        }
+        assert!(ranked_sig[0].1 >= ranked_sig[1].1);
     }
 
     #[test]

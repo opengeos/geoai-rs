@@ -484,7 +484,9 @@ impl OrtSam {
             (0..scores.len()).collect()
         };
 
-        let (valid_w, valid_h) = if mw == embeddings.orig_width && mh == embeddings.orig_height {
+        let (valid_w, valid_h) = if embeddings.resized_width == self.config.input_size
+            && embeddings.resized_height == self.config.input_size
+        {
             (mw, mh)
         } else {
             (
@@ -512,7 +514,7 @@ impl OrtSam {
                 embeddings.orig_height,
                 options.mask_threshold,
             );
-            let stability = compute_stability_score_rect(
+            let stability = geoai_core::compute_stability_score_rect(
                 plane,
                 mw,
                 valid_w,
@@ -575,41 +577,6 @@ fn unpad_and_resize_mask(
     out
 }
 
-fn compute_stability_score_rect(
-    logits: &[f32],
-    stride: usize,
-    valid_w: usize,
-    valid_h: usize,
-    threshold: f32,
-    offset: f32,
-) -> f32 {
-    let offset = offset.abs();
-    let high = threshold + offset;
-    let low = threshold - offset;
-    let mut inter = 0usize;
-    let mut union = 0usize;
-    for r in 0..valid_h {
-        let row_start = r * stride;
-        let row_end = (row_start + valid_w).min(logits.len());
-        if row_start >= row_end {
-            break;
-        }
-        for &v in &logits[row_start..row_end] {
-            if v > low {
-                union += 1;
-                if v > high {
-                    inter += 1;
-                }
-            }
-        }
-    }
-    if union == 0 {
-        0.0
-    } else {
-        inter as f32 / union as f32
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +603,8 @@ mod tests {
         for v in &mut grid[4..8] {
             *v = -5.0;
         }
-        assert!((compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!(
+            (geoai_core::compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0) - 1.0).abs() < 1e-6
+        );
     }
 }

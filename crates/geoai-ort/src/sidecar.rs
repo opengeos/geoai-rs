@@ -331,9 +331,11 @@ impl GeoAiOnnxMetadata {
                     "normalization nodata must be finite, got {nd}"
                 )));
             }
-            let nodata_mask: Option<Vec<bool>> = norm
-                .nodata
-                .map(|nd| chw.iter().map(|&v| is_nodata(v, Some(nd))).collect());
+            let nodata_mask: Option<Vec<bool>> = norm.nodata.and_then(|nd| {
+                chw.iter()
+                    .any(|&v| is_nodata(v, Some(nd)))
+                    .then(|| chw.iter().map(|&v| is_nodata(v, Some(nd))).collect())
+            });
             let method = norm
                 .method
                 .as_deref()
