@@ -266,7 +266,9 @@ export class GeoAiControl implements MapLibreControlLike {
         this.setStatus(`Model load failed: ${err instanceof Error ? err.message : String(err)}`);
         return false;
       } finally {
-        this.initInFlight = null;
+        if (this.initInFlight === run) {
+          this.initInFlight = null;
+        }
       }
     })();
     this.initInFlight = run;
@@ -383,12 +385,12 @@ export class GeoAiControl implements MapLibreControlLike {
   private async handleMapClick(event: MapLibreMouseEvent): Promise<void> {
     const coord: [number, number] = [event.lngLat.lng, event.lngLat.lat];
     const isBg = Boolean(event.originalEvent.shiftKey);
-    const nextPoints = isBg ? [...this.points] : [...this.points, coord];
-    const nextBgPoints = isBg ? [...this.bgPoints, coord] : [...this.bgPoints];
+    const targetList = isBg ? this.bgPoints : this.points;
+    targetList.push(coord);
 
     const prompts: GeoAiPrompts = {
-      points: nextPoints,
-      bg_points: nextBgPoints,
+      points: [...this.points],
+      bg_points: [...this.bgPoints],
       prompt_space: "map",
       prompt_crs: "EPSG:4326",
       dst_crs: "EPSG:4326",
@@ -405,12 +407,14 @@ export class GeoAiControl implements MapLibreControlLike {
       if (seq !== this.segmentSeq) {
         return;
       }
-      this.points = nextPoints;
-      this.bgPoints = nextBgPoints;
       this.lastResult = fc;
       this.renderGeoJson(fc);
       this.setStatus(`Segmented ${fc.features.length} feature(s).`);
     } catch (err) {
+      const idx = targetList.lastIndexOf(coord);
+      if (idx !== -1) {
+        targetList.splice(idx, 1);
+      }
       if (seq !== this.segmentSeq) {
         return;
       }

@@ -302,11 +302,19 @@ fn parse_geotransform(params: &Value) -> Result<GeoTransform, String> {
         .ok_or_else(|| "geotransform must be an array of 6 numbers".to_string())?;
     let mut gt = [0.0f64; 6];
     for (i, v) in arr.iter().enumerate() {
-        gt[i] = v
+        let num = v
             .as_f64()
             .ok_or_else(|| format!("geotransform[{i}] must be a number"))?;
+        if !num.is_finite() {
+            return Err(format!("geotransform[{i}] must be finite"));
+        }
+        gt[i] = num;
     }
-    Ok(GeoTransform(gt))
+    let parsed = GeoTransform(gt);
+    if !(parsed.pixel_area().is_finite() && parsed.pixel_area() > 0.0) {
+        return Err("geotransform must be non-degenerate".into());
+    }
+    Ok(parsed)
 }
 
 /// Traces exact pixel-boundary polygon rings from `mask` and converts them to a
