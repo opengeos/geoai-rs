@@ -1,7 +1,7 @@
 use geo::{Area, Coord as GeoCoord, LineString, Polygon};
 use geoai_core::{
     AutoMaskConfig, BandStretch, GeoTransform, ImageTile, Mask, PixelPrompt, Prompt,
-    SegmentOptions, Segmenter, auto_mask_tile_with_valid, normalize_rgb_f32,
+    SegmentOptions, Segmenter, normalize_rgb_f32,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -131,20 +131,26 @@ impl<S: Segmenter> Session<S> {
     /// Encodes an RGB tile once and caches its image embeddings for fast interactive decoding.
     pub fn set_tile(
         &mut self,
-        rgb_bytes: &[u8],
+        rgb_bytes: Vec<u8>,
         width: usize,
         height: usize,
         geotransform: [f64; 6],
         crs_input: Option<&str>,
     ) -> std::result::Result<(), String> {
+        if geotransform.iter().any(|v| !v.is_finite()) {
+            return Err("geotransform coefficients must be finite".into());
+        }
         let gt = GeoTransform(geotransform);
+        if !(gt.pixel_area().is_finite() && gt.pixel_area() > 0.0) {
+            return Err("geotransform must be non-degenerate".into());
+        }
         let crs = match crs_input {
             Some(raw) if !raw.trim().is_empty() => {
                 SpatialRef::parse(raw).map_err(|e| format!("invalid CRS `{raw}`: {e}"))?
             }
             _ => SpatialRef::default(),
         };
-        let tile = ImageTile::new(width, height, rgb_bytes.to_vec(), gt)
+        let tile = ImageTile::new(width, height, rgb_bytes, gt)
             .map_err(|e| format!("invalid image tile: {e}"))?;
         let embeddings = self
             .segmenter
@@ -166,10 +172,10 @@ impl<S: Segmenter> Session<S> {
     /// it once, caches its embeddings, and returns raster summary metadata.
     pub fn set_cog_bytes(
         &mut self,
-        tif_bytes: &[u8],
+        tif_bytes: Vec<u8>,
         bands: Option<[usize; 3]>,
     ) -> std::result::Result<Value, String> {
-        let mut lazy = terrio::memory::open_raster_lazy_bytes(tif_bytes.to_vec(), "input.tif")
+        let mut lazy = terrio::memory::open_raster_lazy_bytes(tif_bytes, "input.tif")
             .map_err(|e| format!("failed to decode GeoTIFF bytes: {e}"))?;
         let base_w = lazy.width();
         let base_h = lazy.height();
@@ -179,14 +185,15 @@ impl<S: Segmenter> Session<S> {
             return Err("GeoTIFF has no bands".into());
         }
 
-        // In 32-bit WebAssembly, select an overview automatically when full resolution exceeds
-        // 2048 px so multi-gigapixel COGs stay within WASM linear memory (SAM resizes to 1024 px).
+        // In 32-bit WebAssembly, select the finest valid overview at or below 2048 px so
+        // multi-gigapixel COGs stay within WASM linear memory (SAM resizes to 1024 px).
         let (overview, width, height, gt) = if base_w.max(base_h) > 2048 {
             let overviews = lazy.overviews();
             if let Some((idx, &(ow, oh))) = overviews
                 .iter()
                 .enumerate()
-                .find(|&(_, &(ow, oh))| ow.max(oh) <= 2048)
+                .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= 2048)
+                .max_by_key(|&(_, &(ow, oh))| ow.max(oh))
             {
                 let sx = base_w as f64 / ow as f64;
                 let sy = base_h as f64 / oh as f64;
@@ -230,14 +237,26 @@ impl<S: Segmenter> Session<S> {
         }
 
         let opts = FloatReadOptions {
-            bands: unique_bands,
+            bands: unique_bands.clone(),
             overview,
             unscale: false,
         };
         let data = lazy
             .read_window_f32(Window::new(0, 0, width, height), &opts)
             .map_err(|e| format!("failed reading raster window: {e}"))?;
-        let n = width * height;
+        let n = width
+            .checked_mul(height)
+            .ok_or_else(|| "raster dimensions overflow".to_string())?;
+        let required_len = unique_bands
+            .len()
+            .checked_mul(n)
+            .ok_or_else(|| "raster band buffer size overflow".to_string())?;
+        if data.len() < required_len {
+            return Err(format!(
+                "truncated raster data: got {} floats, expected at least {required_len}",
+                data.len()
+            ));
+        }
         let band_slice = |idx: usize| &data[idx * n..(idx + 1) * n];
         let stretch = if lazy.data_type() == DataType::U8 {
             BandStretch::PassThroughU8
@@ -299,14 +318,28 @@ impl<S: Segmenter> Session<S> {
         for p in &pixel_prompts {
             let outside = match *p {
                 PixelPrompt::Point { col, row, .. } => {
-                    col < 0.0 || row < 0.0 || col >= w || row >= h
+                    !col.is_finite()
+                        || !row.is_finite()
+                        || col < 0.0
+                        || row < 0.0
+                        || col >= w
+                        || row >= h
                 }
                 PixelPrompt::Box {
                     col_min,
                     row_min,
                     col_max,
                     row_max,
-                } => col_max < 0.0 || row_max < 0.0 || col_min >= w || row_min >= h,
+                } => {
+                    !col_min.is_finite()
+                        || !row_min.is_finite()
+                        || !col_max.is_finite()
+                        || !row_max.is_finite()
+                        || col_max <= 0.0
+                        || row_max <= 0.0
+                        || col_min >= w
+                        || row_min >= h
+                }
             };
             if outside {
                 return Err("prompt falls outside the tile bounds".into());
@@ -376,7 +409,7 @@ impl<S: Segmenter> Session<S> {
     /// Convenience one-shot helper: loads GeoTIFF bytes, encodes the tile, and decodes `input`.
     pub fn segment_cog_bytes(
         &mut self,
-        tif_bytes: &[u8],
+        tif_bytes: Vec<u8>,
         input: PromptsInput,
     ) -> std::result::Result<String, String> {
         let bands = input.bands;
@@ -400,15 +433,45 @@ impl<S: Segmenter> Session<S> {
             ..AutoMaskConfig::default()
         };
 
-        let dummy_rgb = vec![0u8; active.width * active.height * 3];
-        let tile = ImageTile::new(active.width, active.height, dummy_rgb, active.transform)
-            .map_err(|e| format!("failed to construct tile shell: {e}"))?;
-        let mut cached_seg = CachedEmbeddingSegmenter {
-            inner: &mut self.segmenter,
-            embeddings: &active.embeddings,
-        };
-        let masks = auto_mask_tile_with_valid(&mut cached_seg, &tile, Some(&active.valid), &cfg)
+        // Decode grid points directly against cached embeddings without allocating a dummy RGB buffer.
+        let grid = geoai_core::build_point_grid(active.width, active.height, cfg.points_per_side)
             .map_err(|e| format!("auto-mask failed: {e}"))?;
+        let decode_opts = SegmentOptions {
+            multimask_output: true,
+            mask_threshold: cfg.mask_threshold,
+            stability_score_offset: cfg.stability_score_offset,
+        };
+        let mut candidates = Vec::new();
+        for prompt in grid {
+            if let PixelPrompt::Point { col, row, .. } = prompt {
+                let c = (col.floor() as usize).min(active.width - 1);
+                let r = (row.floor() as usize).min(active.height - 1);
+                if !active.valid[r * active.width + c] {
+                    continue;
+                }
+            }
+            let decoded = self
+                .segmenter
+                .decode(&active.embeddings, &[prompt], &decode_opts)
+                .map_err(|e| format!("auto-mask failed: {e}"))?;
+            for mut mask in decoded {
+                if !mask.score().is_finite() || mask.score() < cfg.pred_iou_thresh {
+                    continue;
+                }
+                if let Some(stab) = mask.stability_score()
+                    && (!stab.is_finite() || stab < cfg.stability_score_thresh)
+                {
+                    continue;
+                }
+                mask.apply_valid_mask(&active.valid)
+                    .map_err(|e| format!("auto-mask failed: {e}"))?;
+                if mask.area() < cfg.min_mask_region_area {
+                    continue;
+                }
+                candidates.push(mask);
+            }
+        }
+        let masks = geoai_core::nms_masks(candidates, cfg.box_nms_thresh);
 
         let dst_crs = match input.dst_crs.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
@@ -417,28 +480,6 @@ impl<S: Segmenter> Session<S> {
             _ => None,
         };
         masks_to_geojson(&masks, &active.transform, &active.crs, dst_crs.as_ref())
-    }
-}
-
-struct CachedEmbeddingSegmenter<'a, S: Segmenter> {
-    inner: &'a mut S,
-    embeddings: &'a S::Embeddings,
-}
-
-impl<S: Segmenter> Segmenter for CachedEmbeddingSegmenter<'_, S> {
-    type Embeddings = ();
-
-    fn encode_tile(&mut self, _tile: &ImageTile) -> geoai_core::Result<Self::Embeddings> {
-        Ok(())
-    }
-
-    fn decode(
-        &mut self,
-        _embeddings: &Self::Embeddings,
-        prompts: &[PixelPrompt],
-        options: &SegmentOptions,
-    ) -> geoai_core::Result<Vec<Mask>> {
-        self.inner.decode(self.embeddings, prompts, options)
     }
 }
 
@@ -818,7 +859,7 @@ mod tests {
                 .unwrap();
 
         let mut session = Session::new(MockSeg { encodes: 0 });
-        let info = session.set_cog_bytes(&tif_bytes, None).unwrap();
+        let info = session.set_cog_bytes(tif_bytes, None).unwrap();
         assert_eq!(info["width"], 32);
         assert!(session.has_tile());
 
@@ -869,5 +910,35 @@ mod tests {
         let auto_fc: Value = serde_json::from_str(&auto_str).unwrap();
         assert_eq!(auto_fc["type"], "FeatureCollection");
         assert_eq!(session.segmenter.encodes, 1);
+
+        // NaN prompt coordinates must be rejected.
+        assert!(
+            session
+                .segment(PromptsInput {
+                    points: vec![[f64::NAN, 16.0]],
+                    bg_points: vec![],
+                    boxes: vec![],
+                    prompt_space: "pixel".into(),
+                    prompt_crs: None,
+                    dst_crs: None,
+                    bands: None,
+                    best_only: true,
+                    mask_threshold: 0.0,
+                })
+                .is_err()
+        );
+
+        // Degenerate geotransform must be rejected before encoding.
+        assert!(
+            session
+                .set_tile(
+                    vec![0u8; 4 * 4 * 3],
+                    4,
+                    4,
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    None
+                )
+                .is_err()
+        );
     }
 }

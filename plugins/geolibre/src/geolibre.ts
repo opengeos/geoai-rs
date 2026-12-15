@@ -13,9 +13,10 @@ export const plugin: GeoLibrePlugin<GeoAiControl> = {
   name: "GeoAI Segment Anything",
   version: "0.3.1",
   activate(app: GeoLibreAppAPI) {
-    if (!activeControl) {
-      activeControl = new GeoAiControl();
+    if (activeControl) {
+      return activeControl;
     }
+    activeControl = new GeoAiControl();
     app.addMapControl(activeControl, currentPosition);
     return activeControl;
   },

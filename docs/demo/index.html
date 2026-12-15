@@ -422,6 +422,10 @@
           try {
             if (type === "init") {
               const mod = await loadWasm(payload.wasmUrl);
+              if (session) {
+                session.free();
+                session = null;
+              }
               session = mod.GeoAiSession.fromWeights(new Uint8Array(payload.weights));
               const ver = typeof mod.version === "function" ? mod.version() : "wasm";
               self.postMessage({ id, ok: true, result: { version: ver } });
@@ -808,8 +812,9 @@
           state.gt = res.info.geotransform;
           state.crs = res.info.crs_authority || res.info.crs_label || null;
           state.dstCrs = null;
-          canvas.width = Math.min(state.width, 1024);
-          canvas.height = Math.min(state.height, 1024);
+          const scale = Math.min(1, 1024 / Math.max(state.width, state.height));
+          canvas.width = Math.max(1, Math.round(state.width * scale));
+          canvas.height = Math.max(1, Math.round(state.height * scale));
           state.tileEncoded = true;
           metaBox.textContent = `GeoTIFF encoded in ${res.ms} ms\nSize: ${state.width} x ${state.height} px\nCRS:  ${state.crs || "unknown"}`;
           runStatus.textContent = `GeoTIFF encoded in ${res.ms} ms. Click or drag a box to segment.`;
@@ -1134,11 +1139,14 @@
       const exported = await exportGeoJson();
       if (!exported) return;
       const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/geo+json" });
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = "geoai_masks.geojson";
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(a.href);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
 
     copyBtn.addEventListener("click", async () => {
@@ -1157,6 +1165,7 @@
       if (!state.modelReady || !state.tileEncoded || state.busy) return;
       const pt = canvasCoords(ev);
       if (state.mode === "box") {
+        if (ev.button !== 0) return;
         state.dragStart = pt;
         state.dragCurrent = pt;
         render();

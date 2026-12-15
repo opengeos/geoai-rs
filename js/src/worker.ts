@@ -19,10 +19,6 @@ function requireSession(): GeoAiWasmSessionLike {
 async function handleRequest(req: WorkerRequest): Promise<unknown> {
   switch (req.type) {
     case "init": {
-      if (session) {
-        session.free();
-        session = null;
-      }
       const mod = (await import(
         /* @vite-ignore */ req.wasmModuleUrl
       )) as GeoAiWasmModuleLike;
@@ -31,6 +27,10 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
       }
       if (typeof mod.init_panic_hook === "function") {
         mod.init_panic_hook();
+      }
+      if (session) {
+        session.free();
+        session = null;
       }
       const slug = req.modelSlug ?? "mobile-sam";
       session = mod.GeoAiSession.fromModelWeights(slug, req.weights);
@@ -82,15 +82,21 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
 
 const workerScope = globalThis as unknown as DedicatedWorkerGlobalScope;
 
-workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+// Serialize incoming messages so async `init` calls never overlap, leak WASM sessions,
+// or race ahead of subsequent `setTile`/`segment` commands.
+let requestQueue: Promise<void> = Promise.resolve();
+
+workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
-  try {
-    const result = await handleRequest(req);
-    const resp: WorkerResponse = { id: req.id, ok: true, result };
-    workerScope.postMessage(resp);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const resp: WorkerResponse = { id: req.id, ok: false, error: message };
-    workerScope.postMessage(resp);
-  }
+  requestQueue = requestQueue.then(async () => {
+    try {
+      const result = await handleRequest(req);
+      const resp: WorkerResponse = { id: req.id, ok: true, result };
+      workerScope.postMessage(resp);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const resp: WorkerResponse = { id: req.id, ok: false, error: message };
+      workerScope.postMessage(resp);
+    }
+  });
 };
