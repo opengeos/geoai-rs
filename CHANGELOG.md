@@ -2,6 +2,10 @@
 
 All notable changes to `geoai-rs` will be documented in this file.
 
+## [0.3.1] - 2026-12-15
+
+Patch release fixing `npm publish` tarball path resolution in `.github/workflows/release.yml` so `geoai-wasm` publishes cleanly via npm OIDC Trusted Publishing alongside crates.io, PyPI, and GitHub Releases, plus updating `0.3` version snippets in `docs/models.md` and `docs/rust.md`.
+
 ## [0.3.0] - 2026-12-15
 
 Completes roadmap milestones M5, M6, and M7 ([Issue #18](https://github.com/opengeos/geoai-rs/issues/18)) across WebAssembly size optimization, multi-model parity in Python/MCP/CLI, opt-in ONNX CLI commands, COG tile prefetching, live browser playground, one-line installers, and benchmarks.

@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "geoai-candle"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -568,14 +568,14 @@ dependencies = [
 
 [[package]]
 name = "geoai-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "geoai-rustgis-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "geoai-candle",
  "geoai-core",
