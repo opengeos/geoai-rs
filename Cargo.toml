@@ -13,7 +13,7 @@ members = [
 exclude = ["plugins/rustgis"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
@@ -22,11 +22,11 @@ homepage = "https://rust.opengeoai.org"
 authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 
 [workspace.dependencies]
-geoai-core = { path = "crates/geoai-core", version = "0.3.0" }
-geoai-candle = { path = "crates/geoai-candle", version = "0.3.0" }
-geoai-ort = { path = "crates/geoai-ort", version = "0.3.0" }
-geoai = { path = "crates/geoai", version = "0.3.0" }
-geoai-mcp = { path = "crates/geoai-mcp", version = "0.3.0" }
+geoai-core = { path = "crates/geoai-core", version = "0.3.1" }
+geoai-candle = { path = "crates/geoai-candle", version = "0.3.1" }
+geoai-ort = { path = "crates/geoai-ort", version = "0.3.1" }
+geoai = { path = "crates/geoai", version = "0.3.1" }
+geoai-mcp = { path = "crates/geoai-mcp", version = "0.3.1" }
 thiserror = "2"
 candle-core = "0.11"
 candle-nn = "0.11"

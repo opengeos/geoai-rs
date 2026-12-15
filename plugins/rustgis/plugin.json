@@ -1,7 +1,7 @@
 {
   "id": "geoai-sam",
   "name": "GeoAI Segment Anything",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Interactive pure-Rust MobileSAM segmentation inside RustGIS (point and box prompts on raster tiles, outputting georeferenced GeoJSON polygon layers).",
   "author": "Qiusheng Wu",
   "homepage": "https://rust.opengeoai.org",

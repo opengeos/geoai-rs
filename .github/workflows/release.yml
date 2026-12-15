@@ -231,7 +231,8 @@ jobs:
             echo "::error::Expected exactly 1 geoai-wasm tarball in dist/, found ${#tarballs[@]}."
             exit 1
           fi
-          tarball="${tarballs[0]}"
+          # Use an absolute path so npm 12 does not treat `dist/<file>` as a `github:` spec.
+          tarball=$(realpath "${tarballs[0]}")
           version=$(tar -xOf "$tarball" package/package.json | jq -r '.version')
           if [ "$version" != "$tag_version" ]; then
             echo "::error::Tag ${GITHUB_REF_NAME} does not match geoai-wasm tarball version $version."
