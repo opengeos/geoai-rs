@@ -76,9 +76,10 @@ opt-level = 3
 [profile.wasm-release.package.gemm-f32]
 opt-level = 3
 
-# Python wheel profile: uses thin LTO as a deliberate trade-off to cut multi-platform
-# CI wheel build times significantly while keeping release-level inner-loop optimization.
+# Python wheel profile: keeps LTO disabled (`lto = false`) to avoid LLVM ThinLTO
+# cross-CGU missing-symbol errors on PyO3 cdylib builds while keeping CI wheel builds
+# fast and stripping debug symbols.
 [profile.wheel]
 inherits = "release"
-lto = "thin"
+lto = false
 strip = true
