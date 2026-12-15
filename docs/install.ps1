@@ -35,7 +35,7 @@ function Install-GeoAi {
         }
     }
     $version = "v" + $version.TrimStart("v")
-    if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+    if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' -or $version.Contains('..')) {
         throw "Invalid GEOAI_VERSION '$version'; expected semver like v0.3.1"
     }
 

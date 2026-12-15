@@ -30,10 +30,14 @@ has() {
 
 # download URL FILE: FILE "-" writes to standard output.
 download() {
+    case "$1" in
+        https://*) ;;
+        *) err "refusing non-HTTPS URL: $1" ;;
+    esac
     if has curl; then
-        curl --proto '=https' --tlsv1.2 -fsSL "$1" -o "$2"
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$1" -o "$2"
     elif has wget; then
-        wget --https-only --secure-protocol=TLSv1_2 -q "$1" -O "$2"
+        wget --secure-protocol=TLSv1_2 --https-only -q "$1" -O "$2"
     else
         err "neither curl nor wget is installed"
     fi
@@ -68,7 +72,7 @@ target() {
 # (not rate-limited as the GitHub API is), from the API with wget.
 latest() {
     if has curl; then
-        url=$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") || return 1
+        url=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") || return 1
         tag="${url##*/}"
     else
         json=$(download "https://api.github.com/repos/$REPO/releases/latest" -) || return 1
@@ -81,13 +85,11 @@ latest() {
 }
 
 validate_version() {
+    if ! printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+        err "invalid GEOAI_VERSION '$1'; expected semver like v0.3.1"
+    fi
     case "$1" in
-        v[0-9]*.[0-9]*.[0-9]*) ;;
-        *) err "invalid GEOAI_VERSION '$1'; expected semver like v0.3.1" ;;
-    esac
-    case "$1" in
-        */* | *\\* | *..*) err "invalid GEOAI_VERSION '$1'; path characters are not allowed" ;;
-        *[!0-9A-Za-z.+-]*) err "invalid GEOAI_VERSION '$1'; unexpected character" ;;
+        *..*) err "invalid GEOAI_VERSION '$1'; path traversal is not allowed" ;;
     esac
 }
 
