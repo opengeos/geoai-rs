@@ -77,13 +77,35 @@ fn extract_rgb_tile(image: &PyReadonlyArray3<'_, u8>) -> PyResult<ImageTile> {
             "image dimensions must be non-zero, got ({height}, {width}, 3)"
         )));
     }
-    let rgb: Vec<u8> = if let Ok(slice) = image.as_slice() {
-        slice.to_vec()
+    // Only use raw slice bytes for C-contiguous arrays; Fortran-contiguous arrays store
+    // bytes in column-major order and must be iterated in logical (row, col, channel) order.
+    let rgb: Vec<u8> = if image.is_c_contiguous() {
+        image
+            .as_slice()
+            .map(<[u8]>::to_vec)
+            .unwrap_or_else(|_| image.as_array().iter().copied().collect())
     } else {
         image.as_array().iter().copied().collect()
     };
     let gt = GeoTransform::north_up(0.0, height as f64, 1.0, 1.0);
     ImageTile::new(width, height, rgb, gt).map_err(py_err)
+}
+
+fn same_output_destination(a: &str, b: &str) -> bool {
+    let pa = std::path::Path::new(a);
+    let pb = std::path::Path::new(b);
+    if pa == pb {
+        return true;
+    }
+    let norm = |p: &std::path::Path| -> Option<PathBuf> {
+        let name = p.file_name()?;
+        let parent = p
+            .parent()
+            .filter(|par| !par.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        Some(parent.canonicalize().ok()?.join(name))
+    };
+    matches!((norm(pa), norm(pb)), (Some(na), Some(nb)) if na == nb)
 }
 
 fn resolve_output_crs(out: &geoai::PipelineOutput, dst_crs: Option<&SpatialRef>) -> Option<String> {
@@ -587,8 +609,11 @@ impl PySegmenter {
             )));
         }
         let (height, width) = (shape[0], shape[1]);
-        let rgb: Vec<u8> = if let Ok(slice) = image.as_slice() {
-            slice.to_vec()
+        let rgb: Vec<u8> = if image.is_c_contiguous() {
+            image
+                .as_slice()
+                .map(<[u8]>::to_vec)
+                .unwrap_or_else(|_| image.as_array().iter().copied().collect())
         } else {
             image.as_array().iter().copied().collect()
         };
@@ -758,6 +783,13 @@ impl PyChangeDetector {
         tile_size: usize,
         overlap: usize,
     ) -> PyResult<String> {
+        if let Some(ref poly_path) = polygons_path
+            && same_output_destination(&output_path, poly_path)
+        {
+            return Err(py_val_err(
+                "output_path and polygons_path must be distinct files",
+            ));
+        }
         let parsed_bands = parse_bands_opt(bands)?;
         let parsed_stretch = parse_stretch(Some(stretch))?;
         let parsed_aoi_crs = parse_crs(aoi_crs.as_deref())?;
@@ -833,6 +865,16 @@ impl PyChangeDetector {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let before_tile = extract_rgb_tile(&before)?;
         let after_tile = extract_rgb_tile(&after)?;
+        if before_tile.width() != after_tile.width() || before_tile.height() != after_tile.height()
+        {
+            return Err(py_val_err(format!(
+                "before ({}x{}) and after ({}x{}) arrays must have identical dimensions",
+                before_tile.width(),
+                before_tile.height(),
+                after_tile.width(),
+                after_tile.height()
+            )));
+        }
         let embedder = Arc::clone(&self.embedder);
         let (gh, gw, diff) = py
             .detach(
@@ -1311,7 +1353,15 @@ impl PyZeroShotClassifier {
                     .layer
                     .crs_epsg()
                     .map(|e| format!("EPSG:{e}"))
-                    .or_else(|| out.crs.authority_code());
+                    .or_else(|| {
+                        match parsed_dst_crs
+                            .as_ref()
+                            .filter(|d| !d.is_unknown() && !out.crs.is_unknown())
+                        {
+                            Some(dst) => dst.authority_code(),
+                            None => out.crs.authority_code(),
+                        }
+                    });
                 let mut resp = serde_json::json!({
                     "raster_path": raster_path,
                     "query": out.query,
@@ -1319,6 +1369,7 @@ impl PyZeroShotClassifier {
                     "tile_count": out.tile_count,
                     "hits": out.hits,
                     "crs": out_crs,
+                    "raster_crs": out.crs.authority_code(),
                 });
                 if let Some(path) = output_path {
                     resp["output_path"] = serde_json::Value::String(path);
@@ -1440,55 +1491,32 @@ fn change_detect_json(
     tile_size: usize,
     overlap: usize,
 ) -> PyResult<String> {
-    let dino_model: DinoV2Model = model.parse().map_err(|e| py_val_err(format!("{e}")))?;
-    let dev_pref: DevicePreference = device.parse().map_err(|e| py_val_err(format!("{e}")))?;
-    let parsed_bands = parse_bands_opt(bands)?;
-    let parsed_stretch = parse_stretch(Some(stretch))?;
-    let parsed_aoi_crs = parse_crs(aoi_crs.as_deref())?;
-    let weights_path = weights.map(PathBuf::from);
-
-    let payload = py
-        .detach(move || -> std::result::Result<serde_json::Value, String> {
-            let mut embedder = match weights_path {
-                Some(ref p) => CandleDinoV2::from_safetensors_file(dino_model, p, dev_pref),
-                None => CandleDinoV2::from_hub(dino_model, dev_pref),
-            }
-            .map_err(|e| e.to_string())?;
-            let mut req = ChangeDetectRequest::new(&before_path, &after_path);
-            req.aoi = aoi;
-            req.aoi_crs = parsed_aoi_crs;
-            req.read = RasterReadConfig {
-                bands: parsed_bands,
-                stretch: parsed_stretch,
-                overview,
-            };
-            req.tile_grid = TileGridConfig { tile_size, overlap };
-            if polygons_path.is_some() {
-                req.threshold = Some(threshold);
-            }
-            let out = change_detect_rasters(&mut embedder, &req).map_err(|e| e.to_string())?;
-            out.write_change_raster(&output_path)
-                .map_err(|e| e.to_string())?;
-            let polygon_count = if let Some(ref poly_path) = polygons_path {
-                out.write_polygons(poly_path).map_err(|e| e.to_string())?;
-                out.layer.as_ref().map_or(0, |l| l.features.len())
-            } else {
-                0
-            };
-            Ok(serde_json::json!({
-                "output_path": output_path,
-                "polygons_path": polygons_path,
-                "polygon_count": polygon_count,
-                "model": dino_model.slug(),
-                "width": out.width,
-                "height": out.height,
-                "tile_count": out.tile_count,
-                "mean_change": out.mean_change,
-                "max_change": out.max_change,
-            }))
-        })
-        .map_err(py_err)?;
-    serde_json::to_string(&payload).map_err(py_err)
+    if let Some(ref poly_path) = polygons_path
+        && same_output_destination(&output_path, poly_path)
+    {
+        return Err(py_val_err(
+            "output_path and polygons_path must be distinct files",
+        ));
+    }
+    let _ = parse_bands_opt(bands.clone())?;
+    let _ = parse_stretch(Some(stretch))?;
+    let _ = parse_crs(aoi_crs.as_deref())?;
+    let det = PyChangeDetector::new(py, model, weights, device)?;
+    det.change_detect_json(
+        py,
+        before_path,
+        after_path,
+        output_path,
+        polygons_path,
+        threshold,
+        aoi,
+        aoi_crs,
+        bands,
+        stretch,
+        overview,
+        tile_size,
+        overlap,
+    )
 }
 
 /// Runs tiled SegFormer semantic segmentation on a local or remote raster.
@@ -1542,93 +1570,29 @@ fn semantic_segment_json(
     min_area: Option<f64>,
     dst_crs: Option<String>,
 ) -> PyResult<String> {
-    let dev_pref: DevicePreference = device.parse().map_err(|e| py_val_err(format!("{e}")))?;
-    let parsed_bands = parse_bands_opt(bands)?;
-    let parsed_stretch = parse_stretch(Some(stretch))?;
-    let parsed_aoi_crs = parse_crs(aoi_crs.as_deref())?;
-    let parsed_dst_crs = parse_crs(dst_crs.as_deref())?;
-    if weights.is_none() && (model.is_some() || config.is_some()) {
-        return Err(py_val_err(
-            "`model` and `config` require `weights`; pass `repo` to load a Hugging Face SegFormer model",
-        ));
-    }
-    if weights.is_some() && repo.is_some() {
-        return Err(py_val_err("`repo` cannot be combined with local `weights`"));
-    }
-    if config.is_some() && model.is_some() {
-        return Err(py_val_err(
-            "`model` cannot be combined with `config` (config.json defines the architecture)",
-        ));
-    }
-    let preset_opt = match (&weights, &config, &model) {
-        (Some(_), None, Some(m)) => Some(
-            m.parse::<SegFormerModel>()
-                .map_err(|e| py_val_err(format!("{e}")))?,
-        ),
-        (Some(_), None, None) => Some(SegFormerModel::B0),
-        _ => None,
-    };
-    let weights_path = weights.map(PathBuf::from);
-    let config_path = config.map(PathBuf::from);
-    let layer_name = layer.to_string();
-
-    let payload = py
-        .detach(move || -> std::result::Result<serde_json::Value, String> {
-            let mut seg = if let Some(ref wp) = weights_path {
-                if let Some(ref cp) = config_path {
-                    CandleSegFormer::from_files(wp, cp, dev_pref)
-                } else {
-                    CandleSegFormer::from_preset_file(
-                        preset_opt.unwrap_or(SegFormerModel::B0),
-                        num_classes,
-                        Vec::new(),
-                        wp,
-                        dev_pref,
-                    )
-                }
-            } else {
-                let repo_id = repo
-                    .as_deref()
-                    .unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
-                CandleSegFormer::from_hf_repo(repo_id, dev_pref)
-            }
-            .map_err(|e| e.to_string())?;
-
-            let lower_out = output_path.to_ascii_lowercase();
-            let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
-            let mut req = SemanticSegmentRequest::new(&raster_path);
-            req.aoi = aoi;
-            req.aoi_crs = parsed_aoi_crs;
-            req.polygonize = !is_raster_out;
-            req.read = RasterReadConfig {
-                bands: parsed_bands,
-                stretch: parsed_stretch,
-                overview,
-            };
-            req.tile_grid = TileGridConfig { tile_size, overlap };
-            req.background_class = background_class;
-            req.vectorize = VectorizeOptions {
-                layer_name,
-                simplify_tolerance: simplify,
-                sieve_threshold: sieve,
-                min_area_map: min_area,
-                dst_crs: parsed_dst_crs,
-                ..VectorizeOptions::default()
-            };
-            let out = semantic_segment_raster(&mut seg, &req).map_err(|e| e.to_string())?;
-            out.write_output(&output_path).map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({
-                "output_path": output_path,
-                "width": out.width,
-                "height": out.height,
-                "tile_count": out.tile_count,
-                "classes_found": out.class_histogram.len(),
-                "class_histogram": out.class_histogram,
-                "feature_count": if is_raster_out { 0 } else { out.layer.features.len() },
-            }))
-        })
-        .map_err(py_err)?;
-    serde_json::to_string(&payload).map_err(py_err)
+    let _ = parse_bands_opt(bands.clone())?;
+    let _ = parse_stretch(Some(stretch))?;
+    let _ = parse_crs(aoi_crs.as_deref())?;
+    let _ = parse_crs(dst_crs.as_deref())?;
+    let seg = PySemanticSegmenter::new(py, repo, model, weights, config, num_classes, device)?;
+    seg.semantic_segment_json(
+        py,
+        raster_path,
+        output_path,
+        aoi,
+        aoi_crs,
+        bands,
+        stretch,
+        overview,
+        tile_size,
+        overlap,
+        background_class,
+        layer,
+        simplify,
+        sieve,
+        min_area,
+        dst_crs,
+    )
 }
 
 /// Runs zero-shot CLIP or SigLIP classification on a local or remote raster.
@@ -1667,67 +1631,21 @@ fn classify_json(
     if labels.is_empty() {
         return Err(py_val_err("labels must contain at least one text prompt"));
     }
-    let parsed_model: ZeroShotModel = model.parse().map_err(|e| py_val_err(format!("{e}")))?;
-    let dev_pref: DevicePreference = device.parse().map_err(|e| py_val_err(format!("{e}")))?;
-    let parsed_bands = parse_bands_opt(bands)?;
-    let parsed_stretch = parse_stretch(Some(stretch))?;
-    let parsed_aoi_crs = parse_crs(aoi_crs.as_deref())?;
-    let weights_path = weights.map(PathBuf::from);
-    let tokenizer_path = tokenizer.map(PathBuf::from);
-    if weights_path.is_some() != tokenizer_path.is_some() {
-        return Err(py_val_err(
-            "provide both weights and tokenizer together, or neither to use Hub",
-        ));
-    }
-
-    let payload = py
-        .detach(move || -> std::result::Result<serde_json::Value, String> {
-            let mut req = ClassifyRequest::new(&raster_path, labels);
-            req.aoi = aoi;
-            req.aoi_crs = parsed_aoi_crs;
-            req.read = RasterReadConfig {
-                bands: parsed_bands,
-                stretch: parsed_stretch,
-                overview,
-            };
-            req.max_size = max_size;
-            let out = match parsed_model {
-                ZeroShotModel::ClipVitBasePatch32 => {
-                    let mut clip = match (&weights_path, &tokenizer_path) {
-                        (Some(w), Some(t)) => CandleClip::from_files(w, t, dev_pref),
-                        _ => CandleClip::from_hub(dev_pref),
-                    }
-                    .map_err(|e| e.to_string())?;
-                    classify_raster(&mut clip, &req).map_err(|e| e.to_string())?
-                }
-                ZeroShotModel::SigLipBasePatch16_224 => {
-                    let mut siglip = match (&weights_path, &tokenizer_path) {
-                        (Some(w), Some(t)) => CandleSigLip::from_files(w, t, dev_pref),
-                        _ => CandleSigLip::from_hub(dev_pref),
-                    }
-                    .map_err(|e| e.to_string())?;
-                    classify_raster(&mut siglip, &req).map_err(|e| e.to_string())?
-                }
-            };
-            let scores: Vec<serde_json::Value> = out
-                .scores
-                .iter()
-                .map(|s| {
-                    serde_json::json!({
-                        "label": s.label,
-                        "score": s.score,
-                        "logit": s.logit,
-                    })
-                })
-                .collect();
-            Ok(serde_json::json!({
-                "raster_path": raster_path,
-                "model": parsed_model.slug(),
-                "scores": scores,
-            }))
-        })
-        .map_err(py_err)?;
-    serde_json::to_string(&payload).map_err(py_err)
+    let _ = parse_bands_opt(bands.clone())?;
+    let _ = parse_stretch(Some(stretch))?;
+    let _ = parse_crs(aoi_crs.as_deref())?;
+    let clf = PyZeroShotClassifier::new(py, model, weights, tokenizer, device)?;
+    clf.classify_json(
+        py,
+        raster_path,
+        labels,
+        aoi,
+        aoi_crs,
+        bands,
+        stretch,
+        overview,
+        max_size,
+    )
 }
 
 /// Runs tiled zero-shot CLIP or SigLIP visual search over a local or remote raster.

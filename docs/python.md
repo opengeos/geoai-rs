@@ -109,7 +109,13 @@ class_ids, confidence, class_names = sem_model.segment_array(rgb_array)
 zs = geoai_rs.ZeroShotClassifier(model="clip-vit-b-32")
 cls = zs.classify("scene.tif", labels=["residential buildings", "dense forest", "open water"])
 hits = zs.search("scene.tif", "solar panels", top_k=5, include_geojson=True)
-print(hits["hits"], hits.__geo_interface__["type"])
+print(hits["hits"], hits["raster_crs"], hits.__geo_interface__["type"])
+
+# One-shot equivalents (load model for a single call)
+chg_once = geoai_rs.change_detect("before.tif", "after.tif", "change_map.tif")
+sem_once = geoai_rs.semantic_segment("scene.tif", "classes.tif")
+cls_once = geoai_rs.classify("scene.tif", ["buildings", "forest", "water"])
+hits_once = geoai_rs.search("scene.tif", "solar panels", top_k=5)
 ```
 
-Vector-producing helpers (`segment`, `auto_mask`, and `search`) return a `GeoResult` dictionary subclass that implements Python's `__geo_interface__` protocol whenever inline `"geojson"` is present.
+Vector-producing helpers (`segment`, `auto_mask`, and `search`) return a `GeoResult` dictionary subclass that implements Python's `__geo_interface__` protocol whenever inline `"geojson"` is present. For `search()`, `hits[*]["bounds"]` is always in `raster_crs` while `geojson` and `crs` reflect `dst_crs` when reprojected.

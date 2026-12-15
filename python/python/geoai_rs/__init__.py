@@ -135,7 +135,7 @@ def to_geodataframe(result: dict[str, Any], *, crs: str | None = None) -> Any:
     else:
         raise ValueError(
             "expected a GeoJSON FeatureCollection or a result dict containing a 'geojson' key "
-            "(pass include_geojson=True to auto_mask() / search() when output_path is set)"
+            "(pass include_geojson=True to segment(), auto_mask(), or search())"
         )
 
     features = fc.get("features", [])
