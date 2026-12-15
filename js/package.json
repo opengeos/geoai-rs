@@ -1,6 +1,6 @@
 {
   "name": "geoai-wasm",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Pure-Rust GeoAI MobileSAM inference in WebAssembly with Web Worker support and in-memory GeoTIFF decoding",
   "license": "MIT",
   "type": "module",

@@ -13,7 +13,7 @@ members = [
 exclude = ["plugins/rustgis"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
@@ -22,11 +22,11 @@ homepage = "https://rust.opengeoai.org"
 authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 
 [workspace.dependencies]
-geoai-core = { path = "crates/geoai-core", version = "0.2.0" }
-geoai-candle = { path = "crates/geoai-candle", version = "0.2.0" }
-geoai-ort = { path = "crates/geoai-ort", version = "0.2.0" }
-geoai = { path = "crates/geoai", version = "0.2.0" }
-geoai-mcp = { path = "crates/geoai-mcp", version = "0.2.0" }
+geoai-core = { path = "crates/geoai-core", version = "0.3.0" }
+geoai-candle = { path = "crates/geoai-candle", version = "0.3.0" }
+geoai-ort = { path = "crates/geoai-ort", version = "0.3.0" }
+geoai = { path = "crates/geoai", version = "0.3.0" }
+geoai-mcp = { path = "crates/geoai-mcp", version = "0.3.0" }
 thiserror = "2"
 candle-core = "0.11"
 candle-nn = "0.11"
@@ -76,9 +76,10 @@ opt-level = 3
 [profile.wasm-release.package.gemm-f32]
 opt-level = 3
 
-# Python wheel profile: uses thin LTO as a deliberate trade-off to cut multi-platform
-# CI wheel build times significantly while keeping release-level inner-loop optimization.
+# Python wheel profile: keeps LTO disabled (`lto = false`) to avoid LLVM ThinLTO
+# cross-CGU missing-symbol errors on PyO3 cdylib builds while keeping CI wheel builds
+# fast and stripping debug symbols.
 [profile.wheel]
 inherits = "release"
-lto = "thin"
+lto = false
 strip = true
