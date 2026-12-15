@@ -809,12 +809,15 @@ pub fn classify_raster<C: ZeroShotClassifier>(
     let crs = raster.crs();
 
     let mut cfg = req.read.clone();
-    let base_win = if req.aoi.is_some() {
+    let base_win = if let Some(aoi_bounds) = req.aoi {
         // When an explicit AOI is given and no overview is pinned, only step down to an
         // overview if the AOI itself exceeds `max_size` at full resolution.
         if cfg.overview.is_none() {
-            let full_win = resolve_aoi_window(&raster, &crs, req.aoi, req.aoi_crs.as_ref(), None)?
-                .expect("aoi is Some");
+            let full_win =
+                resolve_aoi_window(&raster, &crs, Some(aoi_bounds), req.aoi_crs.as_ref(), None)?
+                    .ok_or_else(|| {
+                        GeoAiError::InvalidInput("AOI produced no pixel window".into())
+                    })?;
             if full_win.width.max(full_win.height) > req.max_size && !info.overviews.is_empty() {
                 let mut best_fit: Option<(usize, usize)> = None;
                 let mut smallest: Option<(usize, usize)> = None;
@@ -822,9 +825,13 @@ pub fn classify_raster<C: ZeroShotClassifier>(
                     if ow == 0 || oh == 0 {
                         continue;
                     }
-                    if let Ok(Some(ov_win)) =
-                        resolve_aoi_window(&raster, &crs, req.aoi, req.aoi_crs.as_ref(), Some(idx))
-                    {
+                    if let Some(ov_win) = resolve_aoi_window(
+                        &raster,
+                        &crs,
+                        Some(aoi_bounds),
+                        req.aoi_crs.as_ref(),
+                        Some(idx),
+                    )? {
                         let edge = ov_win.width.max(ov_win.height);
                         if edge <= req.max_size && best_fit.is_none_or(|(_, prev)| edge > prev) {
                             best_fit = Some((idx, edge));
@@ -839,8 +846,14 @@ pub fn classify_raster<C: ZeroShotClassifier>(
                 }
             }
         }
-        resolve_aoi_window(&raster, &crs, req.aoi, req.aoi_crs.as_ref(), cfg.overview)?
-            .expect("aoi is Some")
+        resolve_aoi_window(
+            &raster,
+            &crs,
+            Some(aoi_bounds),
+            req.aoi_crs.as_ref(),
+            cfg.overview,
+        )?
+        .ok_or_else(|| GeoAiError::InvalidInput("AOI produced no pixel window".into()))?
     } else {
         // Auto-select the finest overview <= max_size when the caller did not pin one.
         if cfg.overview.is_none()

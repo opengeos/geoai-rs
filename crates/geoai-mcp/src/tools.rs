@@ -115,7 +115,7 @@ pub trait ModelProvider {
 }
 
 /// Access policy enforced across MCP tool invocations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct AccessPolicy {
     pub output_dir: Option<PathBuf>,
     pub input_dirs: Vec<PathBuf>,
@@ -1410,7 +1410,7 @@ struct SearchRasterArgs {
     overview: Option<usize>,
     aoi: Option<[f64; 4]>,
     aoi_crs: Option<String>,
-    #[serde(default = "default_segformer_tile_size")]
+    #[serde(default = "default_search_tile_size")]
     tile_size: usize,
     #[serde(default)]
     overlap: usize,
@@ -1425,6 +1425,10 @@ struct SearchRasterArgs {
     output_path: Option<String>,
     #[serde(default)]
     include_geojson: bool,
+}
+
+fn default_search_tile_size() -> usize {
+    512
 }
 
 fn default_top_k() -> usize {
@@ -1594,8 +1598,12 @@ const MAX_MCP_SEARCH_TOP_K: usize = 256;
 const MAX_MCP_SEARCH_BATCH_SIZE: usize = 128;
 
 fn is_remote_uri(path: &str) -> bool {
+    if path.starts_with("/vsi") {
+        return true;
+    }
     if let Some((scheme, _)) = path.split_once("://") {
         !scheme.is_empty()
+            && !scheme.eq_ignore_ascii_case("file")
             && scheme
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
