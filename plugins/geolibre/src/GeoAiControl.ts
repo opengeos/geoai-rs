@@ -240,6 +240,7 @@ export class GeoAiControl implements MapLibreControlLike {
     if (this.initInFlight) {
       return this.initInFlight;
     }
+    this.modelLoaded = false;
     let run: Promise<boolean> | null = null;
     run = (async () => {
       let client: GeoAiWorkerClient | null = null;
@@ -427,7 +428,7 @@ export class GeoAiControl implements MapLibreControlLike {
   }
 
   private async runWasmSegment(prompts: GeoAiPrompts): Promise<GeoAiFeatureCollection> {
-    if (!this.client || !this.modelLoaded) {
+    if (!this.client || !this.modelLoaded || this.client.failed) {
       throw new Error("Load the model and encode the view first.");
     }
     return this.client.segment(prompts);

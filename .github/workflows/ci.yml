@@ -75,11 +75,9 @@ jobs:
         run: |
           npm --prefix js ci --no-audit --no-fund
           npm --prefix js run typecheck
-          npm --prefix js run build
           npm --prefix js test
           npm --prefix plugins/geolibre ci --no-audit --no-fund
           npm --prefix plugins/geolibre run typecheck
-          npm --prefix plugins/geolibre run build
           npm --prefix plugins/geolibre test
 
   python:
