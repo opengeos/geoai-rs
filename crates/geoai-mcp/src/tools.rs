@@ -155,6 +155,32 @@ impl Default for CandleModelProvider {
 }
 
 #[cfg(feature = "candle")]
+fn file_fingerprint(path: Option<&Path>) -> String {
+    match path {
+        Some(p) => {
+            let fp = std::fs::metadata(p).ok().map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (m.len(), mtime)
+            });
+            format!("{}:{fp:?}", p.display())
+        }
+        None => "hub".into(),
+    }
+}
+
+#[cfg(feature = "candle")]
+fn canonical_device_key(dev_pref: geoai_candle::DevicePreference) -> String {
+    match geoai_candle::resolve_device(dev_pref) {
+        Ok(dev) => format!("{dev:?}"),
+        Err(_) => format!("{dev_pref:?}"),
+    }
+}
+
+#[cfg(feature = "candle")]
 impl ModelProvider for CandleModelProvider {
     type Segmenter = geoai_candle::CandleSam;
 
@@ -206,21 +232,9 @@ impl ModelProvider for CandleModelProvider {
         let dev_str = device.unwrap_or(&self.default_device);
         let dev_pref: geoai_candle::DevicePreference =
             dev_str.parse().map_err(|e| format!("{e}"))?;
-        let weights_key = match weights {
-            Some(p) => {
-                let fp = std::fs::metadata(p).ok().map(|m| {
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    (m.len(), mtime)
-                });
-                format!("{}:{fp:?}", p.display())
-            }
-            None => "hub".into(),
-        };
-        let key = format!("{}|{}|{}", sam_model.slug(), weights_key, dev_str);
+        let weights_key = file_fingerprint(weights);
+        let dev_key = canonical_device_key(dev_pref);
+        let key = format!("{}|{}|{}", sam_model.slug(), weights_key, dev_key);
 
         if self.loaded.contains_key(&key) {
             // Refresh LRU recency on hit.
@@ -272,8 +286,8 @@ impl ModelProvider for CandleModelProvider {
         let key = format!(
             "{}|{}|{}",
             dino_model.slug(),
-            weights.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
-            dev_str
+            file_fingerprint(weights),
+            canonical_device_key(dev_pref)
         );
         if self.cached_dinov2.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
             let embedder = match weights {
@@ -322,14 +336,25 @@ impl ModelProvider for CandleModelProvider {
         let dev_str = device.unwrap_or(&self.default_device);
         let dev_pref: geoai_candle::DevicePreference =
             dev_str.parse().map_err(|e| format!("{e}"))?;
+        let resolved_repo = if weights.is_some() {
+            ""
+        } else {
+            repo.unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512")
+        };
+        let resolved_preset = if weights.is_some() && config.is_none() {
+            let p: geoai_candle::SegFormerModel = model
+                .unwrap_or("segformer-b0")
+                .parse()
+                .map_err(|e| format!("{e}"))?;
+            p.slug()
+        } else {
+            ""
+        };
         let key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            repo.unwrap_or(""),
-            model.unwrap_or(""),
-            weights.map_or_else(String::new, |p| p.display().to_string()),
-            config.map_or_else(String::new, |p| p.display().to_string()),
-            num_classes,
-            dev_str
+            "{resolved_repo}|{resolved_preset}|{}|{}|{num_classes}|{}",
+            file_fingerprint(weights),
+            file_fingerprint(config),
+            canonical_device_key(dev_pref)
         );
         if self.cached_segformer.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
             let segmenter = if let Some(weights_path) = weights {
@@ -378,9 +403,9 @@ impl ModelProvider for CandleModelProvider {
         let key = format!(
             "{}|{}|{}|{}",
             parsed.slug(),
-            weights.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
-            tokenizer.map_or_else(|| "hub".to_string(), |p| p.display().to_string()),
-            dev_str
+            file_fingerprint(weights),
+            file_fingerprint(tokenizer),
+            canonical_device_key(dev_pref)
         );
         if self.cached_classifier.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
             let clf = match parsed {
@@ -1254,7 +1279,50 @@ fn validate_output_path(path: &str, allowed_dir: Option<&Path>) -> std::result::
             ));
         }
     }
+    // Also reject pre-existing symlinks on multi-file vector/SQLite sidecar paths.
+    let lower = path.to_ascii_lowercase();
+    let mut sidecars: Vec<PathBuf> = Vec::new();
+    if lower.ends_with(".shp") {
+        for ext in ["dbf", "shx", "prj", "cpg"] {
+            sidecars.push(target.with_extension(ext));
+        }
+    } else if lower.ends_with(".gpkg") {
+        for suffix in ["-wal", "-shm"] {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(suffix);
+            sidecars.push(PathBuf::from(os));
+        }
+    }
+    for sidecar in sidecars {
+        if let Ok(meta) = std::fs::symlink_metadata(&sidecar)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "output sidecar `{}` cannot be a symbolic link when output_dir is set",
+                sidecar.display()
+            ));
+        }
+    }
     Ok(())
+}
+
+const MAX_MCP_TILE_SIZE: usize = 4096;
+const MAX_MCP_POINTS_PER_SIDE: usize = 64;
+const MAX_MCP_MAX_SIZE: usize = 4096;
+const MAX_MCP_PROMPTS: usize = 1024;
+
+fn tile_grid_count(grid: &TileGrid) -> usize {
+    let aoi = grid.aoi();
+    let cfg = grid.config();
+    let stride = cfg.tile_size - cfg.overlap;
+    let axis = |len: usize| {
+        if len <= cfg.tile_size {
+            1
+        } else {
+            1 + (len - cfg.tile_size).div_ceil(stride)
+        }
+    };
+    axis(aoi.width).saturating_mul(axis(aoi.height))
 }
 
 /// Executes a single MCP tool call and returns a JSON payload string or an error message.
@@ -1297,13 +1365,25 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 "tile_plan": {
                     "tile_size": args.tile_size,
                     "overlap": args.overlap,
-                    "tile_count": grid.windows().len(),
+                    "tile_count": tile_grid_count(&grid),
                 }
             }))
         }
         "segment_prompts" => {
             let args: SegmentPromptsArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid segment_prompts arguments: {e}"))?;
+            if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
+                return Err(format!(
+                    "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
+                    args.tile_size
+                ));
+            }
+            let total_prompts = args.points.len() + args.bg_points.len() + args.boxes.len();
+            if total_prompts > MAX_MCP_PROMPTS {
+                return Err(format!(
+                    "too many prompts ({total_prompts}); limit is {MAX_MCP_PROMPTS}"
+                ));
+            }
             let mut prompts = Vec::new();
             for [x, y] in args.points {
                 prompts.push(Prompt::Point {
@@ -1419,6 +1499,18 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "auto_mask_raster" => {
             let args: AutoMaskRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid auto_mask_raster arguments: {e}"))?;
+            if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
+                return Err(format!(
+                    "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
+                    args.tile_size
+                ));
+            }
+            if args.points_per_side == 0 || args.points_per_side > MAX_MCP_POINTS_PER_SIDE {
+                return Err(format!(
+                    "points_per_side ({}) must be in 1..={MAX_MCP_POINTS_PER_SIDE}",
+                    args.points_per_side
+                ));
+            }
             validate_output_path(&args.output_path, allowed_output_dir)?;
 
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
@@ -1486,6 +1578,12 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "change_detect_rasters" => {
             let args: ChangeDetectRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid change_detect_rasters arguments: {e}"))?;
+            if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
+                return Err(format!(
+                    "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
+                    args.tile_size
+                ));
+            }
             validate_output_path(&args.output_path, allowed_output_dir)?;
             if let Some(ref poly_path) = args.polygons_path {
                 validate_output_path(poly_path, allowed_output_dir)?;
@@ -1534,6 +1632,12 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "semantic_segment_raster" => {
             let args: SemanticSegmentRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid semantic_segment_raster arguments: {e}"))?;
+            if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
+                return Err(format!(
+                    "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
+                    args.tile_size
+                ));
+            }
             validate_output_path(&args.output_path, allowed_output_dir)?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let dst_crs = parse_crs(args.dst_crs.as_deref())?;
@@ -1588,6 +1692,12 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 .map_err(|e| format!("invalid classify_raster arguments: {e}"))?;
             if args.labels.is_empty() {
                 return Err("classify_raster requires at least one label".into());
+            }
+            if args.max_size == 0 || args.max_size > MAX_MCP_MAX_SIZE {
+                return Err(format!(
+                    "max_size ({}) must be in 1..={MAX_MCP_MAX_SIZE}",
+                    args.max_size
+                ));
             }
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let mut req = ClassifyRequest::new(&args.raster_path, args.labels);

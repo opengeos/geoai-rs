@@ -1,4 +1,7 @@
-use geo::{Area, BooleanOps, BoundingRect, Coord as GeoCoord, LineString, Polygon, Simplify};
+use geo::{
+    Area, BooleanOps, BoundingRect, Contains, Coord as GeoCoord, LineString, Point, Polygon,
+    Simplify,
+};
 use geoai_core::{GeoTransform, Mask, PixelBox};
 use terrio::crs::SpatialRef;
 use terrio::ops::polygonize::{PolygonizeOptions, polygonize};
@@ -146,12 +149,16 @@ pub(crate) fn extract_mask_polygons(
     tile_id: usize,
     opts: &VectorizeOptions,
 ) -> Result<Vec<ScoredPolygon>> {
-    let Some(full_cropped) = CroppedMask::from_mask(mask, transform) else {
+    let Some(initial_cropped) = CroppedMask::from_mask(mask, transform) else {
         return Ok(Vec::new());
     };
 
-    let mut ds = mask_to_raster_dataset(mask, transform, crs);
-    if opts.sieve_threshold > 1 {
+    // When sieving is disabled, polygonize only the tight foreground bounding box
+    // rather than the full 1024x1024 tile (100x+ less allocation/scan on small masks).
+    // When sieving is enabled, read back the sieved binary buffer so CroppedMask stays
+    // synchronized with sieved polygons.
+    let (work_mask, work_gt, ds) = if opts.sieve_threshold > 1 {
+        let mut ds = mask_to_raster_dataset(mask, transform, crs);
         let valid_ds = valid.map(|v| {
             let valid_mask = Mask::new(mask.width(), mask.height(), v.to_vec(), 1.0)
                 .expect("valid mask length matches tile dimensions");
@@ -169,7 +176,28 @@ pub(crate) fn extract_mask_polygons(
         ds = sieve(&ds, &sieve_opts)?;
         // Restore the exact tile affine (terrio::ops::sieve outputs a north-up grid).
         ds.set_geo_transform(transform.0);
-    }
+        let sieved_data: Vec<bool> = ds
+            .raster
+            .band_to_vec_f64(0)
+            .into_iter()
+            .map(|v| v != 0.0)
+            .collect();
+        let sieved_mask = Mask::new(mask.width(), mask.height(), sieved_data, mask.score())?;
+        (sieved_mask, *transform, ds)
+    } else {
+        let tight_mask = Mask::new(
+            initial_cropped.width,
+            initial_cropped.height,
+            initial_cropped.data.clone(),
+            mask.score(),
+        )?;
+        let ds = mask_to_raster_dataset(&tight_mask, &initial_cropped.transform, crs);
+        (tight_mask, initial_cropped.transform, ds)
+    };
+
+    let Some(full_cropped) = CroppedMask::from_mask(&work_mask, &work_gt) else {
+        return Ok(Vec::new());
+    };
 
     let poly_opts = PolygonizeOptions {
         band: 0,
@@ -180,51 +208,84 @@ pub(crate) fn extract_mask_polygons(
         mask: None,
     };
     let raw_layer = polygonize(&ds, &poly_opts)?;
-    let px_area = transform.pixel_area();
+    let px_area = work_gt.pixel_area();
 
-    let mut out = Vec::new();
+    let mut raw_polys = Vec::new();
     for feat in raw_layer.features {
-        let Some(geom) = feat.geometry else {
-            continue;
-        };
-        let polys = terrio_geom_to_geo_polygons(&geom);
-        for mut poly in polys {
-            if let Some(tol) = opts.simplify_tolerance
-                && tol > 0.0
-            {
-                poly = poly.simplify(tol);
-            }
-            let area_map = poly.unsigned_area();
-            if area_map <= 0.0 {
-                continue;
-            }
-            if let Some(min_area) = opts.min_area_map
-                && area_map < min_area
-            {
-                continue;
-            }
-            let area_px = if px_area > 0.0 {
-                (area_map / px_area).round().max(1.0) as usize
-            } else {
-                mask.area()
-            };
-            // Crop mask to this polygon's own pixel bbox when the mask split into multiple blobs.
-            let cropped_mask = poly
-                .bounding_rect()
-                .and_then(|rect| polygon_pixel_box(rect, transform, mask.width(), mask.height()))
-                .map(|b| CroppedMask::from_mask_box(mask, transform, b))
-                .unwrap_or_else(|| full_cropped.clone());
-            out.push(ScoredPolygon {
-                polygon: poly,
-                score: mask.score(),
-                stability_score: mask.stability_score(),
-                area_px,
-                tile_id,
-                cropped_mask,
-            });
+        if let Some(geom) = feat.geometry {
+            raw_polys.extend(terrio_geom_to_geo_polygons(&geom));
         }
     }
+    let multi_component = raw_polys.len() > 1;
+
+    let mut out = Vec::new();
+    for raw_poly in raw_polys {
+        let mut poly = raw_poly.clone();
+        if let Some(tol) = opts.simplify_tolerance
+            && tol > 0.0
+        {
+            poly = poly.simplify(tol);
+        }
+        let area_map = poly.unsigned_area();
+        if area_map <= 0.0 {
+            continue;
+        }
+        if let Some(min_area) = opts.min_area_map
+            && area_map < min_area
+        {
+            continue;
+        }
+        let area_px = if px_area > 0.0 {
+            (area_map / px_area).round().max(1.0) as usize
+        } else {
+            work_mask.area()
+        };
+        // Crop mask to this polygon's own connected component so overlapping bboxes
+        // from sibling components never overwrite each other in `write_masks_raster`.
+        let cropped_mask = if !multi_component {
+            full_cropped.clone()
+        } else {
+            raw_poly
+                .bounding_rect()
+                .and_then(|rect| {
+                    polygon_pixel_box(rect, &work_gt, work_mask.width(), work_mask.height())
+                })
+                .map(|b| cropped_mask_for_component(&work_mask, &work_gt, b, &raw_poly))
+                .unwrap_or_else(|| full_cropped.clone())
+        };
+        out.push(ScoredPolygon {
+            polygon: poly,
+            score: mask.score(),
+            stability_score: mask.stability_score(),
+            area_px,
+            tile_id,
+            cropped_mask,
+        });
+    }
     Ok(out)
+}
+
+fn cropped_mask_for_component(
+    mask: &Mask,
+    gt: &GeoTransform,
+    bbox: PixelBox,
+    component_poly: &Polygon<f64>,
+) -> CroppedMask {
+    let mut cropped = CroppedMask::from_mask_box(mask, gt, bbox);
+    for r in 0..cropped.height {
+        for c in 0..cropped.width {
+            let idx = r * cropped.width + c;
+            if cropped.data[idx] {
+                let (mx, my) = cropped
+                    .transform
+                    .pixel_to_map(c as f64 + 0.5, r as f64 + 0.5);
+                if !component_poly.contains(&Point::new(mx, my)) {
+                    cropped.data[idx] = false;
+                }
+            }
+        }
+    }
+    cropped
 }
 
 fn polygon_pixel_box(
@@ -405,6 +466,64 @@ pub fn masks_to_layer(
     Ok(layer)
 }
 
+/// Converts deduplicated detection masks paired with `(Mask, GeoTransform, class_id, label)`
+/// into a polygon [`Layer`] (including `mask_id`, `class_id`, `label`, `score`, `area_px`,
+/// `area_map`) and matching 1-to-1 [`CroppedMask`]s without cross-suppressing overlapping
+/// same-tile detections.
+///
+/// # Errors
+///
+/// Returns an error when polygonization or CRS reprojection fails.
+pub fn detections_to_layer_and_masks(
+    items: &[(Mask, GeoTransform, usize, String)],
+    crs: &SpatialRef,
+    opts: &VectorizeOptions,
+) -> Result<(Layer, Vec<CroppedMask>)> {
+    let mut layer = Layer::new(&opts.layer_name).with_geom_type(GeometryType::Polygon);
+    if !crs.is_unknown() {
+        crs.apply_to_layer(&mut layer);
+    }
+    layer.add_field(FieldDef::new("mask_id", FieldType::Integer).not_null());
+    layer.add_field(FieldDef::new("class_id", FieldType::Integer).not_null());
+    layer.add_field(FieldDef::new("label", FieldType::Text));
+    layer.add_field(FieldDef::new("score", FieldType::Float).not_null());
+    layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
+    layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
+
+    let mut masks = Vec::with_capacity(items.len());
+    let mut fid = 0u64;
+    for (mask, gt, class_id, label) in items {
+        let extracted = extract_mask_polygons(mask, gt, crs, None, 0, opts)?;
+        for sp in extracted {
+            fid += 1;
+            let area_map = sp.polygon.unsigned_area();
+            let mut feat = Feature::new();
+            feat.fid = fid;
+            feat.geometry = Some(geo_polygon_to_terrio(&sp.polygon));
+            feat.attributes = vec![
+                FieldValue::Integer(fid as i64),
+                FieldValue::Integer(*class_id as i64),
+                FieldValue::Text(label.clone()),
+                FieldValue::Float(f64::from(sp.score)),
+                FieldValue::Integer(sp.area_px as i64),
+                FieldValue::Float(area_map),
+            ];
+            layer.push(feat);
+            masks.push(sp.cropped_mask);
+        }
+    }
+
+    if let Some(ref target_crs) = opts.dst_crs
+        && !target_crs.is_unknown()
+        && !crs.is_unknown()
+        && !target_crs.same_as(crs)
+    {
+        layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+    }
+
+    Ok((layer, masks))
+}
+
 /// Writes instance-ID masks (`0` = background, `1..=N` = `mask_id`) to a
 /// georeferenced GeoTIFF aligned to the source raster grid.
 ///
@@ -490,7 +609,7 @@ fn rects_intersect(a: geo::Rect<f64>, b: geo::Rect<f64>) -> bool {
         && a.max().y >= b.min().y
 }
 
-fn terrio_geom_to_geo_polygons(geom: &Geometry) -> Vec<Polygon<f64>> {
+pub(crate) fn terrio_geom_to_geo_polygons(geom: &Geometry) -> Vec<Polygon<f64>> {
     let close_coords = |mut coords: Vec<GeoCoord<f64>>| {
         if let (Some(&first), Some(&last)) = (coords.first(), coords.last())
             && first != last
@@ -535,7 +654,7 @@ fn terrio_geom_to_geo_polygons(geom: &Geometry) -> Vec<Polygon<f64>> {
     }
 }
 
-fn geo_polygon_to_terrio(poly: &Polygon<f64>) -> Geometry {
+pub(crate) fn geo_polygon_to_terrio(poly: &Polygon<f64>) -> Geometry {
     let to_ring = |ls: &LineString<f64>| {
         let coords =
             ls.0.iter()
@@ -617,5 +736,47 @@ mod tests {
         let mut areas: Vec<usize> = polys.iter().map(|p| p.area_px).collect();
         areas.sort_unstable();
         assert_eq!(areas, vec![4, 9]);
+    }
+
+    #[test]
+    fn overlapping_sibling_bboxes_keep_distinct_cropped_masks_in_raster() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_tif = dir.path().join("masks.tif");
+        let gt = GeoTransform::north_up(0.0, 10.0, 1.0, 1.0);
+        let crs = SpatialRef::from_epsg(32610).unwrap();
+        // L-shaped component wrapping around an enclosed 2x2 sibling blob so their
+        // bounding boxes overlap completely.
+        let mut data = vec![false; 10 * 10];
+        for r in 1..8 {
+            data[r * 10 + 1] = true;
+            data[r * 10 + 2] = true;
+        }
+        for c in 1..8 {
+            data[6 * 10 + c] = true;
+            data[7 * 10 + c] = true;
+        }
+        // Enclosed sibling blob at rows 2..4, cols 4..6 (strictly inside L's bbox 1..8 x 1..8).
+        for r in 2..4 {
+            for c in 4..6 {
+                data[r * 10 + c] = true;
+            }
+        }
+        let mask = Mask::new(10, 10, data, 0.95).unwrap();
+        let polys =
+            extract_mask_polygons(&mask, &gt, &crs, None, 0, &VectorizeOptions::default()).unwrap();
+        assert_eq!(polys.len(), 2);
+        let (_, cropped_masks) =
+            build_layer_and_masks(polys, &crs, &VectorizeOptions::default()).unwrap();
+        assert_eq!(cropped_masks.len(), 2);
+
+        write_masks_raster(&cropped_masks, 10, 10, &gt, &crs, out_tif.to_str().unwrap()).unwrap();
+        let reopened = terrio::open_raster(out_tif.to_str().unwrap()).unwrap();
+        let vals = reopened.raster.band_to_vec_f64(0);
+        // Both mask_id 1 and mask_id 2 must be present at their respective pixels.
+        let l_val = vals[11] as u32;
+        let blob_val = vals[24] as u32;
+        assert!(l_val == 1 || l_val == 2);
+        assert!(blob_val == 1 || blob_val == 2);
+        assert_ne!(l_val, blob_val);
     }
 }
