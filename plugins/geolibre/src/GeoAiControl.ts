@@ -234,12 +234,13 @@ export class GeoAiControl implements MapLibreControlLike {
       this.setStatus(`Backend mode active (${this.backendUrl}).`);
       return false;
     }
-    if (this.modelLoaded && this.client) {
+    if (this.modelLoaded && this.client && !this.client.failed) {
       return true;
     }
     if (this.initInFlight) {
       return this.initInFlight;
     }
+    this.modelLoaded = false;
     let run: Promise<boolean> | null = null;
     run = (async () => {
       let client: GeoAiWorkerClient | null = null;
@@ -299,7 +300,7 @@ export class GeoAiControl implements MapLibreControlLike {
     }
     this.encodeInFlight = true;
     try {
-      if (!this.modelLoaded || !this.client) {
+      if (!this.modelLoaded || !this.client || this.client.failed) {
         const ok = await this.initWasm();
         if (!ok) return;
       }
@@ -427,7 +428,7 @@ export class GeoAiControl implements MapLibreControlLike {
   }
 
   private async runWasmSegment(prompts: GeoAiPrompts): Promise<GeoAiFeatureCollection> {
-    if (!this.client || !this.modelLoaded) {
+    if (!this.client || !this.modelLoaded || this.client.failed) {
       throw new Error("Load the model and encode the view first.");
     }
     return this.client.segment(prompts);

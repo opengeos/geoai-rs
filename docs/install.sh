@@ -85,12 +85,17 @@ latest() {
 }
 
 validate_version() {
+    case "$1" in
+        "" | *[!0-9A-Za-z.+-]*)
+            err "invalid GEOAI_VERSION '$1'; expected semver like v0.3.1"
+            ;;
+        *..*)
+            err "invalid GEOAI_VERSION '$1'; path traversal is not allowed"
+            ;;
+    esac
     if ! printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
         err "invalid GEOAI_VERSION '$1'; expected semver like v0.3.1"
     fi
-    case "$1" in
-        *..*) err "invalid GEOAI_VERSION '$1'; path traversal is not allowed" ;;
-    esac
 }
 
 validate_sha256_hex() {

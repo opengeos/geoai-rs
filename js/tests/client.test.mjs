@@ -52,15 +52,18 @@ test("GeoAiWorkerClient matches RPC responses and recovers after worker crash", 
 
   const info = await client.init(new Uint8Array([1, 2, 3]), "mobile-sam");
   assert.equal(info.version, "0.3.1");
+  assert.equal(client.failed, false);
   assert.equal(spawns, 1);
 
-  // Simulate worker crash; pending request rejects and next init respawns worker.
+  // Simulate worker crash; pending request rejects, failed becomes true, and next init respawns worker.
   const segPromise = client.segment({ points: [[0, 0]] });
   lastWorker.onerror?.({ message: "OOM", preventDefault() {} });
   await assert.rejects(segPromise, /OOM/);
+  assert.equal(client.failed, true);
 
   const recovered = await client.init(new Uint8Array([4, 5]), "mobile-sam");
   assert.equal(recovered.modelSlug, "mobile-sam");
+  assert.equal(client.failed, false);
   assert.equal(spawns, 2);
 
   await client.dispose();

@@ -98,5 +98,8 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
       const resp: WorkerResponse = { id: req.id, ok: false, error: message };
       workerScope.postMessage(resp);
     }
+  }).catch((err) => {
+    // Keep the request queue alive even if posting a response throws.
+    console.error("GeoAI worker failed to post a response:", err);
   });
 };
