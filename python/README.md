@@ -1,6 +1,6 @@
 # geoai-rs
 
-Pure-Rust GeoAI inference for Python, built on [terrio](https://github.com/opengeos/terrio) and [huggingface/candle](https://github.com/huggingface/candle) with zero PyTorch or GDAL dependencies.
+Pure-Rust GeoAI inference for Python, built on [terrio](https://github.com/opengeos/terrio) and [huggingface/candle](https://github.com/huggingface/candle) with zero PyTorch or GDAL dependencies. Supports Segment Anything (`Segmenter`, `segment`, `auto_mask`, `segment_array`), DINOv2 (`change_detect`), SegFormer (`semantic_segment`), CLIP/SigLIP (`classify`), and GeoPandas conversion (`to_geodataframe`).
 
 ## Quick Example
 

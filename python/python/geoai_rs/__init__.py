@@ -47,12 +47,12 @@ def _as_opt_path(value: PathLikeStr | None) -> str | None:
 
 
 def list_models() -> list[dict[str, Any]]:
-    """Return available SAM model presets and their local Hugging Face cache status."""
+    """Return available model presets and their local Hugging Face cache status."""
     return json.loads(list_models_json())
 
 
 def download_model(model: str = "mobile-sam") -> str:
-    """Download (or verify cache of) a SAM model preset and return its local safetensors path."""
+    """Download (or verify cache of) a model preset and return its local safetensors path."""
     return download_model_py(model)
 
 

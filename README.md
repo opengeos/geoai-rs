@@ -140,7 +140,7 @@ segment_raster(&mut sam, &req)?.write_vector("building.gpkg")?;
 - `crates/geoai-wasm` + `js/`: WebAssembly (`wasm32-unknown-unknown`) bindings and `geoai-wasm` Web Worker package.
 - `plugins/geolibre/` and `plugins/rustgis/`: GeoLibre MapLibre control and RustGIS ABI v1 WASM plugin.
 - `python/`: PyO3 + maturin Python bindings (`geoai-rs` on PyPI, `import geoai_rs`).
-- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `info`, `models`, `mcp`).
+- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `detect` with `--features ort`, `info`, `models`, `mcp`).
 
 ## Development
 

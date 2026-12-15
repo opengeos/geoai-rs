@@ -4,7 +4,7 @@
 #     curl -LsSf https://rust.opengeoai.org/install.sh | sh
 #
 # Settings, from the environment:
-#   GEOAI_VERSION        the release to install (0.2.0 or v0.2.0); the latest by default
+#   GEOAI_VERSION        the release to install (0.3.1 or v0.3.1); the latest by default
 #   GEOAI_INSTALL_DIR    where to put the binary; $XDG_BIN_HOME or ~/.local/bin by default
 #   GEOAI_DOWNLOAD_URL   the directory the archives are downloaded from, for a mirror; the
 #                        GitHub release by default
@@ -31,9 +31,9 @@ has() {
 # download URL FILE: FILE "-" writes to standard output.
 download() {
     if has curl; then
-        curl --proto-redir '=https' --tlsv1.2 -fsSL "$1" -o "$2"
+        curl --proto '=https' --tlsv1.2 -fsSL "$1" -o "$2"
     elif has wget; then
-        wget -q "$1" -O "$2"
+        wget --https-only --secure-protocol=TLSv1_2 -q "$1" -O "$2"
     else
         err "neither curl nor wget is installed"
     fi
@@ -68,7 +68,7 @@ target() {
 # (not rate-limited as the GitHub API is), from the API with wget.
 latest() {
     if has curl; then
-        url=$(curl --proto-redir '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") || return 1
+        url=$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") || return 1
         tag="${url##*/}"
     else
         json=$(download "https://api.github.com/repos/$REPO/releases/latest" -) || return 1
@@ -80,14 +80,37 @@ latest() {
     esac
 }
 
+validate_version() {
+    case "$1" in
+        v[0-9]*.[0-9]*.[0-9]*) ;;
+        *) err "invalid GEOAI_VERSION '$1'; expected semver like v0.3.1" ;;
+    esac
+    case "$1" in
+        */* | *\\* | *..*) err "invalid GEOAI_VERSION '$1'; path characters are not allowed" ;;
+        *[!0-9A-Za-z.+-]*) err "invalid GEOAI_VERSION '$1'; unexpected character" ;;
+    esac
+}
+
+validate_sha256_hex() {
+    digest=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    if [ "${#digest}" -ne 64 ]; then
+        return 1
+    fi
+    case "$digest" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    printf '%s\n' "$digest"
+}
+
 sha256() {
     if has sha256sum; then
-        sha256sum "$1" | cut -d ' ' -f 1
+        out=$(sha256sum "$1") || return 1
     elif has shasum; then
-        shasum -a 256 "$1" | cut -d ' ' -f 1
+        out=$(shasum -a 256 "$1") || return 1
     else
         err "neither sha256sum nor shasum is installed, to verify the download"
     fi
+    printf '%s\n' "${out%% *}"
 }
 
 main() {
@@ -99,13 +122,18 @@ main() {
             err "could not find the latest release of $REPO; set GEOAI_VERSION to the version to install"
     fi
     version="v${version#v}"
+    validate_version "$version"
 
     install_dir="${GEOAI_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
     base="${GEOAI_DOWNLOAD_URL:-https://github.com/$REPO/releases/download/$version}"
+    base="${base%/}"
     name="geoai-cli-$version-$target"
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
+    trap 'rm -rf "$tmp"; exit 130' INT
+    trap 'rm -rf "$tmp"; exit 143' TERM
+    trap 'rm -rf "$tmp"; exit 129' HUP
 
     say "downloading geoai $version for $target"
     # curl and wget print the cause (a 404 when the release has no binary for this target).
@@ -113,14 +141,23 @@ main() {
         err "could not download geoai $version for $target; install it with cargo install geoai-cli"
     download "$base/$name.tar.gz.sha256" "$tmp/$name.tar.gz.sha256" ||
         err "could not download the checksum of $name.tar.gz"
-    expected=$(cut -d ' ' -f 1 < "$tmp/$name.tar.gz.sha256")
-    [ "$(sha256 "$tmp/$name.tar.gz")" = "$expected" ] || err "checksum mismatch for $name.tar.gz"
 
-    tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+    expected_raw=$(awk 'NR==1 { print $1 }' "$tmp/$name.tar.gz.sha256")
+    expected=$(validate_sha256_hex "$expected_raw") ||
+        err "invalid checksum file for $name.tar.gz"
+    actual_raw=$(sha256 "$tmp/$name.tar.gz") ||
+        err "failed to compute SHA-256 checksum for $name.tar.gz"
+    actual=$(validate_sha256_hex "$actual_raw") ||
+        err "failed to parse computed SHA-256 checksum for $name.tar.gz"
+    [ "$actual" = "$expected" ] || err "checksum mismatch for $name.tar.gz"
+
+    tar -xzf "$tmp/$name.tar.gz" -C "$tmp" "$name/geoai"
     mkdir -p "$install_dir"
-    cp "$tmp/$name/geoai" "$install_dir/geoai.tmp"
-    chmod 755 "$install_dir/geoai.tmp"
-    mv -f "$install_dir/geoai.tmp" "$install_dir/geoai"
+    staged=$(mktemp "$install_dir/geoai.XXXXXX")
+    trap 'rm -rf "$tmp" "$staged"' EXIT
+    cp "$tmp/$name/geoai" "$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$install_dir/geoai"
 
     "$install_dir/geoai" --version > /dev/null || err "the installed $install_dir/geoai does not run"
     say "installed $("$install_dir/geoai" --version) in $install_dir"

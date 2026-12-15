@@ -18,6 +18,7 @@ jobs:
     uses: ./.github/workflows/release-build.yml
 
   crates:
+    needs: [build]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     environment: crates-io
@@ -44,7 +45,7 @@ jobs:
             fi
           done
       # Trusted publishing on crates.io requires each crate to be bootstrapped once before
-      # its trusted publisher can be attached. Verify all four crates exist in the sparse
+      # its trusted publisher can be attached. Verify all six crates exist in the sparse
       # index before uploading any crate in this job.
       - name: Verify crates have been bootstrapped
         run: |

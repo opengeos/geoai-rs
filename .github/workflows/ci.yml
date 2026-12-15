@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -20,6 +21,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
         with:
           toolchain: stable
@@ -30,6 +33,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --exclude geoai-py --all-targets -- -D warnings
+      - name: Clippy & Test (opt-in ORT feature)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo clippy -p geoai -p geoai-cli --features ort --all-targets -- -D warnings
+          cargo test -p geoai -p geoai-cli --features ort
+      - name: Check macOS Accelerate feature
+        if: matrix.os == 'macos-latest'
+        run: cargo check -p geoai-cli --features accelerate
       - name: Test
         run: cargo test --workspace --exclude geoai-py
 
@@ -38,18 +49,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
         with:
           toolchain: stable
+          components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Check geoai-core, geoai-candle (wasm), and geoai-wasm on wasm32
+      - name: Check and link geoai-core, geoai-candle (wasm), and geoai-wasm on wasm32
         run: |
           cargo check --target wasm32-unknown-unknown -p geoai-core
           cargo check --target wasm32-unknown-unknown -p geoai-candle --no-default-features --features wasm
-          cargo check --target wasm32-unknown-unknown -p geoai-wasm
-      - name: Test and check RustGIS WASM plugin
+          cargo build --profile wasm-dev --target wasm32-unknown-unknown -p geoai-wasm
+      - name: Format, lint, test, and check RustGIS WASM plugin
         run: |
+          cargo fmt --manifest-path plugins/rustgis/Cargo.toml -- --check
+          cargo clippy --manifest-path plugins/rustgis/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path plugins/rustgis/Cargo.toml
           cargo check --manifest-path plugins/rustgis/Cargo.toml --target wasm32-unknown-unknown
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -57,10 +73,10 @@ jobs:
           node-version: "22"
       - name: Typecheck and build JS worker & GeoLibre plugin
         run: |
-          npm --prefix js install --no-audit --no-fund
+          npm --prefix js ci --no-audit --no-fund
           npm --prefix js run typecheck
           npm --prefix js run build
-          npm --prefix plugins/geolibre install --no-audit --no-fund
+          npm --prefix plugins/geolibre ci --no-audit --no-fund
           npm --prefix plugins/geolibre run typecheck
           npm --prefix plugins/geolibre run build
 
@@ -69,6 +85,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
         with:
           toolchain: stable
