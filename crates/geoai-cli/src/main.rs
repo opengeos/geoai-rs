@@ -370,7 +370,7 @@ struct SearchArgs {
     /// Optional minimum model logit/similarity score to keep a hit.
     #[arg(long)]
     min_score: Option<f32>,
-    /// Number of tiles scored per model batch.
+    /// Number of decoded tiles grouped per rank_tiles batch call.
     #[arg(long, default_value_t = 16)]
     batch_size: usize,
     /// Optional area of interest `MIN_X,MIN_Y,MAX_X,MAX_Y`.

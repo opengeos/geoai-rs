@@ -14,7 +14,7 @@ use terrio::{
     RasterWriteOptions, VectorWriteOptions,
 };
 
-use crate::pipeline::{grid_tile_count, resolve_aoi_window};
+use crate::pipeline::{grid_tile_count, resolve_aoi_bounds, resolve_aoi_window};
 use crate::raster::{for_each_prefetched_tile, for_each_prefetched_tile_pair};
 use crate::vectorize::{
     VectorizeOptions, build_layer_and_masks, extract_mask_polygons, geo_polygon_to_terrio,
@@ -810,14 +810,12 @@ pub fn classify_raster<C: ZeroShotClassifier>(
 
     let mut cfg = req.read.clone();
     let base_win = if let Some(aoi_bounds) = req.aoi {
+        // Reproject the AOI into the raster CRS once before inspecting overviews.
+        let raster_bounds = resolve_aoi_bounds(&crs, aoi_bounds, req.aoi_crs.as_ref())?;
         // When an explicit AOI is given and no overview is pinned, only step down to an
         // overview if the AOI itself exceeds `max_size` at full resolution.
         if cfg.overview.is_none() {
-            let full_win =
-                resolve_aoi_window(&raster, &crs, Some(aoi_bounds), req.aoi_crs.as_ref(), None)?
-                    .ok_or_else(|| {
-                        GeoAiError::InvalidInput("AOI produced no pixel window".into())
-                    })?;
+            let full_win = raster.window_for_bounds(raster_bounds, None)?;
             if full_win.width.max(full_win.height) > req.max_size && !info.overviews.is_empty() {
                 let mut best_fit: Option<(usize, usize)> = None;
                 let mut smallest: Option<(usize, usize)> = None;
@@ -825,20 +823,13 @@ pub fn classify_raster<C: ZeroShotClassifier>(
                     if ow == 0 || oh == 0 {
                         continue;
                     }
-                    if let Some(ov_win) = resolve_aoi_window(
-                        &raster,
-                        &crs,
-                        Some(aoi_bounds),
-                        req.aoi_crs.as_ref(),
-                        Some(idx),
-                    )? {
-                        let edge = ov_win.width.max(ov_win.height);
-                        if edge <= req.max_size && best_fit.is_none_or(|(_, prev)| edge > prev) {
-                            best_fit = Some((idx, edge));
-                        }
-                        if smallest.is_none_or(|(_, prev)| edge < prev) {
-                            smallest = Some((idx, edge));
-                        }
+                    let ov_win = raster.window_for_bounds(raster_bounds, Some(idx))?;
+                    let edge = ov_win.width.max(ov_win.height);
+                    if edge <= req.max_size && best_fit.is_none_or(|(_, prev)| edge > prev) {
+                        best_fit = Some((idx, edge));
+                    }
+                    if smallest.is_none_or(|(_, prev)| edge < prev) {
+                        smallest = Some((idx, edge));
                     }
                 }
                 if let Some((idx, _)) = best_fit.or(smallest) {
@@ -846,14 +837,7 @@ pub fn classify_raster<C: ZeroShotClassifier>(
                 }
             }
         }
-        resolve_aoi_window(
-            &raster,
-            &crs,
-            Some(aoi_bounds),
-            req.aoi_crs.as_ref(),
-            cfg.overview,
-        )?
-        .ok_or_else(|| GeoAiError::InvalidInput("AOI produced no pixel window".into()))?
+        raster.window_for_bounds(raster_bounds, cfg.overview)?
     } else {
         // Auto-select the finest overview <= max_size when the caller did not pin one.
         if cfg.overview.is_none()
@@ -1047,6 +1031,14 @@ pub fn search_raster<C: ZeroShotClassifier>(
     let mut raster = GeoRaster::open(&req.raster_path)?;
     let info = raster.info();
     let crs = raster.crs();
+    if let Some(ref target_crs) = req.dst_crs
+        && !target_crs.is_unknown()
+        && crs.is_unknown()
+    {
+        return Err(GeoAiError::InvalidInput(
+            "cannot reproject output to dst_crs because the source raster CRS is unknown".into(),
+        ));
+    }
     let (level_w, level_h, _level_gt) = raster.level_geometry(req.read.overview)?;
     let out_win = resolve_aoi_window(
         &raster,

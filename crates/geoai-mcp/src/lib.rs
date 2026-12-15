@@ -1189,19 +1189,26 @@ mod tests {
             serde_json::from_str(&server.handle_line(&bad_remote.to_string()).unwrap()).unwrap();
         assert_eq!(bad_remote_resp["result"]["isError"], true);
 
-        // `file://` URI must NOT bypass --input-dir allowlist, and `/vsicurl/` must be blocked by --no-remote.
+        // `file://` URI must be explicitly rejected under --input-dir (even if pointing inside),
+        // and `/vsi*` paths must be blocked under --no-remote / --input-dir.
         let bad_file_uri = json!({
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
             "params": {
                 "name": "inspect_raster",
-                "arguments": { "raster_path": format!("file://{}", outside_tif.display()) }
+                "arguments": { "raster_path": format!("file://{}", inside_tif.display()) }
             }
         });
         let bad_file_resp: Value =
             serde_json::from_str(&server.handle_line(&bad_file_uri.to_string()).unwrap()).unwrap();
         assert_eq!(bad_file_resp["result"]["isError"], true);
+        assert!(
+            bad_file_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("file:// URI")
+        );
 
         let bad_vsi = json!({
             "jsonrpc": "2.0",
@@ -1209,12 +1216,18 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "name": "inspect_raster",
-                "arguments": { "raster_path": "/vsicurl/https://example.com/scene.tif" }
+                "arguments": { "raster_path": "/vsizip//etc/passwd" }
             }
         });
         let bad_vsi_resp: Value =
             serde_json::from_str(&server.handle_line(&bad_vsi.to_string()).unwrap()).unwrap();
         assert_eq!(bad_vsi_resp["result"]["isError"], true);
+        assert!(
+            bad_vsi_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("virtual filesystem path")
+        );
 
         #[cfg(feature = "candle")]
         {

@@ -432,6 +432,31 @@ pub fn segment_raster<S: Segmenter>(
     Ok(segment_raster_cached(segmenter, &mut no_cache, "", req)?.output)
 }
 
+/// Reprojects a map-space AOI `(min_x, min_y, max_x, max_y)` from `aoi_crs` into `raster_crs`.
+pub(crate) fn resolve_aoi_bounds(
+    raster_crs: &SpatialRef,
+    bounds: (f64, f64, f64, f64),
+    aoi_crs: Option<&SpatialRef>,
+) -> Result<(f64, f64, f64, f64)> {
+    match aoi_crs {
+        Some(src_crs) if !src_crs.is_unknown() => {
+            if raster_crs.is_unknown() {
+                return Err(GeoAiError::InvalidInput(
+                    "cannot reproject --aoi from an explicit CRS onto a raster with unknown CRS"
+                        .into(),
+                ));
+            }
+            if src_crs.same_as(raster_crs) {
+                Ok(bounds)
+            } else {
+                let tr = Transformer::new(src_crs, raster_crs)?;
+                Ok(tr.transform_bounds(bounds)?)
+            }
+        }
+        _ => Ok(bounds),
+    }
+}
+
 /// Resolves an optional map-space AOI `(min_x, min_y, max_x, max_y)` (optionally in
 /// `aoi_crs`) into a clamped [`PixelWindow`] at `overview`.
 pub(crate) fn resolve_aoi_window(
@@ -444,24 +469,8 @@ pub(crate) fn resolve_aoi_window(
     let Some(bounds) = aoi else {
         return Ok(None);
     };
-    let bounds = match aoi_crs {
-        Some(src_crs) if !src_crs.is_unknown() => {
-            if raster_crs.is_unknown() {
-                return Err(GeoAiError::InvalidInput(
-                    "cannot reproject --aoi from an explicit CRS onto a raster with unknown CRS"
-                        .into(),
-                ));
-            }
-            if src_crs.same_as(raster_crs) {
-                bounds
-            } else {
-                let tr = Transformer::new(src_crs, raster_crs)?;
-                tr.transform_bounds(bounds)?
-            }
-        }
-        _ => bounds,
-    };
-    let win = raster.window_for_bounds(bounds, overview)?;
+    let raster_bounds = resolve_aoi_bounds(raster_crs, bounds, aoi_crs)?;
+    let win = raster.window_for_bounds(raster_bounds, overview)?;
     Ok(Some(win))
 }
 

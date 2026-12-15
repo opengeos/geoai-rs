@@ -1598,9 +1598,6 @@ const MAX_MCP_SEARCH_TOP_K: usize = 256;
 const MAX_MCP_SEARCH_BATCH_SIZE: usize = 128;
 
 fn is_remote_uri(path: &str) -> bool {
-    if path.starts_with("/vsi") {
-        return true;
-    }
     if let Some((scheme, _)) = path.split_once("://") {
         !scheme.is_empty()
             && !scheme.eq_ignore_ascii_case("file")
@@ -1612,11 +1609,21 @@ fn is_remote_uri(path: &str) -> bool {
     }
 }
 
+fn is_file_uri(path: &str) -> bool {
+    path.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 fn validate_input_path(
     path: &str,
     policy: &AccessPolicy,
     allow_remote_uri: bool,
 ) -> std::result::Result<(), String> {
+    if path.starts_with("/vsi") && (!policy.allow_remote || !policy.input_dirs.is_empty()) {
+        return Err(format!(
+            "virtual filesystem path `{path}` is disallowed when --no-remote or --input-dir is configured"
+        ));
+    }
     if is_remote_uri(path) {
         if !allow_remote_uri {
             return Err(format!(
@@ -1632,6 +1639,11 @@ fn validate_input_path(
     }
     if policy.input_dirs.is_empty() {
         return Ok(());
+    }
+    if is_file_uri(path) {
+        return Err(format!(
+            "file:// URI `{path}` is disallowed when --input-dir is configured; pass a local file path"
+        ));
     }
     let canonical_target = Path::new(path)
         .canonicalize()
