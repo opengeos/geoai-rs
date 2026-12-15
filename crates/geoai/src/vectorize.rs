@@ -524,11 +524,17 @@ pub(crate) fn build_layer_and_masks(
     }
 
     if let Some(ref target_crs) = opts.dst_crs
-        && !src_crs.is_unknown()
         && !target_crs.is_unknown()
-        && !src_crs.same_as(target_crs)
     {
-        layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+        if src_crs.is_unknown() {
+            return Err(GeoAiError::InvalidInput(
+                "cannot reproject output to dst_crs because the source raster CRS is unknown"
+                    .into(),
+            ));
+        }
+        if !src_crs.same_as(target_crs) {
+            layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+        }
     }
 
     Ok((layer, masks))
@@ -608,10 +614,16 @@ pub fn detections_to_layer_and_masks(
 
     if let Some(ref target_crs) = opts.dst_crs
         && !target_crs.is_unknown()
-        && !crs.is_unknown()
-        && !target_crs.same_as(crs)
     {
-        layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+        if crs.is_unknown() {
+            return Err(GeoAiError::InvalidInput(
+                "cannot reproject output to dst_crs because the source raster CRS is unknown"
+                    .into(),
+            ));
+        }
+        if !target_crs.same_as(crs) {
+            layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+        }
     }
 
     Ok((layer, masks))
@@ -871,5 +883,28 @@ mod tests {
         assert!(l_val == 1 || l_val == 2);
         assert!(blob_val == 1 || blob_val == 2);
         assert_ne!(l_val, blob_val);
+    }
+
+    #[test]
+    fn dst_crs_on_unknown_source_crs_returns_error() {
+        let gt = GeoTransform::north_up(0.0, 10.0, 1.0, 1.0);
+        let unknown = SpatialRef::default();
+        let mut data = vec![false; 10 * 10];
+        for r in 2..5 {
+            for c in 2..5 {
+                data[r * 10 + c] = true;
+            }
+        }
+        let mask = Mask::new(10, 10, data, 0.9).unwrap();
+        let opts = VectorizeOptions {
+            dst_crs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            ..VectorizeOptions::default()
+        };
+        let err = masks_to_layer(&[(mask.clone(), gt)], &unknown, &opts).unwrap_err();
+        assert!(err.to_string().contains("unknown"));
+        let err2 =
+            detections_to_layer_and_masks(&[(mask, gt, 0, "building".into())], &unknown, &opts)
+                .unwrap_err();
+        assert!(err2.to_string().contains("unknown"));
     }
 }

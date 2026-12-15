@@ -32,7 +32,7 @@ pub use vectorize::{
     masks_to_layer, write_masks_raster,
 };
 pub use vision::{
-    ChangeDetectOutput, ChangeDetectRequest, ClassifyOutput, ClassifyRequest,
-    SemanticSegmentOutput, SemanticSegmentRequest, change_detect_rasters, classify_raster,
-    semantic_segment_raster,
+    ChangeDetectOutput, ChangeDetectRequest, ClassifyOutput, ClassifyRequest, SearchHit,
+    SearchOutput, SearchRequest, SemanticSegmentOutput, SemanticSegmentRequest,
+    change_detect_rasters, classify_raster, search_raster, semantic_segment_raster,
 };

@@ -1,9 +1,9 @@
 //! Model Context Protocol (MCP) stdio server for `geoai-rs`.
 //!
-//! Exposes seven pure-Rust geospatial inference tools (`list_models`, `inspect_raster`,
+//! Exposes eight pure-Rust geospatial inference tools (`list_models`, `inspect_raster`,
 //! `segment_prompts`, `auto_mask_raster`, `change_detect_rasters`, `semantic_segment_raster`,
-//! `classify_raster`) over newline-delimited JSON-RPC 2.0 on stdio, keeping loaded model
-//! weights and recent tile image embeddings cached across calls.
+//! `classify_raster`, `search_raster`) over newline-delimited JSON-RPC 2.0 on stdio, keeping
+//! loaded model weights and recent tile image embeddings cached across calls.
 
 mod tools;
 
@@ -31,11 +31,11 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const SERVER_INSTRUCTIONS: &str = "geoai-rs runs pure-Rust GeoAI inference (Segment Anything, DINOv2 change detection, SegFormer semantic segmentation, and CLIP/SigLIP zero-shot classification) on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs) with zero Python, PyTorch, or GDAL.\n\
+const SERVER_INSTRUCTIONS: &str = "geoai-rs runs pure-Rust GeoAI inference (Segment Anything, DINOv2 change detection, SegFormer semantic segmentation, and CLIP/SigLIP zero-shot classification and visual search) on local GeoTIFFs and remote Cloud Optimized GeoTIFFs (COGs) with zero Python, PyTorch, or GDAL.\n\
 - Start with `list_models` to inspect presets across all model families and local cache status, and `inspect_raster` to inspect a raster's CRS, bounds, bands, and tile grid.\n\
 - Use `segment_prompts` with point/background-point/box prompts (optionally in EPSG:4326 via `prompt_crs`). Tile image embeddings are cached in memory across calls so follow-up prompt refinements on the same tile run quickly.\n\
 - Use `auto_mask_raster` for tiled automatic mask generation over a whole raster or AOI.\n\
-- Use `change_detect_rasters` (DINOv2), `semantic_segment_raster` (SegFormer), and `classify_raster` (CLIP/SigLIP) for change detection, multi-class semantic segmentation, and zero-shot labeling.";
+- Use `change_detect_rasters` (DINOv2), `semantic_segment_raster` (SegFormer), `classify_raster` (CLIP/SigLIP), and `search_raster` (CLIP/SigLIP tiled visual search) for change detection, multi-class semantic segmentation, zero-shot labeling, and natural-language tile search.";
 
 /// Configuration for [`McpServer`].
 #[derive(Debug, Clone)]
@@ -45,6 +45,16 @@ pub struct ServerConfig {
     /// Optional directory restricting where tool `output_path` and `polygons_path` files
     /// may be written. When `None`, any path writable by the process is allowed.
     pub output_dir: Option<PathBuf>,
+    /// Optional allowed root directories for local input files (rasters, prompt vectors,
+    /// model weights, configs, tokenizers). When empty, any local path readable by the
+    /// process is allowed.
+    pub input_dirs: Vec<PathBuf>,
+    /// Whether remote raster URLs (`http://`, `https://`, `s3://`, `gs://`, `az://`)
+    /// are permitted (default `true`; `--no-remote` sets `false`).
+    pub allow_remote: bool,
+    /// When `true` (`--offline`), forbids Hugging Face Hub downloads in [`CandleModelProvider`]
+    /// and requires explicit local model files.
+    pub offline: bool,
 }
 
 impl Default for ServerConfig {
@@ -52,6 +62,9 @@ impl Default for ServerConfig {
         Self {
             tile_cache_capacity: 8,
             output_dir: None,
+            input_dirs: Vec::new(),
+            allow_remote: true,
+            offline: false,
         }
     }
 }
@@ -60,7 +73,7 @@ impl Default for ServerConfig {
 pub struct McpServer<P: ModelProvider> {
     provider: P,
     tile_cache: TileEmbeddingCache<<P::Segmenter as Segmenter>::Embeddings>,
-    output_dir: Option<PathBuf>,
+    policy: tools::AccessPolicy,
 }
 
 impl<P: ModelProvider> McpServer<P> {
@@ -70,7 +83,11 @@ impl<P: ModelProvider> McpServer<P> {
         Self {
             provider,
             tile_cache: TileEmbeddingCache::new(config.tile_cache_capacity),
-            output_dir: config.output_dir,
+            policy: tools::AccessPolicy {
+                output_dir: config.output_dir,
+                input_dirs: config.input_dirs,
+                allow_remote: config.allow_remote,
+            },
         }
     }
 
@@ -247,7 +264,7 @@ impl<P: ModelProvider> McpServer<P> {
                     arguments,
                     &mut self.provider,
                     &mut self.tile_cache,
-                    self.output_dir.as_deref(),
+                    &self.policy,
                 ) {
                     Ok(payload) => {
                         let text = serde_json::to_string_pretty(&payload)
@@ -388,7 +405,7 @@ pub fn serve_io<P: ModelProvider, R: BufRead, W: Write>(
 /// Returns an I/O error if stdin or stdout fails.
 #[cfg(feature = "candle")]
 pub fn serve_stdio(device: &str, config: ServerConfig) -> io::Result<()> {
-    let provider = CandleModelProvider::new(device);
+    let provider = CandleModelProvider::new(device).with_offline(config.offline);
     let mut server = McpServer::new(provider, config);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -655,6 +672,37 @@ mod tests {
             let mut cls = MockCls;
             geoai::classify_raster(&mut cls, req).map_err(|e| format!("{e}"))
         }
+
+        fn run_search(
+            &mut self,
+            req: &geoai::SearchRequest,
+            _model: &str,
+            _weights: Option<&Path>,
+            _tokenizer: Option<&Path>,
+            _device: Option<&str>,
+        ) -> std::result::Result<geoai::SearchOutput, String> {
+            struct MockSearchClf;
+            impl geoai::core::ZeroShotClassifier for MockSearchClf {
+                fn classify_tile(
+                    &mut self,
+                    tile: &ImageTile,
+                    labels: &[&str],
+                ) -> geoai::core::Result<Vec<geoai::core::ClassificationScore>> {
+                    let mean = tile.rgb().iter().map(|&b| f32::from(b)).sum::<f32>()
+                        / tile.rgb().len().max(1) as f32;
+                    Ok(labels
+                        .iter()
+                        .map(|&label| geoai::core::ClassificationScore {
+                            label: label.to_string(),
+                            score: mean / 255.0,
+                            logit: mean / 10.0,
+                        })
+                        .collect())
+                }
+            }
+            let mut clf = MockSearchClf;
+            geoai::search_raster(&mut clf, req).map_err(|e| format!("{e}"))
+        }
     }
 
     fn write_test_geotiff(path: &Path, width: usize, height: usize) {
@@ -812,6 +860,7 @@ mod tests {
                 "change_detect_rasters",
                 "semantic_segment_raster",
                 "classify_raster",
+                "search_raster",
             ]
         );
 
@@ -890,6 +939,7 @@ mod tests {
             ServerConfig {
                 tile_cache_capacity: 4,
                 output_dir: Some(allowed.clone()),
+                ..ServerConfig::default()
             },
         );
 
@@ -970,6 +1020,7 @@ mod tests {
             ServerConfig {
                 tile_cache_capacity: 4,
                 output_dir: Some(dir.path().to_path_buf()),
+                ..ServerConfig::default()
             },
         );
 
@@ -985,6 +1036,7 @@ mod tests {
         assert!(names.contains(&"change_detect_rasters"));
         assert!(names.contains(&"semantic_segment_raster"));
         assert!(names.contains(&"classify_raster"));
+        assert!(names.contains(&"search_raster"));
 
         let cd_out = dir.path().join("change.tif");
         let cd_req = json!({
@@ -1047,6 +1099,144 @@ mod tests {
             cls_resp["result"]["structuredContent"]["scores"][0]["label"],
             "buildings"
         );
+
+        let search_out = dir.path().join("hits.geojson");
+        let search_req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "search_raster",
+                "arguments": {
+                    "raster_path": before.to_str().unwrap(),
+                    "query": "solar panels",
+                    "tile_size": 16,
+                    "overlap": 0,
+                    "top_k": 2,
+                    "output_path": search_out.to_str().unwrap()
+                }
+            }
+        });
+        let search_resp: Value =
+            serde_json::from_str(&server.handle_line(&search_req.to_string()).unwrap()).unwrap();
+        assert_eq!(search_resp["result"]["isError"], false);
+        assert_eq!(search_resp["result"]["structuredContent"]["tile_count"], 4);
+        assert_eq!(
+            search_resp["result"]["structuredContent"]["hits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(search_out.exists());
+    }
+
+    #[test]
+    fn input_dir_no_remote_and_offline_policies_are_enforced() {
+        let dir = tempdir().unwrap();
+        let allowed_in = dir.path().join("inputs");
+        std::fs::create_dir_all(&allowed_in).unwrap();
+        let inside_tif = allowed_in.join("inside.tif");
+        let outside_tif = dir.path().join("outside.tif");
+        write_test_geotiff(&inside_tif, 16, 16);
+        write_test_geotiff(&outside_tif, 16, 16);
+
+        let mut server = McpServer::new(
+            MockProvider::new(),
+            ServerConfig {
+                input_dirs: vec![allowed_in.clone()],
+                allow_remote: false,
+                ..ServerConfig::default()
+            },
+        );
+
+        let ok_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_raster",
+                "arguments": { "raster_path": inside_tif.to_str().unwrap() }
+            }
+        });
+        let ok_resp: Value =
+            serde_json::from_str(&server.handle_line(&ok_req.to_string()).unwrap()).unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+
+        let bad_local = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_raster",
+                "arguments": { "raster_path": outside_tif.to_str().unwrap() }
+            }
+        });
+        let bad_local_resp: Value =
+            serde_json::from_str(&server.handle_line(&bad_local.to_string()).unwrap()).unwrap();
+        assert_eq!(bad_local_resp["result"]["isError"], true);
+
+        let bad_remote = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_raster",
+                "arguments": { "raster_path": "https://example.com/scene.tif" }
+            }
+        });
+        let bad_remote_resp: Value =
+            serde_json::from_str(&server.handle_line(&bad_remote.to_string()).unwrap()).unwrap();
+        assert_eq!(bad_remote_resp["result"]["isError"], true);
+
+        // `file://` URI must be explicitly rejected under --input-dir (even if pointing inside),
+        // and `/vsi*` paths must be blocked under --no-remote / --input-dir.
+        let bad_file_uri = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_raster",
+                "arguments": { "raster_path": format!("file://{}", inside_tif.display()) }
+            }
+        });
+        let bad_file_resp: Value =
+            serde_json::from_str(&server.handle_line(&bad_file_uri.to_string()).unwrap()).unwrap();
+        assert_eq!(bad_file_resp["result"]["isError"], true);
+        assert!(
+            bad_file_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("file:// URI")
+        );
+
+        let bad_vsi = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_raster",
+                "arguments": { "raster_path": "/vsizip//etc/passwd" }
+            }
+        });
+        let bad_vsi_resp: Value =
+            serde_json::from_str(&server.handle_line(&bad_vsi.to_string()).unwrap()).unwrap();
+        assert_eq!(bad_vsi_resp["result"]["isError"], true);
+        assert!(
+            bad_vsi_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("virtual filesystem path")
+        );
+
+        #[cfg(feature = "candle")]
+        {
+            let mut provider = CandleModelProvider::new("cpu").with_offline(true);
+            let err = provider
+                .load_segmenter("mobile-sam", None, Some("cpu"))
+                .unwrap_err();
+            assert!(err.contains("offline"));
+        }
     }
 
     #[test]

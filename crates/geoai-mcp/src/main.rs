@@ -37,9 +37,22 @@ fn main() -> ExitCode {
                 };
                 config.output_dir = Some(PathBuf::from(val));
             }
+            "--input-dir" => {
+                let Some(val) = args.next() else {
+                    eprintln!("geoai-mcp error: --input-dir requires a value");
+                    return ExitCode::FAILURE;
+                };
+                config.input_dirs.push(PathBuf::from(val));
+            }
+            "--no-remote" => {
+                config.allow_remote = false;
+            }
+            "--offline" => {
+                config.offline = true;
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: geoai-mcp [--device auto|cpu|cuda|metal] [--cache-size N] [--output-dir DIR]"
+                    "Usage: geoai-mcp [--device auto|cpu|cuda|metal] [--cache-size N] [--output-dir DIR] [--input-dir DIR]... [--no-remote] [--offline]"
                 );
                 return ExitCode::SUCCESS;
             }

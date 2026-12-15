@@ -14,7 +14,7 @@ use terrio::{
     RasterWriteOptions, VectorWriteOptions,
 };
 
-use crate::pipeline::grid_tile_count;
+use crate::pipeline::{grid_tile_count, resolve_aoi_bounds, resolve_aoi_window};
 use crate::raster::{for_each_prefetched_tile, for_each_prefetched_tile_pair};
 use crate::vectorize::{
     VectorizeOptions, build_layer_and_masks, extract_mask_polygons, geo_polygon_to_terrio,
@@ -38,6 +38,10 @@ pub struct ChangeDetectRequest {
     pub read: RasterReadConfig,
     /// Tile grid configuration (default `518` px with `64` px overlap for DINOv2).
     pub tile_grid: TileGridConfig,
+    /// Optional map-space area of interest `(min_x, min_y, max_x, max_y)` restricting processing.
+    pub aoi: Option<(f64, f64, f64, f64)>,
+    /// Optional CRS of `aoi` (defaults to the raster CRS when `None`).
+    pub aoi_crs: Option<SpatialRef>,
     /// Optional cosine-distance threshold (`0.0..=1.0`) used to vectorize change polygons.
     pub threshold: Option<f32>,
     /// Vectorization options when `threshold` is set.
@@ -55,6 +59,8 @@ impl ChangeDetectRequest {
                 tile_size: 518,
                 overlap: 64,
             },
+            aoi: None,
+            aoi_crs: None,
             threshold: None,
             vectorize: VectorizeOptions {
                 layer_name: "changes".into(),
@@ -196,12 +202,28 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
             after_crs.label()
         )));
     }
-    let total_px = bw
-        .checked_mul(bh)
+    let out_win = resolve_aoi_window(
+        &before,
+        &before_crs,
+        req.aoi,
+        req.aoi_crs.as_ref(),
+        req.read.overview,
+    )?
+    .unwrap_or(PixelWindow {
+        col_off: 0,
+        row_off: 0,
+        width: bw,
+        height: bh,
+    });
+    let out_w = out_win.width;
+    let out_h = out_win.height;
+    let out_gt = b_gt.sub_transform(out_win.col_off, out_win.row_off);
+    let total_px = out_w
+        .checked_mul(out_h)
         .ok_or_else(|| GeoAiError::InvalidInput("raster dimensions overflow".into()))?;
     if total_px > MAX_VISION_RASTER_PIXELS {
         return Err(GeoAiError::InvalidInput(format!(
-            "change map {bw}x{bh} exceeds maximum pixel limit ({MAX_VISION_RASTER_PIXELS}); pass --overview"
+            "change map {out_w}x{out_h} exceeds maximum pixel limit ({MAX_VISION_RASTER_PIXELS}); pass --overview or --aoi"
         )));
     }
 
@@ -212,11 +234,11 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
         ..req.read.clone()
     };
 
-    let grid = TileGrid::new(bw, bh, req.tile_grid)?;
+    let grid = TileGrid::for_window(out_win, req.tile_grid)?;
     let planned_tiles = grid_tile_count(&grid);
     if planned_tiles > MAX_VISION_TILES {
         return Err(GeoAiError::InvalidInput(format!(
-            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap"
+            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size, reduce --overlap, or restrict with --aoi"
         )));
     }
     let mut sum_buf = vec![0.0f32; total_px];
@@ -261,7 +283,8 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
                     }
                     let pc = ((col * gw) / win.width).min(gw - 1);
                     let val = patch_diff[pr * gw + pc];
-                    let dst = (win.row_off + row) * bw + (win.col_off + col);
+                    let dst = (win.row_off - out_win.row_off + row) * out_w
+                        + (win.col_off - out_win.col_off + col);
                     sum_buf[dst] += val;
                     count_buf[dst] += 1;
                 }
@@ -307,9 +330,9 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
             .zip(valid_mask.iter())
             .map(|(&v, &ok)| ok && v >= thresh)
             .collect();
-        let mask = Mask::new(bw, bh, bin, max_change)?;
+        let mask = Mask::new(out_w, out_h, bin, max_change)?;
         let polys =
-            extract_mask_polygons(&mask, &b_gt, &crs, Some(&valid_mask), 0, &req.vectorize)?;
+            extract_mask_polygons(&mask, &out_gt, &crs, Some(&valid_mask), 0, &req.vectorize)?;
         let (built, _) = build_layer_and_masks(polys, &crs, &req.vectorize)?;
         Some(built)
     } else {
@@ -318,10 +341,10 @@ pub fn change_detect_rasters<E: ImageEmbedder>(
     };
 
     Ok(ChangeDetectOutput {
-        width: bw,
-        height: bh,
+        width: out_w,
+        height: out_h,
         change_map,
-        transform: b_gt,
+        transform: out_gt,
         crs,
         tile_count: processed_tiles,
         mean_change,
@@ -341,6 +364,10 @@ pub struct SemanticSegmentRequest {
     pub read: RasterReadConfig,
     /// Tile grid configuration.
     pub tile_grid: TileGridConfig,
+    /// Optional map-space area of interest `(min_x, min_y, max_x, max_y)` restricting processing.
+    pub aoi: Option<(f64, f64, f64, f64)>,
+    /// Optional CRS of `aoi` (defaults to the raster CRS when `None`).
+    pub aoi_crs: Option<SpatialRef>,
     /// Optional class ID treated as background and skipped during vectorization.
     pub background_class: Option<u16>,
     /// Optional human-readable class labels (`id -> name`) overriding model defaults.
@@ -354,6 +381,10 @@ pub struct SemanticSegmentRequest {
 
 impl SemanticSegmentRequest {
     /// Creates a semantic segmentation request with `512` px tiles and `64` px overlap.
+    ///
+    /// Defaults `background_class` to `None` (matching CLI and MCP) so multi-class models such as
+    /// ADE20K do not silently drop class `0`; set `background_class = Some(0)` explicitly when
+    /// class `0` represents background.
     pub fn new(raster_path: impl Into<String>) -> Self {
         Self {
             raster_path: raster_path.into(),
@@ -362,7 +393,9 @@ impl SemanticSegmentRequest {
                 tile_size: 512,
                 overlap: 64,
             },
-            background_class: Some(0),
+            aoi: None,
+            aoi_crs: None,
+            background_class: None,
             class_labels: HashMap::new(),
             polygonize: true,
             vectorize: VectorizeOptions {
@@ -449,13 +482,30 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     req: &SemanticSegmentRequest,
 ) -> Result<SemanticSegmentOutput> {
     let mut raster = GeoRaster::open(&req.raster_path)?;
-    let (w, h, gt) = raster.level_geometry(req.read.overview)?;
+    let crs = raster.crs();
+    let (level_w, level_h, level_gt) = raster.level_geometry(req.read.overview)?;
+    let out_win = resolve_aoi_window(
+        &raster,
+        &crs,
+        req.aoi,
+        req.aoi_crs.as_ref(),
+        req.read.overview,
+    )?
+    .unwrap_or(PixelWindow {
+        col_off: 0,
+        row_off: 0,
+        width: level_w,
+        height: level_h,
+    });
+    let w = out_win.width;
+    let h = out_win.height;
+    let gt = level_gt.sub_transform(out_win.col_off, out_win.row_off);
     let total_px = w
         .checked_mul(h)
         .ok_or_else(|| GeoAiError::InvalidInput("raster dimensions overflow".into()))?;
     if total_px > MAX_VISION_RASTER_PIXELS {
         return Err(GeoAiError::InvalidInput(format!(
-            "semantic raster {w}x{h} exceeds maximum pixel limit ({MAX_VISION_RASTER_PIXELS}); pass --overview"
+            "semantic raster {w}x{h} exceeds maximum pixel limit ({MAX_VISION_RASTER_PIXELS}); pass --overview or --aoi"
         )));
     }
 
@@ -465,11 +515,11 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
         ..req.read.clone()
     };
 
-    let grid = TileGrid::new(w, h, req.tile_grid)?;
+    let grid = TileGrid::for_window(out_win, req.tile_grid)?;
     let planned_tiles = grid_tile_count(&grid);
     if planned_tiles > MAX_VISION_TILES {
         return Err(GeoAiError::InvalidInput(format!(
-            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size or reduce --overlap"
+            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size, reduce --overlap, or restrict with --aoi"
         )));
     }
     let windows = grid.windows();
@@ -525,7 +575,8 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
                                 .into(),
                         ));
                     }
-                    let dst = (win.row_off + row) * w + (win.col_off + col);
+                    let dst = (win.row_off - out_win.row_off + row) * w
+                        + (win.col_off - out_win.col_off + col);
                     if needs_blend {
                         let dx = col as f32 - cx;
                         let dy = row as f32 - cy;
@@ -551,7 +602,6 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
         }
     }
 
-    let crs = raster.crs();
     let mut layer = Layer::new(&req.vectorize.layer_name).with_geom_type(GeometryType::Polygon);
     if !crs.is_unknown() {
         crs.apply_to_layer(&mut layer);
@@ -697,7 +747,7 @@ pub fn semantic_segment_raster<S: SemanticSegmenter>(
     })
 }
 
-/// Request for zero-shot classification of a raster (or centered crop / overview).
+/// Request for zero-shot classification of a raster (or centered crop / overview / AOI).
 #[derive(Debug, Clone)]
 pub struct ClassifyRequest {
     /// Input raster path or URL.
@@ -706,6 +756,10 @@ pub struct ClassifyRequest {
     pub labels: Vec<String>,
     /// Raster read configuration.
     pub read: RasterReadConfig,
+    /// Optional map-space area of interest `(min_x, min_y, max_x, max_y)` restricting classification.
+    pub aoi: Option<(f64, f64, f64, f64)>,
+    /// Optional CRS of `aoi` (defaults to the raster CRS when `None`).
+    pub aoi_crs: Option<SpatialRef>,
     /// Maximum edge length (in pixels) read from the raster; larger rasters read a centered
     /// crop unless `read.overview` selects a coarser overview.
     pub max_size: usize,
@@ -718,6 +772,8 @@ impl ClassifyRequest {
             raster_path: raster_path.into(),
             labels,
             read: RasterReadConfig::default(),
+            aoi: None,
+            aoi_crs: None,
             max_size: 1024,
         }
     }
@@ -750,33 +806,71 @@ pub fn classify_raster<C: ZeroShotClassifier>(
     }
     let mut raster = GeoRaster::open(&req.raster_path)?;
     let info = raster.info();
+    let crs = raster.crs();
 
-    // Auto-select the finest overview <= max_size when the caller did not pin one.
     let mut cfg = req.read.clone();
-    if cfg.overview.is_none()
-        && info.width.max(info.height) > req.max_size
-        && let Some((idx, _)) = info
-            .overviews
-            .iter()
-            .enumerate()
-            .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= req.max_size)
-            .max_by_key(|&(_, &(ow, oh))| ow.max(oh))
-            .or_else(|| {
-                info.overviews
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0)
-                    .min_by_key(|&(_, &(ow, oh))| ow.max(oh))
-            })
-    {
-        cfg.overview = Some(idx);
-    }
+    let base_win = if let Some(aoi_bounds) = req.aoi {
+        // Reproject the AOI into the raster CRS once before inspecting overviews.
+        let raster_bounds = resolve_aoi_bounds(&crs, aoi_bounds, req.aoi_crs.as_ref())?;
+        // When an explicit AOI is given and no overview is pinned, only step down to an
+        // overview if the AOI itself exceeds `max_size` at full resolution.
+        if cfg.overview.is_none() {
+            let full_win = raster.window_for_bounds(raster_bounds, None)?;
+            if full_win.width.max(full_win.height) > req.max_size && !info.overviews.is_empty() {
+                let mut best_fit: Option<(usize, usize)> = None;
+                let mut smallest: Option<(usize, usize)> = None;
+                for (idx, &(ow, oh)) in info.overviews.iter().enumerate() {
+                    if ow == 0 || oh == 0 {
+                        continue;
+                    }
+                    let ov_win = raster.window_for_bounds(raster_bounds, Some(idx))?;
+                    let edge = ov_win.width.max(ov_win.height);
+                    if edge <= req.max_size && best_fit.is_none_or(|(_, prev)| edge > prev) {
+                        best_fit = Some((idx, edge));
+                    }
+                    if smallest.is_none_or(|(_, prev)| edge < prev) {
+                        smallest = Some((idx, edge));
+                    }
+                }
+                if let Some((idx, _)) = best_fit.or(smallest) {
+                    cfg.overview = Some(idx);
+                }
+            }
+        }
+        raster.window_for_bounds(raster_bounds, cfg.overview)?
+    } else {
+        // Auto-select the finest overview <= max_size when the caller did not pin one.
+        if cfg.overview.is_none()
+            && info.width.max(info.height) > req.max_size
+            && let Some((idx, _)) = info
+                .overviews
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= req.max_size)
+                .max_by_key(|&(_, &(ow, oh))| ow.max(oh))
+                .or_else(|| {
+                    info.overviews
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0)
+                        .min_by_key(|&(_, &(ow, oh))| ow.max(oh))
+                })
+        {
+            cfg.overview = Some(idx);
+        }
+        let (w, h, _) = raster.level_geometry(cfg.overview)?;
+        PixelWindow {
+            col_off: 0,
+            row_off: 0,
+            width: w,
+            height: h,
+        }
+    };
 
-    let (w, h, _) = raster.level_geometry(cfg.overview)?;
-    let win_w = w.min(req.max_size);
-    let win_h = h.min(req.max_size);
-    let col_off = (w - win_w) / 2;
-    let row_off = (h - win_h) / 2;
+    let win_w = base_win.width.min(req.max_size);
+    let win_h = base_win.height.min(req.max_size);
+    let col_off = base_win.col_off + (base_win.width - win_w) / 2;
+    let row_off = base_win.row_off + (base_win.height - win_h) / 2;
     let (tile, valid) = raster.read_tile(
         PixelWindow {
             col_off,
@@ -796,6 +890,329 @@ pub fn classify_raster<C: ZeroShotClassifier>(
     let scores = classifier.classify_tile(&tile, &label_refs)?;
     Ok(ClassifyOutput {
         scores,
+        raster_info: info,
+    })
+}
+
+/// Request for tiled zero-shot visual search over a local GeoTIFF or remote COG.
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    /// Input raster path or URL.
+    pub raster_path: String,
+    /// Natural-language visual query scored against each tile (for example `"solar panels"`).
+    pub query: String,
+    /// Raster read configuration.
+    pub read: RasterReadConfig,
+    /// Tile grid configuration (default `512` px with `0` px overlap).
+    pub tile_grid: TileGridConfig,
+    /// Optional map-space area of interest `(min_x, min_y, max_x, max_y)` limiting the search.
+    pub aoi: Option<(f64, f64, f64, f64)>,
+    /// Optional CRS of `aoi` (defaults to the raster CRS when `None`).
+    pub aoi_crs: Option<SpatialRef>,
+    /// Maximum number of top-scoring tile hits to return (default `10`).
+    pub top_k: usize,
+    /// Optional minimum raw model logit/similarity score to retain a hit.
+    pub min_score: Option<f32>,
+    /// Number of tiles scored per [`ZeroShotClassifier::rank_tiles`] batch (default `16`).
+    pub batch_size: usize,
+    /// Optional destination CRS for exported tile footprint polygons.
+    pub dst_crs: Option<SpatialRef>,
+    /// Layer name for exported footprint polygons (default `"search_hits"`).
+    pub layer_name: String,
+}
+
+impl SearchRequest {
+    /// Creates a tiled visual search request with sensible defaults (`512` px tiles, `top_k = 10`).
+    pub fn new(raster_path: impl Into<String>, query: impl Into<String>) -> Self {
+        Self {
+            raster_path: raster_path.into(),
+            query: query.into(),
+            read: RasterReadConfig::default(),
+            tile_grid: TileGridConfig {
+                tile_size: 512,
+                overlap: 0,
+            },
+            aoi: None,
+            aoi_crs: None,
+            top_k: 10,
+            min_score: None,
+            batch_size: 16,
+            dst_crs: None,
+            layer_name: "search_hits".into(),
+        }
+    }
+}
+
+/// A single ranked tile match returned by [`search_raster`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SearchHit {
+    /// 1-based rank (`1` is the strongest match).
+    pub rank: usize,
+    /// Zero-based index of the tile in the planned grid.
+    pub tile_idx: usize,
+    /// Raw model logit / similarity score for `query`.
+    pub score: f32,
+    /// Pixel window `(col_off, row_off, width, height)` at the read overview level.
+    pub window: (usize, usize, usize, usize),
+    /// Tile footprint bounds `(min_x, min_y, max_x, max_y)` in the raster CRS.
+    pub bounds: (f64, f64, f64, f64),
+}
+
+/// Output from [`search_raster`].
+#[derive(Debug)]
+pub struct SearchOutput {
+    /// Natural-language query that was scored.
+    pub query: String,
+    /// Top-K ranked tile hits (highest score first).
+    pub hits: Vec<SearchHit>,
+    /// Number of non-NoData tiles scored.
+    pub tile_count: usize,
+    /// Source CRS of the raster.
+    pub crs: SpatialRef,
+    /// Georeferenced polygon layer of ranked tile footprints (`rank`, `tile_idx`, `score`, `query`).
+    pub layer: Layer,
+    /// Input raster metadata.
+    pub raster_info: RasterInfo,
+}
+
+impl SearchOutput {
+    /// Writes ranked tile footprints to any vector format supported by `terrio`.
+    pub fn write_vector(&self, path: &str) -> Result<()> {
+        terrio::write_vector(
+            std::slice::from_ref(&self.layer),
+            path,
+            &VectorWriteOptions::default(),
+        )?;
+        Ok(())
+    }
+
+    /// Serializes ranked tile footprints to a GeoJSON `FeatureCollection` string.
+    pub fn to_geojson_string(&self) -> Result<String> {
+        let bytes = terrio::memory::write_vector_bytes(
+            std::slice::from_ref(&self.layer),
+            "search_hits.geojson",
+            &VectorWriteOptions::default(),
+        )?;
+        String::from_utf8(bytes)
+            .map_err(|e| GeoAiError::InvalidInput(format!("invalid UTF-8 in GeoJSON output: {e}")))
+    }
+}
+
+/// Scores every non-NoData tile in a raster (or optional AOI) against a natural-language
+/// `query` using batched [`ZeroShotClassifier::rank_tiles`] inference and returns the top-K
+/// matching tiles together with a georeferenced footprint [`Layer`].
+pub fn search_raster<C: ZeroShotClassifier>(
+    classifier: &mut C,
+    req: &SearchRequest,
+) -> Result<SearchOutput> {
+    if req.query.trim().is_empty() {
+        return Err(GeoAiError::InvalidInput(
+            "search_raster requires a non-empty query".into(),
+        ));
+    }
+    if req.top_k == 0 {
+        return Err(GeoAiError::InvalidInput(
+            "search_raster top_k must be non-zero".into(),
+        ));
+    }
+    if req.batch_size == 0 {
+        return Err(GeoAiError::InvalidInput(
+            "search_raster batch_size must be non-zero".into(),
+        ));
+    }
+    if let Some(min_s) = req.min_score
+        && !min_s.is_finite()
+    {
+        return Err(GeoAiError::InvalidInput(format!(
+            "search_raster min_score must be finite, got {min_s}"
+        )));
+    }
+
+    let mut raster = GeoRaster::open(&req.raster_path)?;
+    let info = raster.info();
+    let crs = raster.crs();
+    if let Some(ref target_crs) = req.dst_crs
+        && !target_crs.is_unknown()
+        && crs.is_unknown()
+    {
+        return Err(GeoAiError::InvalidInput(
+            "cannot reproject output to dst_crs because the source raster CRS is unknown".into(),
+        ));
+    }
+    let (level_w, level_h, _level_gt) = raster.level_geometry(req.read.overview)?;
+    let out_win = resolve_aoi_window(
+        &raster,
+        &crs,
+        req.aoi,
+        req.aoi_crs.as_ref(),
+        req.read.overview,
+    )?
+    .unwrap_or(PixelWindow {
+        col_off: 0,
+        row_off: 0,
+        width: level_w,
+        height: level_h,
+    });
+
+    let grid = TileGrid::for_window(out_win, req.tile_grid)?;
+    let planned_tiles = grid_tile_count(&grid);
+    if planned_tiles > MAX_VISION_TILES {
+        return Err(GeoAiError::InvalidInput(format!(
+            "tile grid has {planned_tiles} tiles (limit {MAX_VISION_TILES}); increase --tile-size, reduce --overlap, or restrict with --aoi"
+        )));
+    }
+    let windows = grid.windows();
+
+    let mut read_cfg = req.read.clone();
+    if planned_tiles > 1 {
+        read_cfg.stretch = Some(raster.resolve_global_stretch(&req.read)?);
+    }
+
+    struct ScoredTile {
+        tile_idx: usize,
+        score: f32,
+        win: PixelWindow,
+        transform: GeoTransform,
+    }
+
+    let mut batch_tiles = Vec::with_capacity(req.batch_size.min(windows.len()));
+    let mut batch_meta: Vec<(usize, PixelWindow, GeoTransform)> =
+        Vec::with_capacity(req.batch_size.min(windows.len()));
+    let mut scored: Vec<ScoredTile> = Vec::new();
+    let mut processed_tiles = 0usize;
+
+    let flush_batch = |classifier: &mut C,
+                       batch_tiles: &mut Vec<geoai_core::ImageTile>,
+                       batch_meta: &mut Vec<(usize, PixelWindow, GeoTransform)>,
+                       scored: &mut Vec<ScoredTile>|
+     -> Result<()> {
+        if batch_tiles.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&geoai_core::ImageTile> = batch_tiles.iter().collect();
+        let ranked = classifier.rank_tiles(&refs, &req.query)?;
+        for (local_idx, score) in ranked {
+            if !score.is_finite() {
+                continue;
+            }
+            if let Some(min_s) = req.min_score
+                && score < min_s
+            {
+                continue;
+            }
+            if let Some(&(tile_idx, win, transform)) = batch_meta.get(local_idx) {
+                scored.push(ScoredTile {
+                    tile_idx,
+                    score,
+                    win,
+                    transform,
+                });
+            }
+        }
+        batch_tiles.clear();
+        batch_meta.clear();
+        Ok(())
+    };
+
+    for_each_prefetched_tile(
+        &mut raster,
+        &windows,
+        &read_cfg,
+        |tile_idx, win, tile, valid| {
+            if !valid.iter().any(|&v| v) {
+                return Ok(());
+            }
+            processed_tiles += 1;
+            let tf = *tile.transform();
+            batch_tiles.push(tile);
+            batch_meta.push((tile_idx, win, tf));
+            if batch_tiles.len() >= req.batch_size {
+                flush_batch(classifier, &mut batch_tiles, &mut batch_meta, &mut scored)?;
+            }
+            Ok(())
+        },
+    )?;
+    flush_batch(classifier, &mut batch_tiles, &mut batch_meta, &mut scored)?;
+
+    scored.sort_by(|a, b| {
+        match (a.score.is_nan(), b.score.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.score.total_cmp(&a.score),
+        }
+        .then_with(|| a.tile_idx.cmp(&b.tile_idx))
+    });
+    scored.truncate(req.top_k);
+
+    let mut layer = Layer::new(&req.layer_name).with_geom_type(GeometryType::Polygon);
+    if !crs.is_unknown() {
+        crs.apply_to_layer(&mut layer);
+    }
+    layer.add_field(FieldDef::new("rank", FieldType::Integer).not_null());
+    layer.add_field(FieldDef::new("tile_idx", FieldType::Integer).not_null());
+    layer.add_field(FieldDef::new("score", FieldType::Float).not_null());
+    layer.add_field(FieldDef::new("query", FieldType::Text).not_null());
+
+    let mut hits = Vec::with_capacity(scored.len());
+    for (i, item) in scored.into_iter().enumerate() {
+        let rank = i + 1;
+        let bounds = item.transform.bounds(item.win.width, item.win.height);
+        let w = item.win.width as f64;
+        let h = item.win.height as f64;
+        let p00 = item.transform.pixel_to_map(0.0, 0.0);
+        let p10 = item.transform.pixel_to_map(w, 0.0);
+        let p11 = item.transform.pixel_to_map(w, h);
+        let p01 = item.transform.pixel_to_map(0.0, h);
+        let poly = geo::Polygon::new(
+            geo::LineString::from(vec![p00, p10, p11, p01, p00]),
+            Vec::new(),
+        );
+        let mut feat = Feature::new();
+        feat.fid = rank as u64;
+        feat.geometry = Some(geo_polygon_to_terrio(&poly));
+        feat.attributes = vec![
+            FieldValue::Integer(rank as i64),
+            FieldValue::Integer(item.tile_idx as i64),
+            FieldValue::Float(f64::from(item.score)),
+            FieldValue::Text(req.query.clone()),
+        ];
+        layer.push(feat);
+
+        hits.push(SearchHit {
+            rank,
+            tile_idx: item.tile_idx,
+            score: item.score,
+            window: (
+                item.win.col_off,
+                item.win.row_off,
+                item.win.width,
+                item.win.height,
+            ),
+            bounds,
+        });
+    }
+
+    if let Some(ref target_crs) = req.dst_crs
+        && !target_crs.is_unknown()
+    {
+        if crs.is_unknown() {
+            return Err(GeoAiError::InvalidInput(
+                "cannot reproject output to dst_crs because the source raster CRS is unknown"
+                    .into(),
+            ));
+        }
+        if !target_crs.same_as(&crs) {
+            layer = terrio::vector::reproject_layer(&layer, target_crs)?;
+        }
+    }
+
+    Ok(SearchOutput {
+        query: req.query.clone(),
+        hits,
+        tile_count: processed_tiles,
+        crs,
+        layer,
         raster_info: info,
     })
 }
@@ -960,10 +1377,17 @@ mod tests {
         assert!(cd_tif.exists());
 
         let mut sreq = SemanticSegmentRequest::new(after.to_str().unwrap());
+        assert_eq!(sreq.background_class, None);
         sreq.tile_grid = TileGridConfig {
             tile_size: 16,
             overlap: 0,
         };
+        let sem_all = semantic_segment_raster(&mut MockSemantic, &sreq).unwrap();
+        assert_eq!(sem_all.class_histogram.get(&1), Some(&64));
+        // Default background_class is None, so both class 0 and class 1 polygons are emitted.
+        assert_eq!(sem_all.layer.features.len(), 2);
+
+        sreq.background_class = Some(0);
         let sem = semantic_segment_raster(&mut MockSemantic, &sreq).unwrap();
         assert_eq!(sem.class_histogram.get(&1), Some(&64));
         assert_eq!(sem.layer.features.len(), 1);
@@ -978,6 +1402,87 @@ mod tests {
         let cls = classify_raster(&mut MockClassifier, &creq).unwrap();
         assert_eq!(cls.scores.len(), 2);
         assert_eq!(cls.scores[0].label, "forest");
+    }
+
+    #[test]
+    fn windowed_aoi_and_tiled_visual_search_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("before.tif");
+        let after = dir.path().join("after.tif");
+
+        // 16x16 raster in EPSG:3857: x in [500_000, 500_016], y in [4_200_000, 4_200_016].
+        // Top-left 8x8 is dark (r=10), bottom-right 8x8 (cols 8..16, rows 8..16 =>
+        // x in [500_008, 500_016], y in [4_200_000, 4_200_008]) is bright (r=245).
+        write_rgb_tif(&before, 16, 16, |_, _| [10, 10, 10]);
+        write_rgb_tif(&after, 16, 16, |c, r| {
+            if c >= 8 && r >= 8 {
+                [245, 245, 245]
+            } else {
+                [10, 10, 10]
+            }
+        });
+
+        let br_aoi = (500_008.0, 4_200_000.0, 500_016.0, 4_200_008.0);
+
+        // 1. Change detection restricted to the 8x8 changed quadrant.
+        let mut cd_req =
+            ChangeDetectRequest::new(before.to_str().unwrap(), after.to_str().unwrap());
+        cd_req.aoi = Some(br_aoi);
+        cd_req.tile_grid = TileGridConfig {
+            tile_size: 8,
+            overlap: 0,
+        };
+        let cd = change_detect_rasters(&mut MockEmbedder, &cd_req).unwrap();
+        assert_eq!((cd.width, cd.height), (8, 8));
+        assert_eq!(cd.tile_count, 1);
+        assert!(cd.mean_change > 0.7);
+
+        // 2. Semantic segmentation restricted to the 8x8 changed quadrant.
+        let mut sem_req = SemanticSegmentRequest::new(after.to_str().unwrap());
+        sem_req.aoi = Some(br_aoi);
+        sem_req.tile_grid = TileGridConfig {
+            tile_size: 8,
+            overlap: 0,
+        };
+        let sem = semantic_segment_raster(&mut MockSemantic, &sem_req).unwrap();
+        assert_eq!((sem.width, sem.height), (8, 8));
+        assert_eq!(sem.class_histogram.get(&1), Some(&64));
+        assert_eq!(sem.class_histogram.get(&0), None);
+
+        // 3. Classify restricted to the bright quadrant -> "urban" (first label) wins.
+        let mut cls_req = ClassifyRequest::new(
+            after.to_str().unwrap(),
+            vec!["urban".into(), "forest".into()],
+        );
+        cls_req.aoi = Some(br_aoi);
+        let cls = classify_raster(&mut MockClassifier, &cls_req).unwrap();
+        assert_eq!(cls.scores[0].label, "urban");
+
+        // 4. Tiled visual search across all four 8x8 quadrants finds the bright tile as rank 1.
+        let mut search_req = SearchRequest::new(after.to_str().unwrap(), "solar panels");
+        search_req.tile_grid = TileGridConfig {
+            tile_size: 8,
+            overlap: 0,
+        };
+        search_req.top_k = 2;
+        search_req.batch_size = 2;
+        search_req.dst_crs = Some(SpatialRef::from_epsg(4326).unwrap());
+        let found = search_raster(&mut MockClassifier, &search_req).unwrap();
+        assert_eq!(found.tile_count, 4);
+        assert_eq!(found.hits.len(), 2);
+        assert_eq!(found.hits[0].rank, 1);
+        assert_eq!(found.hits[0].window, (8, 8, 8, 8));
+        assert!(found.hits[0].score > found.hits[1].score);
+        assert_eq!(found.layer.features.len(), 2);
+        assert_eq!(found.layer.crs_epsg(), Some(4326));
+        let geojson = found.to_geojson_string().unwrap();
+        assert!(geojson.contains("\"solar panels\""));
+
+        // 5. min_score filters out dark tiles.
+        search_req.min_score = Some(5.0);
+        let filtered = search_raster(&mut MockClassifier, &search_req).unwrap();
+        assert_eq!(filtered.hits.len(), 1);
+        assert_eq!(filtered.hits[0].window, (8, 8, 8, 8));
     }
 
     #[test]
