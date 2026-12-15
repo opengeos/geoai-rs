@@ -1,6 +1,6 @@
 # Command Line
 
-The `geoai` binary exposes nine subcommands: `info`, `models`, `segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `detect` (with `--features ort`), and `mcp`.
+The `geoai` binary exposes ten subcommands: `info`, `models`, `segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `search`, `detect` (with `--features ort`), and `mcp`.
 
 ## `geoai info`
 
@@ -99,7 +99,7 @@ geoai change-detect before.tif after.tif \
   --polygons changes.geojson
 ```
 
-Supported presets: `dinov2-small` (auto-downloads from `lmz/candle-dino-v2`), `dinov2-base`, and `dinov2-large` (via local `--weights`).
+Supported presets: `dinov2-small` (auto-downloads from `lmz/candle-dino-v2`), `dinov2-base`, and `dinov2-large` (via local `--weights`). Pass `--aoi X0,Y0,X1,Y1` (and optional `--aoi-crs`) to restrict change detection to a sub-region.
 
 ## `geoai semantic-segment`
 
@@ -120,7 +120,7 @@ geoai semantic-segment scene.tif \
   -o classes.gpkg
 ```
 
-For local weights without Hugging Face Hub, pass `--weights <model.safetensors>` along with `--config <config.json>` (or `--model segformer-b0..b5 --num-classes <N>`). When `geoai-cli` is built with `--features ort`, pass `--onnx <model.onnx>` to run a `geoai` ONNX semantic segmentation model (reading `<model>.onnx.json` sidecar metadata when present).
+For local weights without Hugging Face Hub, pass `--weights <model.safetensors>` along with `--config <config.json>` (or `--model segformer-b0..b5 --num-classes <N>`). Pass `--aoi X0,Y0,X1,Y1` (and optional `--aoi-crs`) to process a sub-region. When `geoai-cli` is built with `--features ort`, pass `--onnx <model.onnx>` to run a `geoai` ONNX semantic segmentation model (reading `<model>.onnx.json` sidecar metadata when present).
 
 ## `geoai classify`
 
@@ -135,7 +135,23 @@ geoai classify scene.tif \
   --json
 ```
 
-Use `--max-size` (default `1024`) to bound the maximum raster edge read before classification, or `--weights` and `--tokenizer` for offline execution.
+Use `--max-size` (default `1024`) to bound the maximum raster edge read before classification, `--aoi X0,Y0,X1,Y1` (and optional `--aoi-crs`) to classify a sub-region, or `--weights` and `--tokenizer` for offline execution.
+
+## `geoai search`
+
+Runs tiled zero-shot visual search across a local GeoTIFF or remote COG for a natural-language query using batched CLIP or SigLIP inference, ranking the top-K matching tiles and optionally writing georeferenced tile footprints:
+
+```bash
+geoai search scene.tif \
+  --query "solar panels" \
+  --model clip-vit-b-32 \
+  --tile-size 512 \
+  --top-k 10 \
+  --dst-crs EPSG:4326 \
+  -o solar_hits.geojson
+```
+
+Key flags: `--aoi X0,Y0,X1,Y1`, `--aoi-crs`, `--overlap` (default `0`), `--min-score`, `--batch-size` (default `16`), `--layer` (default `search_hits`), and `--json`.
 
 ## `geoai detect` (ONNX Runtime)
 
@@ -155,7 +171,7 @@ geoai detect scene.tif \
 Starts the Model Context Protocol (MCP) stdio server with an in-memory LRU tile embedding cache for AI coding assistants and agents:
 
 ```bash
-geoai mcp --device auto --cache-size 8 --output-dir ./outputs
+geoai mcp --device auto --cache-size 8 --output-dir ./outputs --input-dir ./data --no-remote --offline
 ```
 
 See [MCP Server](mcp.md) for client configuration and tool schemas.

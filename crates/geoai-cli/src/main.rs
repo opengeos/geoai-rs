@@ -10,9 +10,9 @@ use geoai::candle::{
 use geoai::core::{AutoMaskConfig, BandStretch, Prompt, SegmentOptions, TileGrid, TileGridConfig};
 use geoai::{
     AutoMaskRequest, ChangeDetectRequest, ClassifyRequest, GeoRaster, RasterReadConfig,
-    SegmentRequest, SemanticSegmentRequest, SpatialRef, VectorizeOptions, auto_mask_raster,
-    change_detect_rasters, classify_raster, load_prompts_from_vector, segment_raster,
-    semantic_segment_raster,
+    SearchRequest, SegmentRequest, SemanticSegmentRequest, SpatialRef, VectorizeOptions,
+    auto_mask_raster, change_detect_rasters, classify_raster, load_prompts_from_vector,
+    search_raster, segment_raster, semantic_segment_raster,
 };
 use serde::Serialize;
 
@@ -39,6 +39,8 @@ enum Command {
     SemanticSegment(SemanticSegmentArgs),
     /// Classify a raster against candidate text labels (CLIP or SigLIP).
     Classify(ClassifyArgs),
+    /// Search a tiled raster or AOI for a natural-language visual query (CLIP or SigLIP).
+    Search(SearchArgs),
     /// Run object detection with an ONNX model (+ optional .onnx.json sidecar; requires --features ort).
     Detect(DetectArgs),
     /// Inspect a local or remote raster's CRS, bounds, bands, and tile plan.
@@ -243,6 +245,12 @@ struct ChangeDetectArgs {
     /// Tile overlap in pixels.
     #[arg(long, default_value_t = 64)]
     overlap: usize,
+    /// Optional area of interest `MIN_X,MIN_Y,MAX_X,MAX_Y`.
+    #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true)]
+    aoi: Option<String>,
+    /// CRS of `--aoi` (defaults to the raster CRS).
+    #[arg(long)]
+    aoi_crs: Option<String>,
     /// Print machine-readable JSON summary.
     #[arg(long)]
     json: bool,
@@ -284,6 +292,12 @@ struct SemanticSegmentArgs {
     /// Optional background class ID to exclude from vectorization (omit to keep all).
     #[arg(long)]
     background_class: Option<u16>,
+    /// Optional area of interest `MIN_X,MIN_Y,MAX_X,MAX_Y`.
+    #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true)]
+    aoi: Option<String>,
+    /// CRS of `--aoi` (defaults to the raster CRS).
+    #[arg(long)]
+    aoi_crs: Option<String>,
     #[command(flatten)]
     raster: RasterFlags,
     #[command(flatten)]
@@ -312,6 +326,68 @@ struct ClassifyArgs {
     /// Maximum pixel edge read from the raster.
     #[arg(long, default_value_t = 1024)]
     max_size: usize,
+    /// Optional area of interest `MIN_X,MIN_Y,MAX_X,MAX_Y`.
+    #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true)]
+    aoi: Option<String>,
+    /// CRS of `--aoi` (defaults to the raster CRS).
+    #[arg(long)]
+    aoi_crs: Option<String>,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    raster: RasterFlags,
+}
+
+#[derive(Debug, Args)]
+struct SearchArgs {
+    /// Input raster path or URL.
+    input: String,
+    /// Natural-language visual query (e.g. "solar panels", "swimming pool").
+    #[arg(long)]
+    query: String,
+    /// Zero-shot vision-language model (clip-vit-b-32, siglip-base-224).
+    #[arg(long, default_value = "clip-vit-b-32")]
+    model: String,
+    /// Optional local .safetensors weights file.
+    #[arg(long)]
+    weights: Option<PathBuf>,
+    /// Optional local tokenizer.json path (required when --weights is set).
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
+    /// Compute device (auto, cpu, cuda, metal).
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Tile edge length in pixels.
+    #[arg(long, default_value_t = 512)]
+    tile_size: usize,
+    /// Tile overlap in pixels.
+    #[arg(long, default_value_t = 0)]
+    overlap: usize,
+    /// Maximum number of top-scoring tiles to return.
+    #[arg(long, default_value_t = 10)]
+    top_k: usize,
+    /// Optional minimum model logit/similarity score to keep a hit.
+    #[arg(long)]
+    min_score: Option<f32>,
+    /// Number of tiles scored per model batch.
+    #[arg(long, default_value_t = 16)]
+    batch_size: usize,
+    /// Optional area of interest `MIN_X,MIN_Y,MAX_X,MAX_Y`.
+    #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true)]
+    aoi: Option<String>,
+    /// CRS of `--aoi` (defaults to the raster CRS).
+    #[arg(long)]
+    aoi_crs: Option<String>,
+    /// Optional output vector file (.geojson, .gpkg, .fgb, .parquet, .shp) for tile footprints.
+    #[arg(short, long)]
+    output: Option<String>,
+    /// Output vector layer name.
+    #[arg(long, default_value = "search_hits")]
+    layer: String,
+    /// Optional destination CRS for vector output (for example EPSG:4326).
+    #[arg(long)]
+    dst_crs: Option<String>,
     /// Print machine-readable JSON output.
     #[arg(long)]
     json: bool,
@@ -404,6 +480,15 @@ struct McpArgs {
     /// Optional directory confining where MCP tool calls may write output files.
     #[arg(long)]
     output_dir: Option<PathBuf>,
+    /// Optional allowed input root directory for local rasters, prompts, and weights (repeatable).
+    #[arg(long = "input-dir")]
+    input_dirs: Vec<PathBuf>,
+    /// Reject remote raster URIs (http://, https://, s3://, gs://, az://).
+    #[arg(long)]
+    no_remote: bool,
+    /// Forbid Hugging Face Hub model downloads (require explicit local model files).
+    #[arg(long)]
+    offline: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -437,6 +522,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::ChangeDetect(args) => cmd_change_detect(args),
         Command::SemanticSegment(args) => cmd_semantic_segment(args),
         Command::Classify(args) => cmd_classify(args),
+        Command::Search(args) => cmd_search(args),
         Command::Detect(args) => cmd_detect(args),
         Command::Mcp(args) => cmd_mcp(args),
     }
@@ -571,6 +657,9 @@ fn cmd_mcp(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
     let config = geoai_mcp::ServerConfig {
         tile_cache_capacity: args.cache_size,
         output_dir: args.output_dir,
+        input_dirs: args.input_dirs,
+        allow_remote: !args.no_remote,
+        offline: args.offline,
     };
     geoai_mcp::serve_stdio(&args.device, config)?;
     Ok(())
@@ -832,6 +921,8 @@ fn cmd_change_detect(args: ChangeDetectArgs) -> Result<(), Box<dyn std::error::E
     };
 
     let mut req = ChangeDetectRequest::new(&args.before, &args.after);
+    req.aoi = args.aoi.as_deref().map(parse_quad).transpose()?;
+    req.aoi_crs = args.aoi_crs.as_deref().map(SpatialRef::parse).transpose()?;
     req.read = RasterReadConfig {
         bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
         stretch: args.raster.stretch.to_core(),
@@ -893,6 +984,8 @@ fn cmd_semantic_segment(args: SemanticSegmentArgs) -> Result<(), Box<dyn std::er
     let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
 
     let mut req = SemanticSegmentRequest::new(&args.input);
+    req.aoi = args.aoi.as_deref().map(parse_quad).transpose()?;
+    req.aoi_crs = args.aoi_crs.as_deref().map(SpatialRef::parse).transpose()?;
     req.polygonize = !is_raster_out;
     req.read = RasterReadConfig {
         bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
@@ -1051,6 +1144,8 @@ fn cmd_classify(args: ClassifyArgs) -> Result<(), Box<dyn std::error::Error>> {
     let model: ZeroShotModel = args.model.parse()?;
     let device: DevicePreference = args.device.parse()?;
     let mut req = ClassifyRequest::new(&args.input, args.labels);
+    req.aoi = args.aoi.as_deref().map(parse_quad).transpose()?;
+    req.aoi_crs = args.aoi_crs.as_deref().map(SpatialRef::parse).transpose()?;
     req.read = RasterReadConfig {
         bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
         stretch: args.raster.stretch.to_core(),
@@ -1114,6 +1209,101 @@ fn cmd_classify(args: ClassifyArgs) -> Result<(), Box<dyn std::error::Error>> {
         println!("Zero-shot classification ({}, {dev_str}):", model.slug());
         for s in &out.scores {
             println!("  {:>6.2}%  {}", s.score * 100.0, s.label);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_search(args: SearchArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let model: ZeroShotModel = args.model.parse()?;
+    let device: DevicePreference = args.device.parse()?;
+    let mut req = SearchRequest::new(&args.input, &args.query);
+    req.aoi = args.aoi.as_deref().map(parse_quad).transpose()?;
+    req.aoi_crs = args.aoi_crs.as_deref().map(SpatialRef::parse).transpose()?;
+    req.read = RasterReadConfig {
+        bands: args.raster.bands.as_deref().map(parse_bands).transpose()?,
+        stretch: args.raster.stretch.to_core(),
+        overview: args.raster.overview,
+    };
+    req.tile_grid = TileGridConfig {
+        tile_size: args.tile_size,
+        overlap: args.overlap,
+    };
+    req.top_k = args.top_k;
+    req.min_score = args.min_score;
+    req.batch_size = args.batch_size;
+    req.layer_name = args.layer;
+    req.dst_crs = args.dst_crs.as_deref().map(SpatialRef::parse).transpose()?;
+
+    let (out, dev_str) = match model {
+        ZeroShotModel::ClipVitBasePatch32 => {
+            let mut clip = match (&args.weights, &args.tokenizer) {
+                (Some(w), Some(t)) => CandleClip::from_files(w, t, device)?,
+                (None, None) => CandleClip::from_hub(device)?,
+                _ => {
+                    return Err(
+                        "provide both --weights and --tokenizer together, or neither to use Hub"
+                            .into(),
+                    );
+                }
+            };
+            let d = format!("{:?}", clip.device());
+            (search_raster(&mut clip, &req)?, d)
+        }
+        ZeroShotModel::SigLipBasePatch16_224 => {
+            let mut siglip = match (&args.weights, &args.tokenizer) {
+                (Some(w), Some(t)) => CandleSigLip::from_files(w, t, device)?,
+                (None, None) => CandleSigLip::from_hub(device)?,
+                _ => {
+                    return Err(
+                        "provide both --weights and --tokenizer together, or neither to use Hub"
+                            .into(),
+                    );
+                }
+            };
+            let d = format!("{:?}", siglip.device());
+            (search_raster(&mut siglip, &req)?, d)
+        }
+    };
+
+    if let Some(ref out_path) = args.output {
+        out.write_vector(out_path)?;
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "input": args.input,
+                "query": out.query,
+                "model": model.slug(),
+                "device": dev_str,
+                "tiles_processed": out.tile_count,
+                "output": args.output,
+                "hits": out.hits,
+            }))?
+        );
+    } else {
+        println!(
+            "Visual search for {:?} ({}, {dev_str}, {} tile(s) scored):",
+            out.query,
+            model.slug(),
+            out.tile_count
+        );
+        for hit in &out.hits {
+            println!(
+                "  #{:<2}  score={:>7.3}  tile={}  bounds=[{:.4}, {:.4}, {:.4}, {:.4}]",
+                hit.rank,
+                hit.score,
+                hit.tile_idx,
+                hit.bounds.0,
+                hit.bounds.1,
+                hit.bounds.2,
+                hit.bounds.3
+            );
+        }
+        if let Some(ref out_path) = args.output {
+            println!("Wrote {} footprint(s) to {out_path}", out.hits.len());
         }
     }
     Ok(())
@@ -1476,8 +1666,41 @@ mod tests {
             "buildings",
             "--label",
             "forest",
+            "--aoi",
+            "-122.3,37.8,-122.2,37.9",
+            "--aoi-crs",
+            "EPSG:4326",
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Classify(_)));
+
+        let cli = Cli::try_parse_from([
+            "geoai",
+            "search",
+            "scene.tif",
+            "--query",
+            "solar panels",
+            "--top-k",
+            "5",
+            "--aoi",
+            "-122.3,37.8,-122.2,37.9",
+            "--aoi-crs",
+            "EPSG:4326",
+            "-o",
+            "hits.geojson",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Search(_)));
+
+        let cli = Cli::try_parse_from([
+            "geoai",
+            "mcp",
+            "--input-dir",
+            "/data",
+            "--no-remote",
+            "--offline",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Mcp(_)));
     }
 }

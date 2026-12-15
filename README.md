@@ -127,7 +127,7 @@ segment_raster(&mut sam, &req)?.write_vector("building.gpkg")?;
 | **Segment Anything** | `geoai-candle` (pure Rust) | `mobile-sam` (~40 MB default), `sam-vit-b`, `sam-vit-l`, `sam-vit-h` | `geoai segment`, `geoai auto-mask`, MCP, Python, WASM |
 | **DINOv2** | `geoai-candle` (pure Rust) | `dinov2-small` (Hub), `dinov2-base`, `dinov2-large` | `geoai change-detect`, `change_detect_rasters` |
 | **SegFormer** | `geoai-candle` (pure Rust) | Hugging Face `--repo` (e.g. `nvidia/segformer-b0-finetuned-ade-512-512`), `segformer-b0..b5` | `geoai semantic-segment`, `semantic_segment_raster` |
-| **CLIP & SigLIP** | `geoai-candle` (pure Rust) | `clip-vit-b-32`, `siglip-base-224` | `geoai classify`, `classify_raster` |
+| **CLIP & SigLIP** | `geoai-candle` (pure Rust) | `clip-vit-b-32`, `siglip-base-224` | `geoai classify`, `geoai search`, `classify_raster`, `search_raster` |
 | **ONNX Models (SAM 2/2.1/3, DETR, Python `geoai` `.onnx.json`)** | `geoai-ort` (opt-in `--features ort`) | Local `.onnx` (+ automatic `<model>.onnx.json` sidecar) | `OrtSam`, `OrtSemanticSegmenter`, `OrtDetector`, `detect_and_segment` |
 
 ## Workspace Layout
@@ -140,7 +140,7 @@ segment_raster(&mut sam, &req)?.write_vector("building.gpkg")?;
 - `crates/geoai-wasm` + `js/`: WebAssembly (`wasm32-unknown-unknown`) bindings and `geoai-wasm` Web Worker package.
 - `plugins/geolibre/` and `plugins/rustgis/`: GeoLibre MapLibre control and RustGIS ABI v1 WASM plugin.
 - `python/`: PyO3 + maturin Python bindings (`geoai-rs` on PyPI, `import geoai_rs`).
-- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `detect` with `--features ort`, `info`, `models`, `mcp`).
+- `crates/geoai-cli`: `geoai` CLI (`segment`, `auto-mask`, `change-detect`, `semantic-segment`, `classify`, `search`, `detect` with `--features ort`, `info`, `models`, `mcp`).
 
 ## Development
 

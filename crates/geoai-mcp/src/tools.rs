@@ -7,9 +7,9 @@ use geoai::core::{
 };
 use geoai::{
     AutoMaskRequest, ChangeDetectOutput, ChangeDetectRequest, ClassifyOutput, ClassifyRequest,
-    GeoRaster, RasterReadConfig, SegmentRequest, SemanticSegmentOutput, SemanticSegmentRequest,
-    SpatialRef, TileEmbeddingCache, VectorizeOptions, auto_mask_raster, load_prompts_from_vector,
-    segment_raster_cached,
+    GeoRaster, RasterReadConfig, SearchOutput, SearchRequest, SegmentRequest,
+    SemanticSegmentOutput, SemanticSegmentRequest, SpatialRef, TileEmbeddingCache,
+    VectorizeOptions, auto_mask_raster, load_prompts_from_vector, segment_raster_cached,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,6 +100,26 @@ pub trait ModelProvider {
     ) -> std::result::Result<ClassifyOutput, String> {
         Err("classify_raster is not supported by this model provider".into())
     }
+
+    /// Runs tiled zero-shot visual search (CLIP or SigLIP) over a raster or AOI.
+    fn run_search(
+        &mut self,
+        _req: &SearchRequest,
+        _model: &str,
+        _weights: Option<&Path>,
+        _tokenizer: Option<&Path>,
+        _device: Option<&str>,
+    ) -> std::result::Result<SearchOutput, String> {
+        Err("search_raster is not supported by this model provider".into())
+    }
+}
+
+/// Access policy enforced across MCP tool invocations.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccessPolicy {
+    pub output_dir: Option<PathBuf>,
+    pub input_dirs: Vec<PathBuf>,
+    pub allow_remote: bool,
 }
 
 #[cfg(feature = "candle")]
@@ -116,6 +136,7 @@ enum CachedClassifier {
 pub struct CandleModelProvider {
     default_device: String,
     max_loaded_models: usize,
+    offline: bool,
     loaded: HashMap<String, geoai_candle::CandleSam>,
     load_order: Vec<String>,
     cached_dinov2: Option<(String, geoai_candle::CandleDinoV2)>,
@@ -132,6 +153,7 @@ impl CandleModelProvider {
         Self {
             default_device: default_device.into(),
             max_loaded_models: 2,
+            offline: false,
             loaded: HashMap::new(),
             load_order: Vec::new(),
             cached_dinov2: None,
@@ -146,6 +168,78 @@ impl CandleModelProvider {
     pub fn with_max_loaded_models(mut self, max_loaded_models: usize) -> Self {
         self.max_loaded_models = max_loaded_models.max(1);
         self
+    }
+
+    /// When `true`, forbids Hugging Face Hub downloads and requires local model files.
+    #[must_use]
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    fn ensure_classifier(
+        &mut self,
+        model: &str,
+        weights: Option<&Path>,
+        tokenizer: Option<&Path>,
+        device: Option<&str>,
+    ) -> std::result::Result<&mut CachedClassifier, String> {
+        if self.offline && (weights.is_none() || tokenizer.is_none()) {
+            return Err(
+                "offline mode is enabled (--offline); provide local `weights` and `tokenizer` instead of downloading from Hugging Face Hub"
+                    .into(),
+            );
+        }
+        let parsed: geoai_candle::ZeroShotModel = model.parse().map_err(|e| format!("{e}"))?;
+        let dev_str = device.unwrap_or(&self.default_device);
+        let dev_pref: geoai_candle::DevicePreference =
+            dev_str.parse().map_err(|e| format!("{e}"))?;
+        let key = format!(
+            "{}|{}|{}|{}",
+            parsed.slug(),
+            file_fingerprint(weights),
+            file_fingerprint(tokenizer),
+            self.canonical_device_key(dev_pref)
+        );
+        if self.cached_classifier.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
+            let clf = match parsed {
+                geoai_candle::ZeroShotModel::ClipVitBasePatch32 => {
+                    let clip = match (weights, tokenizer) {
+                        (Some(w), Some(t)) => geoai_candle::CandleClip::from_files(w, t, dev_pref),
+                        (None, None) => geoai_candle::CandleClip::from_hub(dev_pref),
+                        _ => {
+                            return Err(
+                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
+                                    .into(),
+                            );
+                        }
+                    }
+                    .map_err(|e| format!("failed to load CLIP model: {e}"))?;
+                    CachedClassifier::Clip(clip)
+                }
+                geoai_candle::ZeroShotModel::SigLipBasePatch16_224 => {
+                    let siglip = match (weights, tokenizer) {
+                        (Some(w), Some(t)) => {
+                            geoai_candle::CandleSigLip::from_files(w, t, dev_pref)
+                        }
+                        (None, None) => geoai_candle::CandleSigLip::from_hub(dev_pref),
+                        _ => {
+                            return Err(
+                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
+                                    .into(),
+                            );
+                        }
+                    }
+                    .map_err(|e| format!("failed to load SigLIP model: {e}"))?;
+                    CachedClassifier::SigLip(siglip)
+                }
+            };
+            self.cached_classifier = Some((key, clf));
+        }
+        self.cached_classifier
+            .as_mut()
+            .map(|(_, clf)| clf)
+            .ok_or_else(|| "internal error: classifier missing after cache insert".to_string())
     }
 
     fn canonical_device_key(&mut self, dev_pref: geoai_candle::DevicePreference) -> String {
@@ -264,7 +358,15 @@ impl ModelProvider for CandleModelProvider {
                 Some(path) => {
                     geoai_candle::CandleSam::from_safetensors_file(sam_model, path, dev_pref)
                 }
-                None => geoai_candle::CandleSam::from_hub(sam_model, dev_pref),
+                None => {
+                    if self.offline {
+                        return Err(
+                            "offline mode is enabled (--offline); provide local `weights` instead of downloading from Hugging Face Hub"
+                                .into(),
+                        );
+                    }
+                    geoai_candle::CandleSam::from_hub(sam_model, dev_pref)
+                }
             }
             .map_err(|e| format!("failed to load model {}: {e}", sam_model.slug()))?;
 
@@ -301,7 +403,15 @@ impl ModelProvider for CandleModelProvider {
                 Some(path) => {
                     geoai_candle::CandleDinoV2::from_safetensors_file(dino_model, path, dev_pref)
                 }
-                None => geoai_candle::CandleDinoV2::from_hub(dino_model, dev_pref),
+                None => {
+                    if self.offline {
+                        return Err(
+                            "offline mode is enabled (--offline); provide local `weights` instead of downloading from Hugging Face Hub"
+                                .into(),
+                        );
+                    }
+                    geoai_candle::CandleDinoV2::from_hub(dino_model, dev_pref)
+                }
             }
             .map_err(|e| format!("failed to load DINOv2 model `{model}`: {e}"))?;
             self.cached_dinov2 = Some((key, embedder));
@@ -381,6 +491,12 @@ impl ModelProvider for CandleModelProvider {
                     )
                 }
             } else {
+                if self.offline {
+                    return Err(
+                        "offline mode is enabled (--offline); provide local `weights` instead of downloading from Hugging Face Hub"
+                            .into(),
+                    );
+                }
                 let repo_id = repo.unwrap_or("nvidia/segformer-b0-finetuned-ade-512-512");
                 geoai_candle::CandleSegFormer::from_hf_repo(repo_id, dev_pref)
             }
@@ -403,61 +519,28 @@ impl ModelProvider for CandleModelProvider {
         tokenizer: Option<&Path>,
         device: Option<&str>,
     ) -> std::result::Result<ClassifyOutput, String> {
-        let parsed: geoai_candle::ZeroShotModel = model.parse().map_err(|e| format!("{e}"))?;
-        let dev_str = device.unwrap_or(&self.default_device);
-        let dev_pref: geoai_candle::DevicePreference =
-            dev_str.parse().map_err(|e| format!("{e}"))?;
-        let key = format!(
-            "{}|{}|{}|{}",
-            parsed.slug(),
-            file_fingerprint(weights),
-            file_fingerprint(tokenizer),
-            self.canonical_device_key(dev_pref)
-        );
-        if self.cached_classifier.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
-            let clf = match parsed {
-                geoai_candle::ZeroShotModel::ClipVitBasePatch32 => {
-                    let clip = match (weights, tokenizer) {
-                        (Some(w), Some(t)) => geoai_candle::CandleClip::from_files(w, t, dev_pref),
-                        (None, None) => geoai_candle::CandleClip::from_hub(dev_pref),
-                        _ => {
-                            return Err(
-                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
-                                    .into(),
-                            );
-                        }
-                    }
-                    .map_err(|e| format!("failed to load CLIP model: {e}"))?;
-                    CachedClassifier::Clip(clip)
-                }
-                geoai_candle::ZeroShotModel::SigLipBasePatch16_224 => {
-                    let siglip = match (weights, tokenizer) {
-                        (Some(w), Some(t)) => {
-                            geoai_candle::CandleSigLip::from_files(w, t, dev_pref)
-                        }
-                        (None, None) => geoai_candle::CandleSigLip::from_hub(dev_pref),
-                        _ => {
-                            return Err(
-                                "provide both `weights` and `tokenizer` together, or neither to use Hub"
-                                    .into(),
-                            );
-                        }
-                    }
-                    .map_err(|e| format!("failed to load SigLIP model: {e}"))?;
-                    CachedClassifier::SigLip(siglip)
-                }
-            };
-            self.cached_classifier = Some((key, clf));
-        }
-        let (_, clf) = self
-            .cached_classifier
-            .as_mut()
-            .ok_or_else(|| "internal error: classifier missing after cache insert".to_string())?;
+        let clf = self.ensure_classifier(model, weights, tokenizer, device)?;
         match clf {
             CachedClassifier::Clip(c) => geoai::classify_raster(c, req),
             CachedClassifier::SigLip(s) => geoai::classify_raster(s, req),
         }
         .map_err(|e| format!("classification failed: {e}"))
+    }
+
+    fn run_search(
+        &mut self,
+        req: &SearchRequest,
+        model: &str,
+        weights: Option<&Path>,
+        tokenizer: Option<&Path>,
+        device: Option<&str>,
+    ) -> std::result::Result<SearchOutput, String> {
+        let clf = self.ensure_classifier(model, weights, tokenizer, device)?;
+        match clf {
+            CachedClassifier::Clip(c) => geoai::search_raster(c, req),
+            CachedClassifier::SigLip(s) => geoai::search_raster(s, req),
+        }
+        .map_err(|e| format!("visual search failed: {e}"))
     }
 }
 
@@ -825,6 +908,17 @@ pub fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0
                     },
+                    "aoi": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional area of interest [min_x, min_y, max_x, max_y]."
+                    },
+                    "aoi_crs": {
+                        "type": "string",
+                        "description": "Optional CRS of aoi (for example 'EPSG:4326'). Defaults to the raster CRS."
+                    },
                     "tile_size": {
                         "type": "integer",
                         "minimum": 1,
@@ -898,6 +992,17 @@ pub fn tool_definitions() -> Value {
                     "overview": {
                         "type": "integer",
                         "minimum": 0
+                    },
+                    "aoi": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional area of interest [min_x, min_y, max_x, max_y]."
+                    },
+                    "aoi_crs": {
+                        "type": "string",
+                        "description": "Optional CRS of aoi (for example 'EPSG:4326'). Defaults to the raster CRS."
                     },
                     "tile_size": {
                         "type": "integer",
@@ -989,6 +1094,17 @@ pub fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0
                     },
+                    "aoi": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional area of interest [min_x, min_y, max_x, max_y]."
+                    },
+                    "aoi_crs": {
+                        "type": "string",
+                        "description": "Optional CRS of aoi (for example 'EPSG:4326'). Defaults to the raster CRS."
+                    },
                     "max_size": {
                         "type": "integer",
                         "minimum": 1,
@@ -1000,6 +1116,112 @@ pub fn tool_definitions() -> Value {
             },
             "annotations": {
                 "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "search_raster",
+            "description": "Run tiled zero-shot visual search (CLIP or SigLIP) across a local GeoTIFF or remote COG for a natural-language query, returning top-K matching tile bounds/scores and optional footprint vectors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "raster_path": {
+                        "type": "string",
+                        "description": "Local raster path or remote COG URL."
+                    },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Natural-language visual query (for example 'solar panels' or 'swimming pool')."
+                    },
+                    "model": {
+                        "type": "string",
+                        "default": "clip-vit-b-32",
+                        "description": "Zero-shot model slug (clip-vit-b-32 or siglip-base-224)."
+                    },
+                    "weights": {
+                        "type": "string",
+                        "description": "Optional local .safetensors weights path (requires tokenizer)."
+                    },
+                    "tokenizer": {
+                        "type": "string",
+                        "description": "Optional local tokenizer.json path (requires weights)."
+                    },
+                    "device": {
+                        "type": "string"
+                    },
+                    "bands": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "minItems": 3,
+                        "maxItems": 3
+                    },
+                    "stretch": {
+                        "type": "string",
+                        "enum": ["auto", "u8", "minmax", "percentile"],
+                        "default": "auto"
+                    },
+                    "overview": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "aoi": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional area of interest [min_x, min_y, max_x, max_y]."
+                    },
+                    "aoi_crs": {
+                        "type": "string",
+                        "description": "Optional CRS of aoi (for example 'EPSG:4326'). Defaults to the raster CRS."
+                    },
+                    "tile_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 512
+                    },
+                    "overlap": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 10
+                    },
+                    "min_score": {
+                        "type": "number"
+                    },
+                    "batch_size": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 16
+                    },
+                    "layer": {
+                        "type": "string",
+                        "default": "search_hits"
+                    },
+                    "dst_crs": {
+                        "type": "string"
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output vector path (.geojson, .gpkg, .fgb, .parquet, .shp) for ranked tile footprints."
+                    },
+                    "include_geojson": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "required": ["raster_path", "query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": true
@@ -1112,6 +1334,8 @@ struct ChangeDetectRasterArgs {
     #[serde(default)]
     stretch: Option<String>,
     overview: Option<usize>,
+    aoi: Option<[f64; 4]>,
+    aoi_crs: Option<String>,
     #[serde(default = "default_dinov2_tile_size")]
     tile_size: usize,
     #[serde(default = "default_small_overlap")]
@@ -1134,6 +1358,8 @@ struct SemanticSegmentRasterArgs {
     #[serde(default)]
     stretch: Option<String>,
     overview: Option<usize>,
+    aoi: Option<[f64; 4]>,
+    aoi_crs: Option<String>,
     #[serde(default = "default_segformer_tile_size")]
     tile_size: usize,
     #[serde(default = "default_small_overlap")]
@@ -1162,8 +1388,55 @@ struct ClassifyRasterArgs {
     #[serde(default)]
     stretch: Option<String>,
     overview: Option<usize>,
+    aoi: Option<[f64; 4]>,
+    aoi_crs: Option<String>,
     #[serde(default = "default_tile_size")]
     max_size: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchRasterArgs {
+    raster_path: String,
+    query: String,
+    #[serde(default = "default_clip_model")]
+    model: String,
+    weights: Option<String>,
+    tokenizer: Option<String>,
+    device: Option<String>,
+    bands: Option<[usize; 3]>,
+    #[serde(default)]
+    stretch: Option<String>,
+    overview: Option<usize>,
+    aoi: Option<[f64; 4]>,
+    aoi_crs: Option<String>,
+    #[serde(default = "default_segformer_tile_size")]
+    tile_size: usize,
+    #[serde(default)]
+    overlap: usize,
+    #[serde(default = "default_top_k")]
+    top_k: usize,
+    min_score: Option<f32>,
+    #[serde(default = "default_batch_size")]
+    batch_size: usize,
+    #[serde(default = "default_search_layer")]
+    layer: String,
+    dst_crs: Option<String>,
+    output_path: Option<String>,
+    #[serde(default)]
+    include_geojson: bool,
+}
+
+fn default_top_k() -> usize {
+    10
+}
+
+fn default_batch_size() -> usize {
+    16
+}
+
+fn default_search_layer() -> String {
+    "search_hits".into()
 }
 
 fn default_change_threshold() -> f32 {
@@ -1317,19 +1590,60 @@ const MAX_MCP_TILE_SIZE: usize = 4096;
 const MAX_MCP_POINTS_PER_SIDE: usize = 64;
 const MAX_MCP_MAX_SIZE: usize = 4096;
 const MAX_MCP_PROMPTS: usize = 1024;
+const MAX_MCP_SEARCH_TOP_K: usize = 256;
+const MAX_MCP_SEARCH_BATCH_SIZE: usize = 128;
 
-fn tile_grid_count(grid: &TileGrid) -> usize {
-    let aoi = grid.aoi();
-    let cfg = grid.config();
-    let stride = cfg.tile_size - cfg.overlap;
-    let axis = |len: usize| {
-        if len <= cfg.tile_size {
-            1
-        } else {
-            1 + (len - cfg.tile_size).div_ceil(stride)
+fn is_remote_uri(path: &str) -> bool {
+    if let Some((scheme, _)) = path.split_once("://") {
+        !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    } else {
+        false
+    }
+}
+
+fn validate_input_path(
+    path: &str,
+    policy: &AccessPolicy,
+    allow_remote_uri: bool,
+) -> std::result::Result<(), String> {
+    if is_remote_uri(path) {
+        if !allow_remote_uri {
+            return Err(format!(
+                "expected a local file path, got remote URI `{path}`"
+            ));
         }
-    };
-    axis(aoi.width).saturating_mul(axis(aoi.height))
+        if !policy.allow_remote {
+            return Err(format!(
+                "remote raster URI `{path}` is disallowed when --no-remote is enabled"
+            ));
+        }
+        return Ok(());
+    }
+    if policy.input_dirs.is_empty() {
+        return Ok(());
+    }
+    let canonical_target = Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve input path `{path}`: {e}"))?;
+    let mut allowed = false;
+    for dir in &policy.input_dirs {
+        let canonical_root = dir
+            .canonicalize()
+            .map_err(|e| format!("invalid configured input_dir `{}`: {e}", dir.display()))?;
+        if canonical_target.starts_with(&canonical_root) {
+            allowed = true;
+            break;
+        }
+    }
+    if !allowed {
+        return Err(format!(
+            "input path `{path}` is outside the configured --input-dir allowlist"
+        ));
+    }
+    Ok(())
 }
 
 /// Executes a single MCP tool call and returns a JSON payload string or an error message.
@@ -1338,8 +1652,9 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
     arguments: Value,
     provider: &mut P,
     tile_cache: &mut TileEmbeddingCache<<P::Segmenter as Segmenter>::Embeddings>,
-    allowed_output_dir: Option<&Path>,
+    policy: &AccessPolicy,
 ) -> std::result::Result<Value, String> {
+    let allowed_output_dir = policy.output_dir.as_deref();
     match name {
         "list_models" => {
             if let Some(obj) = arguments.as_object()
@@ -1358,6 +1673,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "inspect_raster" => {
             let args: InspectRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid inspect_raster arguments: {e}"))?;
+            validate_input_path(&args.raster_path, policy, true)?;
             let raster = GeoRaster::open(&args.raster_path)
                 .map_err(|e| format!("failed to open raster `{}`: {e}", args.raster_path))?;
             let info = raster.info();
@@ -1372,13 +1688,20 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 "tile_plan": {
                     "tile_size": args.tile_size,
                     "overlap": args.overlap,
-                    "tile_count": tile_grid_count(&grid),
+                    "tile_count": grid.tile_count(),
                 }
             }))
         }
         "segment_prompts" => {
             let args: SegmentPromptsArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid segment_prompts arguments: {e}"))?;
+            validate_input_path(&args.raster_path, policy, true)?;
+            if let Some(ref vector_path) = args.prompts_file {
+                validate_input_path(vector_path, policy, false)?;
+            }
+            if let Some(ref w) = args.weights {
+                validate_input_path(w, policy, false)?;
+            }
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
@@ -1506,6 +1829,10 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "auto_mask_raster" => {
             let args: AutoMaskRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid auto_mask_raster arguments: {e}"))?;
+            validate_input_path(&args.raster_path, policy, true)?;
+            if let Some(ref w) = args.weights {
+                validate_input_path(w, policy, false)?;
+            }
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
@@ -1585,6 +1912,11 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "change_detect_rasters" => {
             let args: ChangeDetectRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid change_detect_rasters arguments: {e}"))?;
+            validate_input_path(&args.before_path, policy, true)?;
+            validate_input_path(&args.after_path, policy, true)?;
+            if let Some(ref w) = args.weights {
+                validate_input_path(w, policy, false)?;
+            }
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
@@ -1596,7 +1928,10 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 validate_output_path(poly_path, allowed_output_dir)?;
             }
             let stretch = parse_stretch(args.stretch.as_deref())?;
+            let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
             let mut req = ChangeDetectRequest::new(&args.before_path, &args.after_path);
+            req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
+            req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
                 bands: args.bands,
                 stretch,
@@ -1639,6 +1974,13 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "semantic_segment_raster" => {
             let args: SemanticSegmentRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid semantic_segment_raster arguments: {e}"))?;
+            validate_input_path(&args.raster_path, policy, true)?;
+            if let Some(ref w) = args.weights {
+                validate_input_path(w, policy, false)?;
+            }
+            if let Some(ref c) = args.config {
+                validate_input_path(c, policy, false)?;
+            }
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
@@ -1647,11 +1989,14 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             }
             validate_output_path(&args.output_path, allowed_output_dir)?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
+            let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
             let dst_crs = parse_crs(args.dst_crs.as_deref())?;
             let lower_out = args.output_path.to_ascii_lowercase();
             let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
 
             let mut req = SemanticSegmentRequest::new(&args.raster_path);
+            req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
+            req.aoi_crs = aoi_crs;
             req.polygonize = !is_raster_out;
             req.read = RasterReadConfig {
                 bands: args.bands,
@@ -1697,6 +2042,13 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "classify_raster" => {
             let args: ClassifyRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid classify_raster arguments: {e}"))?;
+            validate_input_path(&args.raster_path, policy, true)?;
+            if let Some(ref w) = args.weights {
+                validate_input_path(w, policy, false)?;
+            }
+            if let Some(ref t) = args.tokenizer {
+                validate_input_path(t, policy, false)?;
+            }
             if args.labels.is_empty() {
                 return Err("classify_raster requires at least one label".into());
             }
@@ -1707,7 +2059,10 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 ));
             }
             let stretch = parse_stretch(args.stretch.as_deref())?;
+            let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
             let mut req = ClassifyRequest::new(&args.raster_path, args.labels);
+            req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
+            req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
                 bands: args.bands,
                 stretch,
@@ -1739,6 +2094,97 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 "model": args.model,
                 "scores": scores,
             }))
+        }
+        "search_raster" => {
+            let args: SearchRasterArgs = serde_json::from_value(arguments)
+                .map_err(|e| format!("invalid search_raster arguments: {e}"))?;
+            validate_input_path(&args.raster_path, policy, true)?;
+            if let Some(ref w) = args.weights {
+                validate_input_path(w, policy, false)?;
+            }
+            if let Some(ref t) = args.tokenizer {
+                validate_input_path(t, policy, false)?;
+            }
+            if args.query.trim().is_empty() {
+                return Err("search_raster requires a non-empty `query`".into());
+            }
+            if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
+                return Err(format!(
+                    "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
+                    args.tile_size
+                ));
+            }
+            if args.top_k == 0 || args.top_k > MAX_MCP_SEARCH_TOP_K {
+                return Err(format!(
+                    "top_k ({}) must be in 1..={MAX_MCP_SEARCH_TOP_K}",
+                    args.top_k
+                ));
+            }
+            if args.batch_size == 0 || args.batch_size > MAX_MCP_SEARCH_BATCH_SIZE {
+                return Err(format!(
+                    "batch_size ({}) must be in 1..={MAX_MCP_SEARCH_BATCH_SIZE}",
+                    args.batch_size
+                ));
+            }
+            if let Some(ref out_path) = args.output_path {
+                validate_output_path(out_path, allowed_output_dir)?;
+            }
+            let stretch = parse_stretch(args.stretch.as_deref())?;
+            let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
+            let dst_crs = parse_crs(args.dst_crs.as_deref())?;
+
+            let mut req = SearchRequest::new(&args.raster_path, &args.query);
+            req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
+            req.aoi_crs = aoi_crs;
+            req.read = RasterReadConfig {
+                bands: args.bands,
+                stretch,
+                overview: args.overview,
+            };
+            req.tile_grid = TileGridConfig {
+                tile_size: args.tile_size,
+                overlap: args.overlap,
+            };
+            req.top_k = args.top_k;
+            req.min_score = args.min_score;
+            req.batch_size = args.batch_size;
+            req.dst_crs = dst_crs;
+            req.layer_name = args.layer;
+
+            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let tokenizer_path = args.tokenizer.as_deref().map(PathBuf::from);
+            let out = provider.run_search(
+                &req,
+                &args.model,
+                weights_path.as_deref(),
+                tokenizer_path.as_deref(),
+                args.device.as_deref(),
+            )?;
+
+            if let Some(ref out_path) = args.output_path {
+                out.write_vector(out_path)
+                    .map_err(|e| format!("failed to write output `{out_path}`: {e}"))?;
+            }
+
+            let mut resp = json!({
+                "raster_path": args.raster_path,
+                "query": out.query,
+                "model": args.model,
+                "tile_count": out.tile_count,
+                "hits": out.hits,
+            });
+            if let Some(out_path) = args.output_path {
+                resp["output_path"] = Value::String(out_path);
+            }
+            if args.include_geojson {
+                let geojson_str = out
+                    .to_geojson_string()
+                    .map_err(|e| format!("failed to serialize GeoJSON: {e}"))?;
+                let geojson_val: Value = serde_json::from_str(&geojson_str)
+                    .map_err(|e| format!("invalid GeoJSON output: {e}"))?;
+                resp["geojson"] = geojson_val;
+            }
+            Ok(resp)
         }
         other => Err(format!("unknown tool `{other}`")),
     }

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use geoai_core::{
-    AutoMaskConfig, GeoTransform, Mask, PixelPrompt, Prompt, SegmentOptions, Segmenter, TileGrid,
-    TileGridConfig, auto_mask_tile_with_valid,
+    AutoMaskConfig, GeoTransform, Mask, PixelPrompt, PixelWindow, Prompt, SegmentOptions,
+    Segmenter, TileGrid, TileGridConfig, auto_mask_tile_with_valid,
 };
 use terrio::crs::{SpatialRef, Transformer};
 use terrio::{Layer, VectorWriteOptions};
@@ -432,6 +432,39 @@ pub fn segment_raster<S: Segmenter>(
     Ok(segment_raster_cached(segmenter, &mut no_cache, "", req)?.output)
 }
 
+/// Resolves an optional map-space AOI `(min_x, min_y, max_x, max_y)` (optionally in
+/// `aoi_crs`) into a clamped [`PixelWindow`] at `overview`.
+pub(crate) fn resolve_aoi_window(
+    raster: &GeoRaster,
+    raster_crs: &SpatialRef,
+    aoi: Option<(f64, f64, f64, f64)>,
+    aoi_crs: Option<&SpatialRef>,
+    overview: Option<usize>,
+) -> Result<Option<PixelWindow>> {
+    let Some(bounds) = aoi else {
+        return Ok(None);
+    };
+    let bounds = match aoi_crs {
+        Some(src_crs) if !src_crs.is_unknown() => {
+            if raster_crs.is_unknown() {
+                return Err(GeoAiError::InvalidInput(
+                    "cannot reproject --aoi from an explicit CRS onto a raster with unknown CRS"
+                        .into(),
+                ));
+            }
+            if src_crs.same_as(raster_crs) {
+                bounds
+            } else {
+                let tr = Transformer::new(src_crs, raster_crs)?;
+                tr.transform_bounds(bounds)?
+            }
+        }
+        _ => bounds,
+    };
+    let win = raster.window_for_bounds(bounds, overview)?;
+    Ok(Some(win))
+}
+
 /// Runs tiled automatic mask generation over a whole raster (or optional AOI) and
 /// stitches/deduplicates polygons across overlapping tiles.
 ///
@@ -451,27 +484,14 @@ pub fn auto_mask_raster<S: Segmenter>(
     let raster_crs = raster.crs();
     let (level_w, level_h, level_gt) = raster.level_geometry(req.read.overview)?;
 
-    let grid = match req.aoi {
-        Some(bounds) => {
-            let bounds = match &req.aoi_crs {
-                Some(aoi_crs) if !aoi_crs.is_unknown() => {
-                    if raster_crs.is_unknown() {
-                        return Err(GeoAiError::InvalidInput(
-                            "cannot reproject --aoi from an explicit CRS onto a raster with unknown CRS".into(),
-                        ));
-                    }
-                    if aoi_crs.same_as(&raster_crs) {
-                        bounds
-                    } else {
-                        let tr = Transformer::new(aoi_crs, &raster_crs)?;
-                        tr.transform_bounds(bounds)?
-                    }
-                }
-                _ => bounds,
-            };
-            let aoi_win = raster.window_for_bounds(bounds, req.read.overview)?;
-            TileGrid::for_window(aoi_win, req.tile_grid)?
-        }
+    let grid = match resolve_aoi_window(
+        &raster,
+        &raster_crs,
+        req.aoi,
+        req.aoi_crs.as_ref(),
+        req.read.overview,
+    )? {
+        Some(aoi_win) => TileGrid::for_window(aoi_win, req.tile_grid)?,
         None => TileGrid::new(level_w, level_h, req.tile_grid)?,
     };
 
