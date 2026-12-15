@@ -1,0 +1,1215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>geoai-rs Live WASM Playground</title>
+  <meta name="description" content="Run pure-Rust MobileSAM segmentation directly in your browser via WebAssembly (geoai-wasm). Zero backend, zero Python, zero uploads." />
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #009688;
+      --accent-hover: #00b4a2;
+      --warn: #ff7043;
+      --ok: #3fb950;
+      --err: #f85149;
+      --radius: 10px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(0, 150, 136, 0.18);
+      color: #4db6ac;
+      border: 1px solid rgba(0, 150, 136, 0.4);
+    }
+    .nav-links {
+      display: flex;
+      gap: 14px;
+      font-size: 0.88rem;
+    }
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+    .nav-links a:hover { color: var(--text); }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 0;
+      min-height: 0;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button, .file-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #21262d;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    button:hover:not(:disabled), .file-btn:hover {
+      background: #30363d;
+      border-color: #8b949e;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button.active {
+      background: rgba(0, 150, 136, 0.25);
+      border-color: var(--accent);
+      color: #80cbc4;
+    }
+    .file-btn input { display: none; }
+    .progress-wrap {
+      height: 6px;
+      background: #21262d;
+      border-radius: 999px;
+      overflow: hidden;
+      display: none;
+    }
+    .progress-wrap.visible { display: block; }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.12s linear;
+    }
+    .status {
+      font-size: 0.82rem;
+      line-height: 1.45;
+      color: var(--muted);
+      word-break: break-word;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    .meta {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--muted);
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      white-space: pre-wrap;
+    }
+    .hint {
+      font-size: 0.78rem;
+      color: var(--muted);
+      line-height: 1.45;
+      margin: 0;
+    }
+    select {
+      background: #0d1117;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 0.85rem;
+      width: 100%;
+    }
+    .stage {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      gap: 12px;
+      background: radial-gradient(circle at top, #131b24 0%, #0d1117 65%);
+      overflow: auto;
+    }
+    .canvas-shell {
+      position: relative;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      background: #090d12;
+      max-width: 100%;
+      user-select: none;
+    }
+    .canvas-shell.dragover {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(0, 150, 136, 0.35);
+    }
+    canvas {
+      display: block;
+      max-width: min(820px, calc(100vw - 380px));
+      max-height: calc(100vh - 150px);
+      width: auto;
+      height: auto;
+      cursor: crosshair;
+    }
+    @media (max-width: 900px) {
+      canvas { max-width: calc(100vw - 40px); }
+    }
+    .footer-note {
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>geoai-rs WASM Playground</h1>
+      <span class="badge">100% In-Browser WebAssembly</span>
+    </div>
+    <nav class="nav-links">
+      <a href="../">Docs</a>
+      <a href="../wasm/">WASM Guide</a>
+      <a href="../benchmarks/">Benchmarks</a>
+      <a href="https://github.com/opengeos/geoai-rs" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <aside>
+      <section class="card">
+        <h2>1. Model (MobileSAM)</h2>
+        <div class="btn-row">
+          <button id="loadModelBtn" class="primary" style="flex:1">Load MobileSAM (~40 MB)</button>
+        </div>
+        <label class="file-btn" style="width:100%">
+          Or load local .safetensors
+          <input id="weightsInput" type="file" accept=".safetensors" />
+        </label>
+        <div id="progressWrap" class="progress-wrap">
+          <div id="progressBar" class="progress-bar"></div>
+        </div>
+        <div id="modelStatus" class="status">Not loaded yet. Weights are cached locally via the browser Cache API after the first download.</div>
+      </section>
+
+      <section class="card">
+        <h2>2. Imagery</h2>
+        <select id="sampleSelect" aria-label="Sample imagery">
+          <option value="wa_buildings">Washington Residential Buildings (Aerial)</option>
+          <option value="uc_berkeley">UC Berkeley Campus (Aerial)</option>
+          <option value="synthetic">Offline Built-In Sample Scene</option>
+        </select>
+        <div class="btn-row">
+          <button id="loadSampleBtn" style="flex:1">Load Sample</button>
+          <label class="file-btn" style="flex:1">
+            Open Image / GeoTIFF
+            <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,.tif,.tiff" />
+          </label>
+        </div>
+        <p class="hint">Tip: You can also drag and drop any PNG, JPEG, or GeoTIFF (.tif) onto the canvas. All processing stays on your device.</p>
+      </section>
+
+      <section class="card">
+        <h2>3. Segment Prompts</h2>
+        <div class="btn-row">
+          <button id="modePointBtn" class="active" style="flex:1">Point Mode</button>
+          <button id="modeBoxBtn" style="flex:1">Box Mode</button>
+        </div>
+        <div class="btn-row">
+          <button id="autoMaskBtn" disabled style="flex:1">Auto-Mask Tile</button>
+          <button id="clearBtn" disabled>Clear</button>
+        </div>
+        <p class="hint">
+          <strong>Point mode:</strong> Left-click adds a foreground point (green). Right-click or Shift+click adds a background exclusion point (red).<br />
+          <strong>Box mode:</strong> Drag a box around an object.
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>4. Vector Output</h2>
+        <div class="btn-row">
+          <button id="downloadBtn" disabled style="flex:1">Download GeoJSON</button>
+          <button id="copyBtn" disabled>Copy</button>
+        </div>
+        <div id="metaBox" class="meta">No tile encoded yet.</div>
+      </section>
+    </aside>
+
+    <section class="stage">
+      <div id="canvasShell" class="canvas-shell">
+        <canvas id="canvas" width="512" height="512"></canvas>
+      </div>
+      <div id="runStatus" class="footer-note">Zero server uploads: MobileSAM and GeoTIFF decoding run locally inside a Web Worker via <code>geoai-wasm</code>.</div>
+      <div class="footer-note">Sample aerial imagery attribution: Esri, Maxar, Earthstar Geographics, and the GIS User Community.</div>
+    </section>
+  </main>
+
+  <script type="module">
+    const WASM_CDN = "https://cdn.jsdelivr.net/npm/geoai-wasm@0.2.0/pkg/geoai_wasm.js";
+    const MODEL_REVISION = "8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97";
+    const MODEL_URL = `https://huggingface.co/lmz/candle-sam/resolve/${MODEL_REVISION}/mobile_sam-tiny-vitt.safetensors`;
+    const MODEL_SHA256 = "5ad43a841b57cc798e2837e251c15aa9f602868a1780d195459383d117784cf7";
+    const MODEL_CACHE_NAME = "geoai-wasm-models-v1";
+    const MAX_EDGE = 512;
+
+    // 2x2 slippy tile grids at zoom 18 (512x512 RGB) with exact EPSG:3857 Web Mercator geotransform.
+    const SAMPLES = {
+      wa_buildings: { label: "Washington Residential Buildings", z: 18, x0: 45438, y0: 91448 },
+      uc_berkeley: { label: "UC Berkeley Campus", z: 18, x0: 42058, y0: 101342 },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const canvas = $("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const canvasShell = $("canvasShell");
+    const loadModelBtn = $("loadModelBtn");
+    const weightsInput = $("weightsInput");
+    const progressWrap = $("progressWrap");
+    const progressBar = $("progressBar");
+    const modelStatus = $("modelStatus");
+    const sampleSelect = $("sampleSelect");
+    const loadSampleBtn = $("loadSampleBtn");
+    const imageInput = $("imageInput");
+    const modePointBtn = $("modePointBtn");
+    const modeBoxBtn = $("modeBoxBtn");
+    const autoMaskBtn = $("autoMaskBtn");
+    const clearBtn = $("clearBtn");
+    const downloadBtn = $("downloadBtn");
+    const copyBtn = $("copyBtn");
+    const metaBox = $("metaBox");
+    const runStatus = $("runStatus");
+
+    const state = {
+      worker: null,
+      reqId: 0,
+      pending: new Map(),
+      modelReady: false,
+      tileEncoded: false,
+      busy: false,
+      encodeGen: 0,
+      mode: "point",
+      baseImage: null,       // Offscreen canvas holding current visual tile
+      width: 512,
+      height: 512,
+      gt: [0, 1, 0, 512, 0, -1],
+      crs: null,
+      dstCrs: null,
+      pendingCogBytes: null, // Set when user opens a local .tif/.tiff file
+      points: [],            // [[col, row], ...]
+      bgPoints: [],          // [[col, row], ...]
+      boxes: [],             // [[c0, r0, c1, r1], ...]
+      dragStart: null,
+      dragCurrent: null,
+      geojson: null,
+      lastSegmentPayload: null,
+      lastAutoMaskPayload: null,
+    };
+
+    function setStatus(el, text, cls = "") {
+      el.textContent = text;
+      el.className = cls ? `status ${cls}` : "status";
+    }
+
+    function updateButtons() {
+      const ready = state.modelReady && state.tileEncoded && !state.busy;
+      autoMaskBtn.disabled = !ready;
+      clearBtn.disabled = !ready || (state.points.length === 0 && state.bgPoints.length === 0 && state.boxes.length === 0 && !state.geojson);
+      const hasFeatures = !!(state.geojson && state.geojson.features && state.geojson.features.length > 0);
+      downloadBtn.disabled = !hasFeatures;
+      copyBtn.disabled = !hasFeatures;
+      loadModelBtn.disabled = state.busy;
+      loadSampleBtn.disabled = state.busy;
+    }
+
+    // Create an inline ES module Web Worker that imports geoai-wasm from CDN.
+    function ensureWorker() {
+      if (state.worker) return state.worker;
+      const workerCode = `
+        let wasm = null;
+        let session = null;
+
+        async function loadWasm(url) {
+          if (wasm) return wasm;
+          const mod = await import(url);
+          await mod.default();
+          if (typeof mod.init_panic_hook === "function") mod.init_panic_hook();
+          wasm = mod;
+          return wasm;
+        }
+
+        self.onmessage = async (ev) => {
+          const { id, type, payload } = ev.data;
+          try {
+            if (type === "init") {
+              const mod = await loadWasm(payload.wasmUrl);
+              session = mod.GeoAiSession.fromWeights(new Uint8Array(payload.weights));
+              const ver = typeof mod.version === "function" ? mod.version() : "wasm";
+              self.postMessage({ id, ok: true, result: { version: ver } });
+            } else if (type === "setTile") {
+              if (!session) throw new Error("Model not loaded yet");
+              const t0 = performance.now();
+              session.setTile(
+                new Uint8Array(payload.rgb),
+                payload.width,
+                payload.height,
+                new Float64Array(payload.gt),
+                payload.crs ?? undefined
+              );
+              self.postMessage({ id, ok: true, result: { ms: Math.round(performance.now() - t0) } });
+            } else if (type === "setCogBytes") {
+              if (!session) throw new Error("Model not loaded yet");
+              const t0 = performance.now();
+              const infoJson = session.setCogBytes(new Uint8Array(payload.bytes), undefined);
+              self.postMessage({
+                id,
+                ok: true,
+                result: { ms: Math.round(performance.now() - t0), info: JSON.parse(infoJson) }
+              });
+            } else if (type === "segment") {
+              if (!session) throw new Error("Model not loaded yet");
+              const t0 = performance.now();
+              const gj = session.segment(JSON.stringify(payload));
+              self.postMessage({
+                id,
+                ok: true,
+                result: { ms: Math.round(performance.now() - t0), geojson: JSON.parse(gj) }
+              });
+            } else if (type === "autoMask") {
+              if (!session) throw new Error("Model not loaded yet");
+              const t0 = performance.now();
+              const gj = session.autoMask(JSON.stringify(payload));
+              self.postMessage({
+                id,
+                ok: true,
+                result: { ms: Math.round(performance.now() - t0), geojson: JSON.parse(gj) }
+              });
+            } else {
+              throw new Error("Unknown worker command: " + type);
+            }
+          } catch (err) {
+            self.postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+          }
+        };
+      `;
+      const blob = new Blob([workerCode], { type: "text/javascript" });
+      const worker = new Worker(URL.createObjectURL(blob), { type: "module" });
+      worker.onmessage = (ev) => {
+        const { id, ok, result, error } = ev.data;
+        const entry = state.pending.get(id);
+        if (!entry) return;
+        state.pending.delete(id);
+        if (ok) entry.resolve(result);
+        else entry.reject(new Error(error));
+      };
+      worker.onerror = (ev) => {
+        const msg = ev.message || "failed to start Web Worker";
+        setStatus(modelStatus, "Worker error: " + msg, "err");
+        const err = new Error(msg);
+        for (const entry of state.pending.values()) {
+          entry.reject(err);
+        }
+        state.pending.clear();
+        try { worker.terminate(); } catch {}
+        state.worker = null;
+        state.modelReady = false;
+        state.tileEncoded = false;
+        updateButtons();
+      };
+      state.worker = worker;
+      return worker;
+    }
+
+    function callWorker(type, payload, transfer = []) {
+      const worker = ensureWorker();
+      const id = ++state.reqId;
+      return new Promise((resolve, reject) => {
+        state.pending.set(id, { resolve, reject });
+        worker.postMessage({ id, type, payload }, transfer);
+      });
+    }
+
+    // Web Mercator slippy-tile math for EPSG:3857 geotransform of a 2x2 tile mosaic (512x512).
+    function tileOrigin3857(z, x, y) {
+      const halfWorld = 20037508.342789244;
+      const n = 2 ** z;
+      const tileSpan = (2 * halfWorld) / n;
+      const originX = -halfWorld + x * tileSpan;
+      const originY = halfWorld - y * tileSpan;
+      const pxSize = tileSpan / 256;
+      return [originX, pxSize, 0, originY, 0, -pxSize];
+    }
+
+    function mapToPixel(gt, x, y) {
+      const det = gt[1] * gt[5] - gt[2] * gt[4];
+      if (Math.abs(det) < 1e-18) return [x, y];
+      const dx = x - gt[0];
+      const dy = y - gt[3];
+      const col = (gt[5] * dx - gt[2] * dy) / det;
+      const row = (-gt[4] * dx + gt[1] * dy) / det;
+      return [col, row];
+    }
+
+    function drawSyntheticScene() {
+      const off = document.createElement("canvas");
+      off.width = 512;
+      off.height = 512;
+      const c = off.getContext("2d");
+      c.fillStyle = "#3c5a3f";
+      c.fillRect(0, 0, 512, 512);
+      // Roads
+      c.fillStyle = "#5c646d";
+      c.fillRect(0, 236, 512, 42);
+      c.fillRect(238, 0, 38, 512);
+      c.strokeStyle = "#d9c675";
+      c.setLineDash([12, 10]);
+      c.lineWidth = 2;
+      c.beginPath();
+      c.moveTo(0, 257); c.lineTo(512, 257);
+      c.moveTo(257, 0); c.lineTo(257, 512);
+      c.stroke();
+      c.setLineDash([]);
+      // Rooftops
+      const roofs = [
+        { x: 46, y: 42, w: 144, h: 98, color: "#b85d43" },
+        { x: 64, y: 158, w: 120, h: 56, color: "#8c96a4" },
+        { x: 312, y: 54, w: 150, h: 126, color: "#cbd2d9" },
+        { x: 52, y: 316, w: 136, h: 130, color: "#a66d4f" },
+        { x: 314, y: 312, w: 146, h: 86, color: "#768a9e" },
+        { x: 340, y: 418, w: 108, h: 58, color: "#c29259" },
+      ];
+      for (const r of roofs) {
+        c.fillStyle = "rgba(0,0,0,0.28)";
+        c.fillRect(r.x + 8, r.y + 8, r.w, r.h);
+        c.fillStyle = r.color;
+        c.fillRect(r.x, r.y, r.w, r.h);
+        c.strokeStyle = "rgba(255,255,255,0.22)";
+        c.lineWidth = 2;
+        c.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      }
+      // Pond
+      c.fillStyle = "#2b6482";
+      c.beginPath();
+      c.ellipse(198, 390, 32, 48, 0.2, 0, Math.PI * 2);
+      c.fill();
+      return off;
+    }
+
+    async function loadAerialMosaic(sampleKey) {
+      const spec = SAMPLES[sampleKey];
+      const off = document.createElement("canvas");
+      off.width = 512;
+      off.height = 512;
+      const c = off.getContext("2d");
+      const tiles = [];
+      for (let dy = 0; dy < 2; dy++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${spec.z}/${spec.y0 + dy}/${spec.x0 + dx}`;
+          tiles.push(
+            new Promise((resolve, reject) => {
+              const img = new Image();
+              img.crossOrigin = "anonymous";
+              img.onload = () => resolve({ img, dx, dy });
+              img.onerror = () => reject(new Error("Failed to fetch satellite tile"));
+              img.src = url;
+            })
+          );
+        }
+      }
+      const loaded = await Promise.all(tiles);
+      for (const { img, dx, dy } of loaded) {
+        c.drawImage(img, dx * 256, dy * 256, 256, 256);
+      }
+      return {
+        canvas: off,
+        gt: tileOrigin3857(spec.z, spec.x0, spec.y0),
+        crs: "EPSG:3857",
+        dstCrs: "EPSG:4326",
+        label: spec.label,
+      };
+    }
+
+    function setVisualTile(offscreen, gt, crs, dstCrs, label) {
+      state.baseImage = offscreen;
+      state.width = offscreen.width;
+      state.height = offscreen.height;
+      state.gt = gt;
+      state.crs = crs;
+      state.dstCrs = dstCrs;
+      state.pendingCogBytes = null;
+      state.tileEncoded = false;
+      state.points = [];
+      state.bgPoints = [];
+      state.boxes = [];
+      state.geojson = null;
+      canvas.width = state.width;
+      canvas.height = state.height;
+      render();
+      metaBox.textContent = `Scene: ${label}\nSize:  ${state.width} x ${state.height} px\nCRS:   ${crs || "pixel coordinates"}`;
+      updateButtons();
+    }
+
+    function mercatorToLonLat(x, y) {
+      const lon = (x / 20037508.342789244) * 180;
+      const lat = (Math.atan(Math.exp((y / 20037508.342789244) * Math.PI)) * 360) / Math.PI - 90;
+      return [Number(lon.toFixed(7)), Number(lat.toFixed(7))];
+    }
+
+    async function exportGeoJson() {
+      if (!state.geojson) return null;
+      if (state.crs && state.modelReady && state.tileEncoded) {
+        if (state.lastSegmentPayload) {
+          try {
+            const res = await callWorker("segment", {
+              ...state.lastSegmentPayload,
+              dst_crs: "EPSG:4326",
+            });
+            return res.geojson;
+          } catch {
+            // Fall back to local conversion or native CRS if reprojection is unavailable.
+          }
+        } else if (state.lastAutoMaskPayload && !/^(epsg:)?3857$/i.test(String(state.crs).trim())) {
+          try {
+            const res = await callWorker("autoMask", {
+              ...state.lastAutoMaskPayload,
+              dst_crs: "EPSG:4326",
+            });
+            return res.geojson;
+          } catch {
+            // Fall back to native CRS if reprojection is unavailable.
+          }
+        }
+      }
+      if (state.crs && /^(epsg:)?3857$/i.test(String(state.crs).trim())) {
+        const transformRing = (ring) => ring.map(([x, y]) => mercatorToLonLat(x, y));
+        return {
+          ...state.geojson,
+          features: (state.geojson.features || []).map((f) => {
+            const g = f.geometry;
+            if (!g) return f;
+            if (g.type === "Polygon") {
+              return { ...f, geometry: { ...g, coordinates: g.coordinates.map(transformRing) } };
+            }
+            if (g.type === "MultiPolygon") {
+              return {
+                ...f,
+                geometry: { ...g, coordinates: g.coordinates.map((p) => p.map(transformRing)) },
+              };
+            }
+            return f;
+          }),
+        };
+      }
+      return state.geojson;
+    }
+
+    function drawGeoJsonOverlay() {
+      if (!state.geojson || !Array.isArray(state.geojson.features)) return;
+      const sx = canvas.width / state.width;
+      const sy = canvas.height / state.height;
+      const palette = [
+        ["rgba(0, 188, 168, 0.36)", "#00e5cc"],
+        ["rgba(255, 112, 67, 0.36)", "#ff8a65"],
+        ["rgba(66, 165, 245, 0.36)", "#64b5f6"],
+        ["rgba(171, 71, 188, 0.36)", "#ce93d8"],
+        ["rgba(255, 202, 40, 0.36)", "#ffd54f"],
+      ];
+      state.geojson.features.forEach((feat, idx) => {
+        const geom = feat.geometry;
+        if (!geom) return;
+        const [fill, stroke] = palette[idx % palette.length];
+        const polys = geom.type === "Polygon" ? [geom.coordinates]
+          : geom.type === "MultiPolygon" ? geom.coordinates : [];
+        ctx.fillStyle = fill;
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 2;
+        for (const poly of polys) {
+          ctx.beginPath();
+          for (const ring of poly) {
+            ring.forEach((pt, i) => {
+              const [px, py] = mapToPixel(state.gt, pt[0], pt[1]);
+              if (i === 0) ctx.moveTo(px * sx, py * sy);
+              else ctx.lineTo(px * sx, py * sy);
+            });
+            ctx.closePath();
+          }
+          ctx.fill("evenodd");
+          ctx.stroke();
+        }
+      });
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (state.baseImage) {
+        ctx.drawImage(state.baseImage, 0, 0);
+      } else {
+        ctx.fillStyle = "#11161d";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#8b949e";
+        ctx.font = "15px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("GeoTIFF loaded in WASM memory (click to segment)", canvas.width / 2, canvas.height / 2);
+      }
+
+      drawGeoJsonOverlay();
+
+      const sx = canvas.width / state.width;
+      const sy = canvas.height / state.height;
+
+      // Existing prompt boxes
+      ctx.strokeStyle = "#ffd54f";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      for (const [c0, r0, c1, r1] of state.boxes) {
+        ctx.strokeRect(c0 * sx, r0 * sy, (c1 - c0) * sx, (r1 - r0) * sy);
+      }
+      if (state.dragStart && state.dragCurrent) {
+        const x = Math.min(state.dragStart[0], state.dragCurrent[0]) * sx;
+        const y = Math.min(state.dragStart[1], state.dragCurrent[1]) * sy;
+        const w = Math.abs(state.dragCurrent[0] - state.dragStart[0]) * sx;
+        const h = Math.abs(state.dragCurrent[1] - state.dragStart[1]) * sy;
+        ctx.strokeStyle = "#ffffff";
+        ctx.strokeRect(x, y, w, h);
+      }
+      ctx.setLineDash([]);
+
+      // Foreground points
+      for (const [x, y] of state.points) {
+        ctx.beginPath();
+        ctx.arc(x * sx, y * sy, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#3fb950";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+      }
+      // Background points
+      for (const [x, y] of state.bgPoints) {
+        ctx.beginPath();
+        ctx.arc(x * sx, y * sy, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#f85149";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+      }
+    }
+
+    async function verifySha256(buffer, expectedHex) {
+      if (!crypto || !crypto.subtle) {
+        throw new Error(
+          "Web Crypto API (crypto.subtle) is required to verify MobileSAM weights; open this page over HTTPS or load local .safetensors weights."
+        );
+      }
+      const digest = await crypto.subtle.digest("SHA-256", buffer);
+      const actualHex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      if (actualHex !== expectedHex) {
+        throw new Error(`MobileSAM weights SHA-256 mismatch (expected ${expectedHex.slice(0, 12)}..., got ${actualHex.slice(0, 12)}...)`);
+      }
+    }
+
+    async function encodeActiveTile(allowWhileBusy = false) {
+      if (!state.modelReady) return;
+      if (state.busy && !allowWhileBusy) return;
+      const gen = ++state.encodeGen;
+      const prevBusy = state.busy;
+      state.busy = true;
+      updateButtons();
+      try {
+        if (state.pendingCogBytes) {
+          runStatus.textContent = "Decoding GeoTIFF and encoding tile embedding in WebAssembly...";
+          const copy = state.pendingCogBytes.slice();
+          const res = await callWorker("setCogBytes", { bytes: copy.buffer }, [copy.buffer]);
+          if (gen !== state.encodeGen) return;
+          state.width = res.info.width;
+          state.height = res.info.height;
+          state.gt = res.info.geotransform;
+          state.crs = res.info.crs_authority || res.info.crs_label || null;
+          state.dstCrs = null;
+          canvas.width = Math.min(state.width, 1024);
+          canvas.height = Math.min(state.height, 1024);
+          state.tileEncoded = true;
+          metaBox.textContent = `GeoTIFF encoded in ${res.ms} ms\nSize: ${state.width} x ${state.height} px\nCRS:  ${state.crs || "unknown"}`;
+          runStatus.textContent = `GeoTIFF encoded in ${res.ms} ms. Click or drag a box to segment.`;
+        } else if (state.baseImage) {
+          runStatus.textContent = "Encoding tile image embedding with MobileSAM in Web Worker...";
+          const c = state.baseImage.getContext("2d", { willReadFrequently: true });
+          const rgba = c.getImageData(0, 0, state.width, state.height).data;
+          const rgb = new Uint8Array(state.width * state.height * 3);
+          for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+            rgb[j] = rgba[i];
+            rgb[j + 1] = rgba[i + 1];
+            rgb[j + 2] = rgba[i + 2];
+          }
+          const res = await callWorker(
+            "setTile",
+            { rgb: rgb.buffer, width: state.width, height: state.height, gt: state.gt, crs: state.crs },
+            [rgb.buffer]
+          );
+          if (gen !== state.encodeGen) return;
+          state.tileEncoded = true;
+          metaBox.textContent = `Tile encoded in ${res.ms} ms\nSize: ${state.width} x ${state.height} px\nCRS:  ${state.crs || "pixel coordinates"}\nPrompt decode reuses this embedding.`;
+          runStatus.textContent = `Tile encoded in ${res.ms} ms! Click any object to decode a mask.`;
+        }
+        render();
+      } catch (err) {
+        if (gen === state.encodeGen) {
+          runStatus.textContent = "Encode failed: " + err.message;
+        }
+      } finally {
+        if (gen === state.encodeGen && !prevBusy) {
+          state.busy = false;
+          updateButtons();
+        }
+      }
+    }
+
+    async function runSegment() {
+      if (!state.modelReady || !state.tileEncoded || state.busy) return;
+      if (state.points.length === 0 && state.boxes.length === 0) {
+        state.geojson = null;
+        render();
+        updateButtons();
+        return;
+      }
+      state.busy = true;
+      updateButtons();
+      try {
+        const payload = {
+          points: state.points,
+          bg_points: state.bgPoints,
+          boxes: state.boxes,
+          prompt_space: "pixel",
+          best_only: true,
+        };
+        const res = await callWorker("segment", payload);
+        state.geojson = res.geojson;
+        state.lastSegmentPayload = payload;
+        state.lastAutoMaskPayload = null;
+        const count = res.geojson.features ? res.geojson.features.length : 0;
+        const topScore = count > 0 && res.geojson.features[0].properties
+          ? Number(res.geojson.features[0].properties.score).toFixed(3)
+          : "n/a";
+        metaBox.textContent = `Decoded ${count} polygon(s) in ${res.ms} ms\nTop IoU score: ${topScore}\nPrompts: ${state.points.length} fg, ${state.bgPoints.length} bg, ${state.boxes.length} box\nCRS: ${state.crs || "pixel coordinates"}`;
+        runStatus.textContent = `Decoded ${count} polygon(s) in ${res.ms} ms using cached tile embedding.`;
+        render();
+      } catch (err) {
+        runStatus.textContent = "Segmentation failed: " + err.message;
+      } finally {
+        state.busy = false;
+        updateButtons();
+      }
+    }
+
+    async function downloadWithProgress(url) {
+      progressWrap.classList.add("visible");
+      progressBar.style.width = "5%";
+      try {
+        if ("caches" in window) {
+          const cache = await caches.open(MODEL_CACHE_NAME);
+          const cached = await cache.match(url);
+          if (cached) {
+            const buf = await cached.arrayBuffer();
+            try {
+              await verifySha256(buf, MODEL_SHA256);
+              progressBar.style.width = "100%";
+              setStatus(modelStatus, "Loaded verified MobileSAM weights from browser cache.", "ok");
+              return buf;
+            } catch {
+              await cache.delete(url);
+            }
+          }
+        }
+      } catch {
+        // Cache API may be unavailable in private browsing; continue with network fetch.
+      }
+
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} while downloading MobileSAM weights`);
+      const total = Number(resp.headers.get("content-length") || 0);
+      let outBuf;
+      if (!resp.body || !total) {
+        outBuf = await resp.arrayBuffer();
+      } else {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.byteLength;
+          const pct = Math.min(99, Math.round((received / total) * 100));
+          progressBar.style.width = `${pct}%`;
+          setStatus(modelStatus, `Downloading MobileSAM weights: ${(received / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB (${pct}%)`);
+        }
+        const out = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        outBuf = out.buffer;
+      }
+      setStatus(modelStatus, "Verifying SHA-256 checksum of MobileSAM weights...");
+      await verifySha256(outBuf, MODEL_SHA256);
+      try {
+        if ("caches" in window) {
+          const cache = await caches.open(MODEL_CACHE_NAME);
+          await cache.put(url, new Response(outBuf.slice(0), { headers: { "content-type": "application/octet-stream" } }));
+        }
+      } catch {
+        // Ignore cache write quota errors.
+      }
+      progressBar.style.width = "100%";
+      return outBuf;
+    }
+
+    async function initModelFromBuffer(buffer, allowWhileBusy = false) {
+      if (state.busy && !allowWhileBusy) return;
+      const prevBusy = state.busy;
+      state.busy = true;
+      updateButtons();
+      try {
+        setStatus(modelStatus, "Initializing geoai-wasm and MobileSAM inside Web Worker...");
+        const res = await callWorker("init", { wasmUrl: WASM_CDN, weights: buffer }, [buffer]);
+        state.modelReady = true;
+        setStatus(modelStatus, `MobileSAM ready (geoai-wasm v${res.version}).`, "ok");
+        await encodeActiveTile(true);
+      } catch (err) {
+        setStatus(modelStatus, "Failed to load model: " + err.message, "err");
+      } finally {
+        if (!prevBusy) state.busy = false;
+        progressWrap.classList.remove("visible");
+        updateButtons();
+      }
+    }
+
+    async function handleFile(file) {
+      if (!file) return;
+      if (state.busy) {
+        runStatus.textContent = "Wait for the current operation to finish before loading another file.";
+        return;
+      }
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".tif") || lower.endsWith(".tiff")) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        state.baseImage = null;
+        state.pendingCogBytes = bytes;
+        state.tileEncoded = false;
+        state.points = [];
+        state.bgPoints = [];
+        state.boxes = [];
+        state.geojson = null;
+        metaBox.textContent = `Loaded GeoTIFF: ${file.name} (${(bytes.byteLength / 1e6).toFixed(2)} MB)\nLoad MobileSAM to decode and segment.`;
+        render();
+        if (state.modelReady) await encodeActiveTile();
+        return;
+      }
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      try {
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error("Could not decode image file"));
+          img.src = url;
+        });
+        const scale = Math.min(1, MAX_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        off.getContext("2d").drawImage(img, 0, 0, w, h);
+        setVisualTile(off, [0, 1, 0, h, 0, -1], null, null, file.name);
+        if (state.modelReady) await encodeActiveTile();
+      } catch (err) {
+        runStatus.textContent = "Failed to load image: " + (err instanceof Error ? err.message : String(err));
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    async function loadSelectedSample() {
+      if (state.busy) return;
+      const key = sampleSelect.value;
+      if (key === "synthetic") {
+        const off = drawSyntheticScene();
+        setVisualTile(off, [0, 1, 0, 512, 0, -1], null, null, "Built-In Sample Scene");
+        if (state.modelReady) await encodeActiveTile();
+        return;
+      }
+      state.busy = true;
+      updateButtons();
+      runStatus.textContent = "Loading sample aerial imagery...";
+      try {
+        const sample = await loadAerialMosaic(key);
+        setVisualTile(sample.canvas, sample.gt, sample.crs, sample.dstCrs, sample.label);
+        runStatus.textContent = state.modelReady
+          ? "Encoding loaded sample tile..."
+          : `Loaded ${sample.label}. Click "Load MobileSAM" to start segmenting.`;
+        if (state.modelReady) await encodeActiveTile(true);
+      } catch {
+        const off = drawSyntheticScene();
+        setVisualTile(off, [0, 1, 0, 512, 0, -1], null, null, "Built-In Sample Scene (offline fallback)");
+        runStatus.textContent = "Aerial tile server unavailable; loaded built-in sample scene.";
+        if (state.modelReady) await encodeActiveTile(true);
+      } finally {
+        state.busy = false;
+        updateButtons();
+      }
+    }
+
+    function canvasCoords(ev) {
+      const rect = canvas.getBoundingClientRect();
+      const x = ((ev.clientX - rect.left) / rect.width) * state.width;
+      const y = ((ev.clientY - rect.top) / rect.height) * state.height;
+      return [
+        Math.max(0, Math.min(state.width - 1, x)),
+        Math.max(0, Math.min(state.height - 1, y)),
+      ];
+    }
+
+    loadModelBtn.addEventListener("click", async () => {
+      if (state.busy) return;
+      state.busy = true;
+      updateButtons();
+      try {
+        const buf = await downloadWithProgress(MODEL_URL);
+        await initModelFromBuffer(buf, true);
+      } catch (err) {
+        setStatus(modelStatus, "Download failed: " + err.message, "err");
+        progressWrap.classList.remove("visible");
+      } finally {
+        state.busy = false;
+        updateButtons();
+      }
+    });
+
+    weightsInput.addEventListener("change", async (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      await initModelFromBuffer(buf);
+    });
+
+    loadSampleBtn.addEventListener("click", loadSelectedSample);
+    imageInput.addEventListener("change", (ev) => handleFile(ev.target.files?.[0]));
+
+    modePointBtn.addEventListener("click", () => {
+      state.mode = "point";
+      modePointBtn.classList.add("active");
+      modeBoxBtn.classList.remove("active");
+    });
+    modeBoxBtn.addEventListener("click", () => {
+      state.mode = "box";
+      modeBoxBtn.classList.add("active");
+      modePointBtn.classList.remove("active");
+    });
+
+    clearBtn.addEventListener("click", () => {
+      state.points = [];
+      state.bgPoints = [];
+      state.boxes = [];
+      state.geojson = null;
+      render();
+      updateButtons();
+      runStatus.textContent = "Cleared prompts. Click or drag on the image to segment.";
+    });
+
+    autoMaskBtn.addEventListener("click", async () => {
+      if (!state.modelReady || !state.tileEncoded || state.busy) return;
+      state.busy = true;
+      updateButtons();
+      runStatus.textContent = "Running automatic mask generation across tile (this takes a few seconds in WASM)...";
+      try {
+        const autoPayload = {
+          points_per_side: 8,
+          pred_iou_thresh: 0.84,
+          stability_score_thresh: 0.88,
+          min_mask_region_area: 100,
+        };
+        const res = await callWorker("autoMask", autoPayload);
+        state.points = [];
+        state.bgPoints = [];
+        state.boxes = [];
+        state.geojson = res.geojson;
+        state.lastSegmentPayload = null;
+        state.lastAutoMaskPayload = autoPayload;
+        const count = res.geojson.features ? res.geojson.features.length : 0;
+        metaBox.textContent = `Auto-mask produced ${count} polygon(s) in ${res.ms} ms\nCRS: ${state.crs || "pixel coordinates"}`;
+        runStatus.textContent = `Auto-mask finished in ${res.ms} ms (${count} masks).`;
+        render();
+      } catch (err) {
+        runStatus.textContent = "Auto-mask failed: " + err.message;
+      } finally {
+        state.busy = false;
+        updateButtons();
+      }
+    });
+
+    downloadBtn.addEventListener("click", async () => {
+      const exported = await exportGeoJson();
+      if (!exported) return;
+      const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/geo+json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "geoai_masks.geojson";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        const exported = await exportGeoJson();
+        if (!exported) return;
+        await navigator.clipboard.writeText(JSON.stringify(exported, null, 2));
+        runStatus.textContent = "Copied GeoJSON FeatureCollection to clipboard.";
+      } catch (err) {
+        runStatus.textContent = "Could not copy to clipboard: " + (err instanceof Error ? err.message : String(err));
+      }
+    });
+
+    canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    canvas.addEventListener("mousedown", (ev) => {
+      if (!state.modelReady || !state.tileEncoded || state.busy) return;
+      const pt = canvasCoords(ev);
+      if (state.mode === "box") {
+        state.dragStart = pt;
+        state.dragCurrent = pt;
+        render();
+        return;
+      }
+      if (ev.button === 2 || ev.shiftKey) {
+        state.bgPoints.push(pt);
+      } else if (ev.button === 0) {
+        state.points.push(pt);
+      }
+      render();
+      runSegment();
+    });
+
+    canvas.addEventListener("mousemove", (ev) => {
+      if (!state.dragStart) return;
+      state.dragCurrent = canvasCoords(ev);
+      render();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!state.dragStart || !state.dragCurrent) return;
+      const x0 = Math.min(state.dragStart[0], state.dragCurrent[0]);
+      const y0 = Math.min(state.dragStart[1], state.dragCurrent[1]);
+      const x1 = Math.max(state.dragStart[0], state.dragCurrent[0]);
+      const y1 = Math.max(state.dragStart[1], state.dragCurrent[1]);
+      state.dragStart = null;
+      state.dragCurrent = null;
+      if (x1 - x0 >= 6 && y1 - y0 >= 6) {
+        state.boxes = [[x0, y0, x1, y1]];
+        state.points = [];
+        state.bgPoints = [];
+        render();
+        runSegment();
+      } else {
+        render();
+      }
+    });
+
+    canvasShell.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      canvasShell.classList.add("dragover");
+    });
+    canvasShell.addEventListener("dragleave", () => canvasShell.classList.remove("dragover"));
+    canvasShell.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      canvasShell.classList.remove("dragover");
+      const file = ev.dataTransfer?.files?.[0];
+      if (file) handleFile(file);
+    });
+
+    // Boot with default aerial scene.
+    loadSelectedSample();
+  </script>
+</body>
+</html>
