@@ -95,16 +95,20 @@ fn load_weights(req: &Request) -> Result<Value, String> {
 }
 
 fn encode_tile(req: &Request) -> Result<Value, String> {
-    let width =
-        req.params
-            .get("width")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "encode-tile requires integer 'width'".to_string())? as usize;
-    let height =
-        req.params
-            .get("height")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "encode-tile requires integer 'height'".to_string())? as usize;
+    let width_u64 = req
+        .params
+        .get("width")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "encode-tile requires integer 'width'".to_string())?;
+    let width = usize::try_from(width_u64)
+        .map_err(|_| format!("encode-tile 'width' ({width_u64}) exceeds addressable size"))?;
+    let height_u64 = req
+        .params
+        .get("height")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "encode-tile requires integer 'height'".to_string())?;
+    let height = usize::try_from(height_u64)
+        .map_err(|_| format!("encode-tile 'height' ({height_u64}) exceeds addressable size"))?;
     let b64 = req
         .str("rgb_base64")
         .ok_or_else(|| "encode-tile requires 'rgb_base64'".to_string())?;
@@ -233,14 +237,28 @@ fn run_prompt_and_add_layer(
         for p in &pixel_prompts {
             let outside = match *p {
                 PixelPrompt::Point { col, row, .. } => {
-                    col < 0.0 || row < 0.0 || col >= w || row >= h
+                    !col.is_finite()
+                        || !row.is_finite()
+                        || col < 0.0
+                        || row < 0.0
+                        || col >= w
+                        || row >= h
                 }
                 PixelPrompt::Box {
                     col_min,
                     row_min,
                     col_max,
                     row_max,
-                } => col_max < 0.0 || row_max < 0.0 || col_min >= w || row_min >= h,
+                } => {
+                    !col_min.is_finite()
+                        || !row_min.is_finite()
+                        || !col_max.is_finite()
+                        || !row_max.is_finite()
+                        || col_max <= 0.0
+                        || row_max <= 0.0
+                        || col_min >= w
+                        || row_min >= h
+                }
             };
             if outside {
                 return Err("prompt falls outside the encoded tile bounds".into());
@@ -313,14 +331,29 @@ pub fn mask_to_geojson_feature_collection(mask: &Mask, gt: &GeoTransform) -> Val
         return geojson::collection(vec![]);
     }
 
+    // RFC 7946 Section 3.1.6 requires CCW exterior rings and CW holes in map space.
+    // Our pixel-space exterior rings have positive signed area (clockwise in y-down pixel
+    // coordinates). When the affine determinant is negative (standard north-up rasters with
+    // px_h < 0), pixel->map reverses handedness so we reverse ring order to maintain CCW
+    // exteriors and CW holes.
+    let flip_winding = gt.0[1] * gt.0[5] - gt.0[2] * gt.0[4] < 0.0;
     let to_map_ring = |ring: &[(usize, usize)]| -> Vec<Value> {
-        let mut out: Vec<Value> = ring
-            .iter()
-            .map(|&(c, r)| {
-                let (x, y) = gt.pixel_to_map(c as f64, r as f64);
-                json!([x, y])
-            })
-            .collect();
+        let mut out: Vec<Value> = if flip_winding {
+            ring.iter()
+                .rev()
+                .map(|&(c, r)| {
+                    let (x, y) = gt.pixel_to_map(c as f64, r as f64);
+                    json!([x, y])
+                })
+                .collect()
+        } else {
+            ring.iter()
+                .map(|&(c, r)| {
+                    let (x, y) = gt.pixel_to_map(c as f64, r as f64);
+                    json!([x, y])
+                })
+                .collect()
+        };
         if let Some(first) = out.first().cloned() {
             out.push(first);
         }
@@ -410,12 +443,32 @@ fn trace_mask_rings(mask: &Mask) -> Vec<Vec<(usize, usize)>> {
     let mut loops = Vec::new();
     while let Some(&start) = adj.keys().next() {
         let mut ring = Vec::new();
+        let mut prev: Option<(usize, usize)> = None;
         let mut curr = start;
         loop {
             ring.push(curr);
             let next = match adj.get_mut(&curr) {
                 Some(edges) if !edges.is_empty() => {
-                    let nxt = edges.pop().unwrap();
+                    let pick_idx = if edges.len() > 1
+                        && let Some(p) = prev
+                    {
+                        // At degree-4 saddle vertices (diagonally touching pixels), choose the
+                        // turn that hugs the foreground interior (-dy, dx in y-down pixel space)
+                        // so diagonal pixels produce separate simple rings instead of figure-8s.
+                        let dx = curr.0 as isize - p.0 as isize;
+                        let dy = curr.1 as isize - p.1 as isize;
+                        let preferred = (-dy, dx);
+                        edges
+                            .iter()
+                            .position(|&(nx, ny)| {
+                                (nx as isize - curr.0 as isize, ny as isize - curr.1 as isize)
+                                    == preferred
+                            })
+                            .unwrap_or(edges.len() - 1)
+                    } else {
+                        edges.len() - 1
+                    };
+                    let nxt = edges.swap_remove(pick_idx);
                     if edges.is_empty() {
                         adj.remove(&curr);
                     }
@@ -423,6 +476,7 @@ fn trace_mask_rings(mask: &Mask) -> Vec<Vec<(usize, usize)>> {
                 }
                 _ => break,
             };
+            prev = Some(curr);
             curr = next;
             if curr == start {
                 break;
@@ -501,11 +555,9 @@ fn point_in_ring((px, py): (f64, f64), ring: &[(usize, usize)]) -> bool {
 }
 
 /// Minimal dependency-free RFC 4648 base64 decoder for passing binary weights/tiles over JSON.
+///
+/// Decodes in a single streaming pass without allocating an intermediate whitespace-stripped copy.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return Err("invalid base64 length".into());
-    }
     let val = |b: u8| -> Result<u8, String> {
         match b {
             b'A'..=b'Z' => Ok(b - b'A'),
@@ -516,19 +568,41 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             _ => Err(format!("invalid base64 byte: {b}")),
         }
     };
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut chunk = [0u8; 4];
+    let mut len = 0usize;
+    let mut saw_padding = false;
+
+    for b in input.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if saw_padding {
+            return Err("unexpected base64 data after padding".into());
         }
+        chunk[len] = b;
+        len += 1;
+        if len == 4 {
+            let a = val(chunk[0])?;
+            let b_val = val(chunk[1])?;
+            out.push((a << 2) | (b_val >> 4));
+            if chunk[2] == b'=' {
+                if chunk[3] != b'=' {
+                    return Err("invalid base64 padding".into());
+                }
+                saw_padding = true;
+            } else {
+                let c = val(chunk[2])?;
+                out.push((b_val << 4) | (c >> 2));
+                if chunk[3] == b'=' {
+                    saw_padding = true;
+                } else {
+                    let d = val(chunk[3])?;
+                    out.push((c << 6) | d);
+                }
+            }
+            len = 0;
+        }
+    }
+    if len != 0 {
+        return Err("invalid base64 length".into());
     }
     Ok(out)
 }
@@ -596,5 +670,66 @@ mod tests {
             polys.iter().map(|p| p.as_array().unwrap().len()).collect();
         ring_counts.sort();
         assert_eq!(ring_counts, vec![1, 2]);
+    }
+
+    #[test]
+    fn base64_rejects_invalid_padding_and_midstream_padding() {
+        assert!(decode_base64("QQ==QQ==").is_err());
+        assert!(decode_base64("QQ=A").is_err());
+        assert_eq!(decode_base64("  SGVs\nbG8= ").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn checkerboard_pixels_trace_two_simple_rings_with_rfc7946_winding() {
+        // Diagonally touching foreground pixels (0,0) and (1,1) form a degree-4 saddle at (1,1).
+        let mut data = vec![false; 4 * 4];
+        data[0] = true;
+        data[5] = true;
+        let mask = Mask::new(4, 4, data, 0.9).unwrap();
+        let gt = GeoTransform::north_up(0.0, 4.0, 1.0, 1.0);
+        let fc = mask_to_geojson_feature_collection(&mask, &gt);
+        assert_eq!(fc["features"][0]["geometry"]["type"], "MultiPolygon");
+        let polys = fc["features"][0]["geometry"]["coordinates"]
+            .as_array()
+            .unwrap();
+        assert_eq!(polys.len(), 2);
+
+        // Verify RFC 7946 right-hand rule: exterior rings must have positive signed area (CCW)
+        // in map coordinates (x right, y up).
+        let ring_area = |ring: &[Value]| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..ring.len().saturating_sub(1) {
+                let x0 = ring[i][0].as_f64().unwrap();
+                let y0 = ring[i][1].as_f64().unwrap();
+                let x1 = ring[i + 1][0].as_f64().unwrap();
+                let y1 = ring[i + 1][1].as_f64().unwrap();
+                sum += x0 * y1 - x1 * y0;
+            }
+            0.5 * sum
+        };
+        for poly in polys {
+            let ext = poly[0].as_array().unwrap();
+            assert_eq!(
+                ext.len(),
+                5,
+                "each single pixel ring must have 4 corners + closure"
+            );
+            assert!(
+                ring_area(ext) > 0.0,
+                "exterior ring on north-up raster must be CCW (positive area)"
+            );
+        }
+
+        // Also check hole ring winding is CW (negative area) on north-up raster.
+        let mut hollow = vec![true; 9];
+        hollow[4] = false;
+        let hollow_mask = Mask::new(3, 3, hollow, 0.9).unwrap();
+        let hollow_fc = mask_to_geojson_feature_collection(&hollow_mask, &gt);
+        let coords = hollow_fc["features"][0]["geometry"]["coordinates"]
+            .as_array()
+            .unwrap();
+        assert_eq!(coords.len(), 2);
+        assert!(ring_area(coords[0].as_array().unwrap()) > 0.0);
+        assert!(ring_area(coords[1].as_array().unwrap()) < 0.0);
     }
 }

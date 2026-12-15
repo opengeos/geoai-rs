@@ -6,7 +6,8 @@
   "license": "MIT",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/style.css', 'dist/style.css')\""
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/style.css', 'dist/style.css')\"",
+    "test": "npm run build && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "geoai-wasm": "file:../../js"

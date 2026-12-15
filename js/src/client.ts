@@ -69,7 +69,16 @@ export class GeoAiWorkerClient {
     };
 
     worker.onerror = (event: ErrorEvent) => {
+      if (worker !== this.worker) return;
+      event.preventDefault?.();
       const err = new Error(event.message || "GeoAI Web Worker crashed");
+      this.workerError = err;
+      this.rejectAllPending(err);
+      worker.terminate();
+    };
+    worker.onmessageerror = () => {
+      if (worker !== this.worker) return;
+      const err = new Error("GeoAI Web Worker failed to deserialize a message");
       this.workerError = err;
       this.rejectAllPending(err);
       worker.terminate();
@@ -102,8 +111,37 @@ export class GeoAiWorkerClient {
         resolve: resolve as (v: unknown) => void,
         reject,
       });
-      this.worker.postMessage(payload, transfer);
+      try {
+        this.worker.postMessage(payload, transfer);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
+  }
+
+  private initOwned(
+    weights: Uint8Array,
+    modelSlug: string,
+  ): Promise<{ version: string; modelSlug: string }> {
+    if (this.disposed || this.disposing) {
+      return Promise.reject(new Error("GeoAiWorkerClient has been disposed."));
+    }
+    if (this.workerError) {
+      // Recreate the worker after a startup or runtime crash so retries can recover.
+      this.worker = this.spawnWorker();
+      this.workerError = null;
+    }
+    return this.send(
+      {
+        type: "init",
+        wasmModuleUrl: this.wasmModuleUrl,
+        wasmBinaryUrl: this.wasmBinaryUrl,
+        modelSlug,
+        weights,
+      },
+      [weights.buffer],
+    );
   }
 
   /** Loads MobileSAM (or another SAM variant) safetensors bytes into the worker session. */
@@ -111,25 +149,8 @@ export class GeoAiWorkerClient {
     weights: Uint8Array,
     modelSlug = "mobile-sam",
   ): Promise<{ version: string; modelSlug: string }> {
-    if (this.disposed || this.disposing) {
-      throw new Error("GeoAiWorkerClient has been disposed.");
-    }
-    if (this.workerError) {
-      // Recreate the worker after a startup or runtime crash so retries can recover.
-      this.worker = this.spawnWorker();
-      this.workerError = null;
-    }
     const copy = new Uint8Array(weights);
-    return this.send(
-      {
-        type: "init",
-        wasmModuleUrl: this.wasmModuleUrl,
-        wasmBinaryUrl: this.wasmBinaryUrl,
-        modelSlug,
-        weights: copy,
-      },
-      [copy.buffer],
-    );
+    return this.initOwned(copy, modelSlug);
   }
 
   /** Fetches safetensors weights from `weightsUrl`, optionally verifies SHA-256, and initializes the worker session. */
@@ -169,7 +190,8 @@ export class GeoAiWorkerClient {
         );
       }
     }
-    return this.init(bytes, modelSlug);
+    // Transfer the freshly fetched buffer directly to avoid doubling peak memory.
+    return this.initOwned(bytes, modelSlug);
   }
 
   /** Encodes an interleaved RGB tile once inside the worker and caches its embeddings. */
@@ -230,7 +252,14 @@ export class GeoAiWorkerClient {
     this.disposing = true;
     try {
       if (!this.workerError) {
-        await this.send({ type: "dispose" }, [], true);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.send({ type: "dispose" }, [], true),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 150);
+          }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
       }
     } catch {
       // Ignore worker shutdown race errors.

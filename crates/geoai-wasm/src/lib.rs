@@ -64,7 +64,7 @@ impl GeoAiSession {
     #[wasm_bindgen(js_name = setTile)]
     pub fn set_tile(
         &mut self,
-        rgb_bytes: &[u8],
+        rgb_bytes: Vec<u8>,
         width: usize,
         height: usize,
         geotransform: &[f64],
@@ -85,7 +85,7 @@ impl GeoAiSession {
     #[wasm_bindgen(js_name = setCogBytes)]
     pub fn set_cog_bytes(
         &mut self,
-        tif_bytes: &[u8],
+        tif_bytes: Vec<u8>,
         bands: Option<Vec<usize>>,
     ) -> Result<String, JsValue> {
         let parsed_bands: Option<[usize; 3]> = match bands {
@@ -114,7 +114,7 @@ impl GeoAiSession {
     #[wasm_bindgen(js_name = segmentCogBytes)]
     pub fn segment_cog_bytes(
         &mut self,
-        tif_bytes: &[u8],
+        tif_bytes: Vec<u8>,
         prompts_json: &str,
     ) -> Result<String, JsValue> {
         let input: PromptsInput = serde_json::from_str(prompts_json)

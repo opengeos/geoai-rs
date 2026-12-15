@@ -12,6 +12,11 @@ import type {
 
 export type ExecutionMode = "wasm" | "backend";
 
+const DEFAULT_MOBILESAM_WEIGHTS_URL =
+  "https://huggingface.co/lmz/candle-sam/resolve/8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97/mobile_sam-tiny-vitt.safetensors";
+const DEFAULT_MOBILESAM_WEIGHTS_SHA256 =
+  "5ad43a841b57cc798e2837e251c15aa9f602868a1780d195459383d117784cf7";
+
 export interface GeoAiControlOptions {
   /** Initial execution mode ("wasm" runs MobileSAM in a browser Web Worker; "backend" calls backendUrl). */
   mode?: ExecutionMode;
@@ -21,6 +26,8 @@ export interface GeoAiControlOptions {
   wasmBinaryUrl?: string;
   /** Default MobileSAM safetensors weights URL for browser loading. */
   weightsUrl?: string;
+  /** Optional expected SHA-256 hex digest for `weightsUrl` (defaults to the pinned MobileSAM hash when using the default URL). */
+  weightsSha256?: string;
   /** Optional local or remote geoai HTTP endpoint (used in "backend" mode). */
   backendUrl?: string;
   /** Whether the control panel starts expanded. */
@@ -50,9 +57,13 @@ export class GeoAiControl implements MapLibreControlLike {
   private wasmModuleUrl: string;
   private wasmBinaryUrl?: string;
   private weightsUrl: string;
+  private weightsSha256?: string;
   private backendUrl: string;
   private collapsed: boolean;
   private promptActive = false;
+  private modelLoaded = false;
+  private initInFlight: Promise<boolean> | null = null;
+  private encodeInFlight = false;
 
   private client: GeoAiWorkerClient | null = null;
   private points: Array<[number, number]> = [];
@@ -66,13 +77,14 @@ export class GeoAiControl implements MapLibreControlLike {
   };
 
   constructor(options: GeoAiControlOptions = {}) {
-    this.mode = options.mode ?? "wasm";
+    this.mode = options.mode === "backend" ? "backend" : "wasm";
     // Relative to js/dist/worker.js so the default resolves to js/pkg/geoai_wasm.js.
     this.wasmModuleUrl = options.wasmModuleUrl ?? "../pkg/geoai_wasm.js";
     this.wasmBinaryUrl = options.wasmBinaryUrl;
-    this.weightsUrl =
-      options.weightsUrl ??
-      "https://huggingface.co/lmz/candle-sam/resolve/8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97/mobile_sam-tiny-vitt.safetensors";
+    this.weightsUrl = options.weightsUrl ?? DEFAULT_MOBILESAM_WEIGHTS_URL;
+    this.weightsSha256 =
+      options.weightsSha256 ??
+      (options.weightsUrl ? undefined : DEFAULT_MOBILESAM_WEIGHTS_SHA256);
     this.backendUrl = options.backendUrl ?? "";
     this.collapsed = options.collapsed ?? true;
   }
@@ -108,7 +120,7 @@ export class GeoAiControl implements MapLibreControlLike {
         <button type="button" class="geoai-btn-clear">Clear</button>
         <button type="button" class="geoai-btn-export">Export GeoJSON</button>
       </div>
-      <div class="geoai-status">Ready (${this.mode} mode). Shift+click adds a background point.</div>
+      <div class="geoai-status"></div>
     `;
 
     const modeSelect = panel.querySelector<HTMLSelectElement>(".geoai-mode");
@@ -142,6 +154,7 @@ export class GeoAiControl implements MapLibreControlLike {
     });
 
     this.statusEl = panel.querySelector<HTMLElement>(".geoai-status");
+    this.setStatus(`Ready (${this.mode} mode). Shift+click adds a background point.`);
     map.getContainer().appendChild(panel);
     this.panel = panel;
     if (this.promptActive) {
@@ -167,9 +180,12 @@ export class GeoAiControl implements MapLibreControlLike {
     this.container?.remove();
     this.panel = null;
     this.container = null;
+    this.statusEl = null;
     this.map = null;
     if (!keepSession) {
       this.promptActive = false;
+      this.modelLoaded = false;
+      this.initInFlight = null;
       this.segmentSeq += 1;
       void this.client?.dispose();
       this.client = null;
@@ -180,8 +196,6 @@ export class GeoAiControl implements MapLibreControlLike {
     return {
       mode: this.mode,
       collapsed: this.collapsed,
-      backendUrl: this.backendUrl,
-      weightsUrl: this.weightsUrl,
     };
   }
 
@@ -215,24 +229,48 @@ export class GeoAiControl implements MapLibreControlLike {
   }
 
   /** Initializes the MobileSAM Web Worker session in browser mode. */
-  async initWasm(): Promise<void> {
+  async initWasm(): Promise<boolean> {
     if (this.mode !== "wasm") {
       this.setStatus(`Backend mode active (${this.backendUrl}).`);
-      return;
+      return false;
     }
-    try {
-      this.setStatus("Loading MobileSAM weights into Web Worker...");
-      if (!this.client) {
-        this.client = new GeoAiWorkerClient({
-          wasmModuleUrl: this.wasmModuleUrl,
-          wasmBinaryUrl: this.wasmBinaryUrl,
-        });
+    if (this.modelLoaded && this.client) {
+      return true;
+    }
+    if (this.initInFlight) {
+      return this.initInFlight;
+    }
+    const run = (async () => {
+      try {
+        this.setStatus("Loading MobileSAM weights into Web Worker...");
+        if (!this.client) {
+          this.client = new GeoAiWorkerClient({
+            wasmModuleUrl: this.wasmModuleUrl,
+            wasmBinaryUrl: this.wasmBinaryUrl,
+          });
+        }
+        const client = this.client;
+        const info = await client.initFromUrl(
+          this.weightsUrl,
+          "mobile-sam",
+          this.weightsSha256,
+        );
+        if (this.client !== client) {
+          return false;
+        }
+        this.modelLoaded = true;
+        this.setStatus(`Loaded ${info.modelSlug} (geoai-wasm ${info.version}).`);
+        return true;
+      } catch (err) {
+        this.modelLoaded = false;
+        this.setStatus(`Model load failed: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      } finally {
+        this.initInFlight = null;
       }
-      const info = await this.client.initFromUrl(this.weightsUrl, "mobile-sam");
-      this.setStatus(`Loaded ${info.modelSlug} (geoai-wasm ${info.version}).`);
-    } catch (err) {
-      this.setStatus(`Model load failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    })();
+    this.initInFlight = run;
+    return run;
   }
 
   /** Captures the current MapLibre canvas into an RGB tile and computes its MobileSAM embedding.
@@ -242,7 +280,7 @@ export class GeoAiControl implements MapLibreControlLike {
    * can be captured reliably even when `preserveDrawingBuffer` is false.
    */
   async encodeCurrentView(): Promise<void> {
-    if (!this.map) return;
+    if (!this.map || this.encodeInFlight) return;
     if (this.mode !== "wasm") {
       this.setStatus("Backend mode encodes tiles on demand.");
       return;
@@ -253,17 +291,23 @@ export class GeoAiControl implements MapLibreControlLike {
       this.setStatus("Reset map bearing and pitch to 0 before encoding the view.");
       return;
     }
-    if (!this.client) {
-      await this.initWasm();
-    }
-    if (!this.client) return;
-
+    this.encodeInFlight = true;
     try {
+      if (!this.modelLoaded || !this.client) {
+        const ok = await this.initWasm();
+        if (!ok) return;
+      }
+      if (!this.map || !this.client || !this.modelLoaded) return;
+
       const map = this.map;
+      const client = this.client;
       const captureRgb = (): { rgb: Uint8Array; width: number; height: number } => {
         const canvas = map.getCanvas();
         const width = canvas.width;
         const height = canvas.height;
+        if (width <= 0 || height <= 0) {
+          throw new Error("Map canvas has zero size.");
+        }
         const offscreen = document.createElement("canvas");
         offscreen.width = width;
         offscreen.height = height;
@@ -296,6 +340,8 @@ export class GeoAiControl implements MapLibreControlLike {
             )
           : captureRgb();
 
+      if (this.map !== map || this.client !== client || !this.modelLoaded) return;
+
       // Project viewport corners to Web Mercator (EPSG:3857) so rows are linear in map y.
       const bounds = map.getBounds();
       const lonToMercX = (lon: number): number => (lon * 20037508.342789244) / 180;
@@ -308,6 +354,9 @@ export class GeoAiControl implements MapLibreControlLike {
       const maxX = lonToMercX(bounds.getEast());
       const minY = latToMercY(bounds.getSouth());
       const maxY = latToMercY(bounds.getNorth());
+      if (!(maxX > minX) || !(maxY > minY)) {
+        throw new Error("Viewport bounds must be non-degenerate and cannot span the antimeridian.");
+      }
       const gt: GeoTransform = [
         minX,
         (maxX - minX) / width,
@@ -321,24 +370,25 @@ export class GeoAiControl implements MapLibreControlLike {
       this.points = [];
       this.bgPoints = [];
       this.setStatus(`Encoding ${width}x${height} view in Web Worker...`);
-      await this.client.setTile(rgb, width, height, gt, "EPSG:3857");
+      await client.setTile(rgb, width, height, gt, "EPSG:3857");
+      if (this.client !== client) return;
       this.setStatus("View encoded. Click on the map to segment objects.");
     } catch (err) {
       this.setStatus(`Encode failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.encodeInFlight = false;
     }
   }
 
   private async handleMapClick(event: MapLibreMouseEvent): Promise<void> {
     const coord: [number, number] = [event.lngLat.lng, event.lngLat.lat];
-    if (event.originalEvent.shiftKey) {
-      this.bgPoints.push(coord);
-    } else {
-      this.points.push(coord);
-    }
+    const isBg = Boolean(event.originalEvent.shiftKey);
+    const nextPoints = isBg ? [...this.points] : [...this.points, coord];
+    const nextBgPoints = isBg ? [...this.bgPoints, coord] : [...this.bgPoints];
 
     const prompts: GeoAiPrompts = {
-      points: [...this.points],
-      bg_points: [...this.bgPoints],
+      points: nextPoints,
+      bg_points: nextBgPoints,
       prompt_space: "map",
       prompt_crs: "EPSG:4326",
       dst_crs: "EPSG:4326",
@@ -355,6 +405,8 @@ export class GeoAiControl implements MapLibreControlLike {
       if (seq !== this.segmentSeq) {
         return;
       }
+      this.points = nextPoints;
+      this.bgPoints = nextBgPoints;
       this.lastResult = fc;
       this.renderGeoJson(fc);
       this.setStatus(`Segmented ${fc.features.length} feature(s).`);
@@ -367,7 +419,7 @@ export class GeoAiControl implements MapLibreControlLike {
   }
 
   private async runWasmSegment(prompts: GeoAiPrompts): Promise<GeoAiFeatureCollection> {
-    if (!this.client) {
+    if (!this.client || !this.modelLoaded) {
       throw new Error("Load the model and encode the view first.");
     }
     return this.client.segment(prompts);
