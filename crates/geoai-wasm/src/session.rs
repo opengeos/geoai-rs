@@ -92,6 +92,148 @@ fn default_min_area_px() -> usize {
     100
 }
 
+pub(crate) struct DecodedCog {
+    pub tile: ImageTile,
+    pub valid: Vec<bool>,
+    pub crs: SpatialRef,
+    pub info: Value,
+}
+
+pub(crate) fn decode_cog_bytes_to_rgb(
+    tif_bytes: Vec<u8>,
+    bands: Option<[usize; 3]>,
+    max_edge: usize,
+) -> std::result::Result<DecodedCog, String> {
+    let mut lazy = terrio::memory::open_raster_lazy_bytes(tif_bytes, "input.tif")
+        .map_err(|e| format!("failed to decode GeoTIFF bytes: {e}"))?;
+    let base_w = lazy.width();
+    let base_h = lazy.height();
+    let base_gt = GeoTransform(lazy.geo_transform());
+    let band_count = lazy.band_count();
+    if band_count == 0 {
+        return Err("GeoTIFF has no bands".into());
+    }
+
+    // In 32-bit WebAssembly, select the finest valid overview at or below `max_edge` so
+    // large COGs stay within WASM linear memory.
+    let (overview, width, height, gt) = if base_w.max(base_h) > max_edge {
+        let overviews = lazy.overviews();
+        if let Some((idx, &(ow, oh))) = overviews
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= max_edge)
+            .max_by_key(|&(_, &(ow, oh))| ow.max(oh))
+            .or_else(|| {
+                overviews
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= 2048)
+                    .min_by_key(|&(_, &(ow, oh))| ow.max(oh))
+            })
+        {
+            let sx = base_w as f64 / ow as f64;
+            let sy = base_h as f64 / oh as f64;
+            let c = base_gt.0;
+            (
+                Some(idx),
+                ow,
+                oh,
+                GeoTransform([c[0], c[1] * sx, c[2] * sy, c[3], c[4] * sx, c[5] * sy]),
+            )
+        } else if base_w.max(base_h) <= 2048 {
+            (None, base_w, base_h, base_gt)
+        } else {
+            return Err(format!(
+                "GeoTIFF is {base_w}x{base_h} with no overview at or below 2048 px; add overviews (for example with gdaladdo) or use a smaller raster"
+            ));
+        }
+    } else {
+        (None, base_w, base_h, base_gt)
+    };
+    let chosen = match bands {
+        Some(b) => b,
+        None if band_count >= 3 => [1, 2, 3],
+        None => [1, 1, 1],
+    };
+    for b in chosen {
+        if b == 0 || b > band_count {
+            return Err(format!(
+                "band {b} is out of range (GeoTIFF has {band_count} band(s))"
+            ));
+        }
+    }
+
+    let mut unique_bands: Vec<usize> = Vec::with_capacity(3);
+    let mut map_idx = [0usize; 3];
+    for (slot, b) in chosen.into_iter().enumerate() {
+        if let Some(pos) = unique_bands.iter().position(|&u| u == b) {
+            map_idx[slot] = pos;
+        } else {
+            map_idx[slot] = unique_bands.len();
+            unique_bands.push(b);
+        }
+    }
+
+    let opts = FloatReadOptions {
+        bands: unique_bands.clone(),
+        overview,
+        unscale: false,
+    };
+    let data = lazy
+        .read_window_f32(Window::new(0, 0, width, height), &opts)
+        .map_err(|e| format!("failed reading raster window: {e}"))?;
+    let n = width
+        .checked_mul(height)
+        .ok_or_else(|| "raster dimensions overflow".to_string())?;
+    let required_len = unique_bands
+        .len()
+        .checked_mul(n)
+        .ok_or_else(|| "raster band buffer size overflow".to_string())?;
+    if data.len() < required_len {
+        return Err(format!(
+            "truncated raster data: got {} floats, expected at least {required_len}",
+            data.len()
+        ));
+    }
+    let band_slice = |idx: usize| &data[idx * n..(idx + 1) * n];
+    let stretch = if lazy.data_type() == DataType::U8 {
+        BandStretch::PassThroughU8
+    } else {
+        BandStretch::default()
+    };
+    let (rgb, valid) = normalize_rgb_f32(
+        [
+            band_slice(map_idx[0]),
+            band_slice(map_idx[1]),
+            band_slice(map_idx[2]),
+        ],
+        width,
+        height,
+        stretch,
+    )
+    .map_err(|e| format!("RGB normalization failed: {e}"))?;
+
+    let crs = lazy.crs();
+    let tile =
+        ImageTile::new(width, height, rgb, gt).map_err(|e| format!("invalid image tile: {e}"))?;
+    let (min_x, min_y, max_x, max_y) = gt.bounds(width, height);
+    let info = json!({
+        "width": width,
+        "height": height,
+        "bands": band_count,
+        "crs_label": crs.label(),
+        "crs_authority": crs.authority_code(),
+        "geotransform": gt.0,
+        "bounds": [min_x, min_y, max_x, max_y],
+    });
+    Ok(DecodedCog {
+        tile,
+        valid,
+        crs,
+        info,
+    })
+}
+
 struct ActiveTile<E> {
     embeddings: E,
     transform: GeoTransform,
@@ -175,132 +317,23 @@ impl<S: Segmenter> Session<S> {
         tif_bytes: Vec<u8>,
         bands: Option<[usize; 3]>,
     ) -> std::result::Result<Value, String> {
-        let mut lazy = terrio::memory::open_raster_lazy_bytes(tif_bytes, "input.tif")
-            .map_err(|e| format!("failed to decode GeoTIFF bytes: {e}"))?;
-        let base_w = lazy.width();
-        let base_h = lazy.height();
-        let base_gt = GeoTransform(lazy.geo_transform());
-        let band_count = lazy.band_count();
-        if band_count == 0 {
-            return Err("GeoTIFF has no bands".into());
-        }
-
-        // In 32-bit WebAssembly, select the finest valid overview at or below 2048 px so
-        // multi-gigapixel COGs stay within WASM linear memory (SAM resizes to 1024 px).
-        let (overview, width, height, gt) = if base_w.max(base_h) > 2048 {
-            let overviews = lazy.overviews();
-            if let Some((idx, &(ow, oh))) = overviews
-                .iter()
-                .enumerate()
-                .filter(|&(_, &(ow, oh))| ow > 0 && oh > 0 && ow.max(oh) <= 2048)
-                .max_by_key(|&(_, &(ow, oh))| ow.max(oh))
-            {
-                let sx = base_w as f64 / ow as f64;
-                let sy = base_h as f64 / oh as f64;
-                let c = base_gt.0;
-                (
-                    Some(idx),
-                    ow,
-                    oh,
-                    GeoTransform([c[0], c[1] * sx, c[2] * sy, c[3], c[4] * sx, c[5] * sy]),
-                )
-            } else {
-                return Err(format!(
-                    "GeoTIFF is {base_w}x{base_h} with no overview at or below 2048 px; add overviews (for example with gdaladdo) or use a smaller raster"
-                ));
-            }
-        } else {
-            (None, base_w, base_h, base_gt)
-        };
-        let chosen = match bands {
-            Some(b) => b,
-            None if band_count >= 3 => [1, 2, 3],
-            None => [1, 1, 1],
-        };
-        for b in chosen {
-            if b == 0 || b > band_count {
-                return Err(format!(
-                    "band {b} is out of range (GeoTIFF has {band_count} band(s))"
-                ));
-            }
-        }
-
-        let mut unique_bands: Vec<usize> = Vec::with_capacity(3);
-        let mut map_idx = [0usize; 3];
-        for (slot, b) in chosen.into_iter().enumerate() {
-            if let Some(pos) = unique_bands.iter().position(|&u| u == b) {
-                map_idx[slot] = pos;
-            } else {
-                map_idx[slot] = unique_bands.len();
-                unique_bands.push(b);
-            }
-        }
-
-        let opts = FloatReadOptions {
-            bands: unique_bands.clone(),
-            overview,
-            unscale: false,
-        };
-        let data = lazy
-            .read_window_f32(Window::new(0, 0, width, height), &opts)
-            .map_err(|e| format!("failed reading raster window: {e}"))?;
-        let n = width
-            .checked_mul(height)
-            .ok_or_else(|| "raster dimensions overflow".to_string())?;
-        let required_len = unique_bands
-            .len()
-            .checked_mul(n)
-            .ok_or_else(|| "raster band buffer size overflow".to_string())?;
-        if data.len() < required_len {
-            return Err(format!(
-                "truncated raster data: got {} floats, expected at least {required_len}",
-                data.len()
-            ));
-        }
-        let band_slice = |idx: usize| &data[idx * n..(idx + 1) * n];
-        let stretch = if lazy.data_type() == DataType::U8 {
-            BandStretch::PassThroughU8
-        } else {
-            BandStretch::default()
-        };
-        let (rgb, valid) = normalize_rgb_f32(
-            [
-                band_slice(map_idx[0]),
-                band_slice(map_idx[1]),
-                band_slice(map_idx[2]),
-            ],
-            width,
-            height,
-            stretch,
-        )
-        .map_err(|e| format!("RGB normalization failed: {e}"))?;
-
-        let crs = lazy.crs();
-        let tile = ImageTile::new(width, height, rgb, gt)
-            .map_err(|e| format!("invalid image tile: {e}"))?;
-        let (min_x, min_y, max_x, max_y) = gt.bounds(width, height);
+        let decoded = decode_cog_bytes_to_rgb(tif_bytes, bands, 2048)?;
+        let width = decoded.tile.width();
+        let height = decoded.tile.height();
+        let gt = *decoded.tile.transform();
         let embeddings = self
             .segmenter
-            .encode_tile(&tile)
+            .encode_tile(&decoded.tile)
             .map_err(|e| format!("image encoding failed: {e}"))?;
-        let info = json!({
-            "width": width,
-            "height": height,
-            "bands": band_count,
-            "crs_label": crs.label(),
-            "crs_authority": crs.authority_code(),
-            "geotransform": gt.0,
-            "bounds": [min_x, min_y, max_x, max_y],
-        });
         self.active = Some(ActiveTile {
             embeddings,
             transform: gt,
-            crs,
+            crs: decoded.crs,
             width,
             height,
-            valid,
+            valid: decoded.valid,
         });
-        Ok(info)
+        Ok(decoded.info)
     }
 
     /// Runs prompt decoding on the currently cached tile and returns a GeoJSON FeatureCollection string.
@@ -595,7 +628,7 @@ fn build_pixel_prompts(
         .collect()
 }
 
-fn masks_to_geojson(
+pub(crate) fn masks_to_geojson(
     masks: &[Mask],
     transform: &GeoTransform,
     crs: &SpatialRef,
@@ -690,7 +723,7 @@ fn masks_to_geojson(
     String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in GeoJSON: {e}"))
 }
 
-fn mask_to_raster_dataset(
+pub(crate) fn mask_to_raster_dataset(
     mask: &Mask,
     transform: &GeoTransform,
     crs: &SpatialRef,
@@ -720,7 +753,7 @@ fn mask_to_raster_dataset(
     ds
 }
 
-fn terrio_geom_to_geo_polygons(geom: &Geometry) -> Vec<Polygon<f64>> {
+pub(crate) fn terrio_geom_to_geo_polygons(geom: &Geometry) -> Vec<Polygon<f64>> {
     let close_coords = |mut coords: Vec<GeoCoord<f64>>| {
         if let (Some(&first), Some(&last)) = (coords.first(), coords.last())
             && first != last
@@ -765,7 +798,7 @@ fn terrio_geom_to_geo_polygons(geom: &Geometry) -> Vec<Polygon<f64>> {
     }
 }
 
-fn geo_polygon_to_terrio(poly: &Polygon<f64>) -> Geometry {
+pub(crate) fn geo_polygon_to_terrio(poly: &Polygon<f64>) -> Geometry {
     let to_ring = |ls: &LineString<f64>| {
         let coords =
             ls.0.iter()

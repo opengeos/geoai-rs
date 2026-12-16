@@ -66,6 +66,30 @@ export interface GeoAiFeatureCollection {
   features: GeoAiFeature[];
 }
 
+/** Progress event emitted while streaming model weights in `GeoAiWorkerClient.initFromUrl`. */
+export interface InitFromUrlProgress {
+  /** Number of bytes received so far. */
+  loaded: number;
+  /** Total expected byte length from `Content-Length`, or `null` when unknown. */
+  total: number | null;
+}
+
+/** Optional download, cancellation, and caching controls for `GeoAiWorkerClient.initFromUrl`. */
+export interface InitFromUrlOptions {
+  /** Optional `AbortSignal` to cancel the weight download before worker initialization. */
+  signal?: AbortSignal;
+  /** Optional streaming download progress callback. */
+  onProgress?: (progress: InitFromUrlProgress) => void;
+  /**
+   * Optional Web Cache API cache name (for example `"geoai-weights-v1"`).
+   *
+   * Requires `expectedSha256`: weights are only read from or written to the Cache API when an
+   * expected SHA-256 digest is supplied and verified, preventing stale or unverified mutable URLs
+   * from persisting indefinitely.
+   */
+  cacheName?: string;
+}
+
 /** Minimal interface matching the wasm-bindgen generated module. */
 export interface GeoAiWasmSessionLike {
   setTile(
