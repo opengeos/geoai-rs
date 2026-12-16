@@ -162,40 +162,51 @@ pub fn auto_mask_tile_with_valid<S: Segmenter>(
         stability_score_offset: config.stability_score_offset,
     };
 
-    let mut candidates = Vec::new();
-    for prompt in grid {
-        if let (
-            Some(valid),
-            PixelPrompt::Point {
-                col,
-                row,
-                foreground: _,
-            },
-        ) = (valid_mask, prompt)
-        {
-            let c = (col.floor() as usize).min(tile.width() - 1);
-            let r = (row.floor() as usize).min(tile.height() - 1);
-            if !valid[r * tile.width() + c] {
-                continue;
-            }
-        }
-        let masks = segmenter.decode(&embeddings, &[prompt], &decode_opts)?;
-        for mut mask in masks {
-            if !mask.score().is_finite() || mask.score() < config.pred_iou_thresh {
-                continue;
-            }
-            if let Some(stab) = mask.stability_score()
-                && (!stab.is_finite() || stab < config.stability_score_thresh)
+    let valid_prompts: Vec<PixelPrompt> = grid
+        .into_iter()
+        .filter(|prompt| {
+            if let (
+                Some(valid),
+                PixelPrompt::Point {
+                    col,
+                    row,
+                    foreground: _,
+                },
+            ) = (valid_mask, *prompt)
             {
-                continue;
+                let c = (col.floor() as usize).min(tile.width() - 1);
+                let r = (row.floor() as usize).min(tile.height() - 1);
+                valid[r * tile.width() + c]
+            } else {
+                true
             }
-            if let Some(valid) = valid_mask {
-                mask.apply_valid_mask(valid)?;
+        })
+        .collect();
+
+    const AUTO_MASK_DECODE_CHUNK: usize = 8;
+    let mut candidates = Vec::new();
+    for chunk in valid_prompts.chunks(AUTO_MASK_DECODE_CHUNK) {
+        let groups: Vec<&[PixelPrompt]> = chunk.iter().map(std::slice::from_ref).collect();
+        let batched = segmenter.decode_batch(&embeddings, &groups, &decode_opts)?;
+        for masks in batched {
+            for mut mask in masks {
+                if !mask.score().is_finite() || mask.score() < config.pred_iou_thresh {
+                    continue;
+                }
+                if let Some(stab) = mask.stability_score()
+                    && (!stab.is_finite() || stab < config.stability_score_thresh)
+                {
+                    continue;
+                }
+                if let Some(valid) = valid_mask {
+                    mask.apply_valid_mask(valid)?;
+                }
+                if mask.area() < config.min_mask_region_area {
+                    continue;
+                }
+                mask.clear_low_res_logits();
+                candidates.push(mask);
             }
-            if mask.area() < config.min_mask_region_area {
-                continue;
-            }
-            candidates.push(mask);
         }
     }
 

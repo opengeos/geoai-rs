@@ -114,12 +114,63 @@ pub trait ModelProvider {
     }
 }
 
-/// Access policy enforced across MCP tool invocations.
+/// Access policy enforced across MCP tool invocations, with configured directory roots
+/// pre-canonicalized once at server construction time.
 #[derive(Debug, Clone)]
 pub(crate) struct AccessPolicy {
-    pub output_dir: Option<PathBuf>,
-    pub input_dirs: Vec<PathBuf>,
+    pub output_dir: Option<std::result::Result<PathBuf, String>>,
+    pub input_dirs: Vec<std::result::Result<PathBuf, String>>,
     pub allow_remote: bool,
+}
+
+fn canonicalize_policy_dir(dir: &Path, label: &str) -> std::result::Result<PathBuf, String> {
+    let canonical = dir
+        .canonicalize()
+        .map_err(|e| format!("invalid configured {label} `{}`: {e}", dir.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "configured {label} `{}` is not a directory",
+            dir.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+impl AccessPolicy {
+    pub(crate) fn from_config_eager(config: &crate::ServerConfig) -> Self {
+        Self {
+            output_dir: config
+                .output_dir
+                .as_deref()
+                .map(|d| canonicalize_policy_dir(d, "output_dir")),
+            input_dirs: config
+                .input_dirs
+                .iter()
+                .map(|d| canonicalize_policy_dir(d, "input_dir"))
+                .collect(),
+            allow_remote: config.allow_remote,
+        }
+    }
+
+    pub(crate) fn try_from_config(config: &crate::ServerConfig) -> std::io::Result<Self> {
+        let output_dir = match config.output_dir.as_deref() {
+            Some(d) => Some(Ok(canonicalize_policy_dir(d, "output_dir").map_err(
+                |msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg),
+            )?)),
+            None => None,
+        };
+        let mut input_dirs = Vec::with_capacity(config.input_dirs.len());
+        for d in &config.input_dirs {
+            let canon = canonicalize_policy_dir(d, "input_dir")
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+            input_dirs.push(Ok(canon));
+        }
+        Ok(Self {
+            output_dir,
+            input_dirs,
+            allow_remote: config.allow_remote,
+        })
+    }
 }
 
 #[cfg(feature = "candle")]
@@ -1527,36 +1578,47 @@ fn parse_crs(raw: Option<&str>) -> std::result::Result<Option<SpatialRef>, Strin
         .transpose()
 }
 
-fn validate_output_path(path: &str, allowed_dir: Option<&Path>) -> std::result::Result<(), String> {
-    let Some(base) = allowed_dir else {
-        return Ok(());
+fn path_to_utf8_string(path: PathBuf, label: &str) -> std::result::Result<String, String> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| format!("resolved {label} is not valid UTF-8"))
+}
+
+fn validate_output_path(
+    path: &str,
+    allowed_dir: Option<&std::result::Result<PathBuf, String>>,
+) -> std::result::Result<String, String> {
+    let Some(base_res) = allowed_dir else {
+        return Ok(path.to_string());
     };
-    let canonical_base = base
-        .canonicalize()
-        .map_err(|e| format!("invalid configured output_dir `{}`: {e}", base.display()))?;
+    let canonical_base = base_res.as_ref().map_err(Clone::clone)?;
     let target = Path::new(path);
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("output_path `{path}` must include a file name"))?;
     let resolved_parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .canonicalize()
         .map_err(|e| format!("output directory for `{path}` does not exist: {e}"))?;
-    if !resolved_parent.starts_with(&canonical_base) {
+    if !resolved_parent.starts_with(canonical_base) {
         return Err(format!(
             "output_path `{path}` is outside the configured output directory `{}`",
             canonical_base.display()
         ));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
+    let resolved_target = resolved_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "output_path `{path}` cannot target a symbolic link when output_dir is set"
             ));
         }
-        let canonical_target = target
+        let canonical_target = resolved_target
             .canonicalize()
             .map_err(|e| format!("failed to resolve output_path `{path}`: {e}"))?;
-        if !canonical_target.starts_with(&canonical_base) {
+        if !canonical_target.starts_with(canonical_base) {
             return Err(format!(
                 "output_path `{path}` resolves outside the configured output directory `{}`",
                 canonical_base.display()
@@ -1568,11 +1630,11 @@ fn validate_output_path(path: &str, allowed_dir: Option<&Path>) -> std::result::
     let mut sidecars: Vec<PathBuf> = Vec::new();
     if lower.ends_with(".shp") {
         for ext in ["dbf", "shx", "prj", "cpg"] {
-            sidecars.push(target.with_extension(ext));
+            sidecars.push(resolved_target.with_extension(ext));
         }
     } else if lower.ends_with(".gpkg") {
         for suffix in ["-wal", "-shm"] {
-            let mut os = target.as_os_str().to_os_string();
+            let mut os = resolved_target.as_os_str().to_os_string();
             os.push(suffix);
             sidecars.push(PathBuf::from(os));
         }
@@ -1587,7 +1649,7 @@ fn validate_output_path(path: &str, allowed_dir: Option<&Path>) -> std::result::
             ));
         }
     }
-    Ok(())
+    path_to_utf8_string(resolved_target, "output_path")
 }
 
 const MAX_MCP_TILE_SIZE: usize = 4096;
@@ -1618,7 +1680,7 @@ fn validate_input_path(
     path: &str,
     policy: &AccessPolicy,
     allow_remote_uri: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<String, String> {
     if path.starts_with("/vsi") && (!policy.allow_remote || !policy.input_dirs.is_empty()) {
         return Err(format!(
             "virtual filesystem path `{path}` is disallowed when --no-remote or --input-dir is configured"
@@ -1635,10 +1697,10 @@ fn validate_input_path(
                 "remote raster URI `{path}` is disallowed when --no-remote is enabled"
             ));
         }
-        return Ok(());
+        return Ok(path.to_string());
     }
     if policy.input_dirs.is_empty() {
-        return Ok(());
+        return Ok(path.to_string());
     }
     if is_file_uri(path) {
         return Err(format!(
@@ -1649,11 +1711,9 @@ fn validate_input_path(
         .canonicalize()
         .map_err(|e| format!("failed to resolve input path `{path}`: {e}"))?;
     let mut allowed = false;
-    for dir in &policy.input_dirs {
-        let canonical_root = dir
-            .canonicalize()
-            .map_err(|e| format!("invalid configured input_dir `{}`: {e}", dir.display()))?;
-        if canonical_target.starts_with(&canonical_root) {
+    for dir_res in &policy.input_dirs {
+        let canonical_root = dir_res.as_ref().map_err(Clone::clone)?;
+        if canonical_target.starts_with(canonical_root) {
             allowed = true;
             break;
         }
@@ -1663,7 +1723,7 @@ fn validate_input_path(
             "input path `{path}` is outside the configured --input-dir allowlist"
         ));
     }
-    Ok(())
+    path_to_utf8_string(canonical_target, "input_path")
 }
 
 /// Executes a single MCP tool call and returns a JSON payload string or an error message.
@@ -1674,7 +1734,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
     tile_cache: &mut TileEmbeddingCache<<P::Segmenter as Segmenter>::Embeddings>,
     policy: &AccessPolicy,
 ) -> std::result::Result<Value, String> {
-    let allowed_output_dir = policy.output_dir.as_deref();
+    let allowed_output_dir = policy.output_dir.as_ref();
     match name {
         "list_models" => {
             if let Some(obj) = arguments.as_object()
@@ -1693,9 +1753,9 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "inspect_raster" => {
             let args: InspectRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid inspect_raster arguments: {e}"))?;
-            validate_input_path(&args.raster_path, policy, true)?;
-            let raster = GeoRaster::open(&args.raster_path)
-                .map_err(|e| format!("failed to open raster `{}`: {e}", args.raster_path))?;
+            let raster_path = validate_input_path(&args.raster_path, policy, true)?;
+            let raster = GeoRaster::open(&raster_path)
+                .map_err(|e| format!("failed to open raster `{raster_path}`: {e}"))?;
             let info = raster.info();
             let grid_cfg = TileGridConfig {
                 tile_size: args.tile_size,
@@ -1715,13 +1775,17 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "segment_prompts" => {
             let args: SegmentPromptsArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid segment_prompts arguments: {e}"))?;
-            validate_input_path(&args.raster_path, policy, true)?;
-            if let Some(ref vector_path) = args.prompts_file {
-                validate_input_path(vector_path, policy, false)?;
-            }
-            if let Some(ref w) = args.weights {
-                validate_input_path(w, policy, false)?;
-            }
+            let raster_path = validate_input_path(&args.raster_path, policy, true)?;
+            let prompts_file = args
+                .prompts_file
+                .as_deref()
+                .map(|p| validate_input_path(p, policy, false))
+                .transpose()?;
+            let weights = args
+                .weights
+                .as_deref()
+                .map(|w| validate_input_path(w, policy, false))
+                .transpose()?;
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
@@ -1754,9 +1818,9 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             }
 
             let mut prompt_crs = parse_crs(args.prompt_crs.as_deref())?;
-            if let Some(ref vector_path) = args.prompts_file {
-                let raster = GeoRaster::open(&args.raster_path)
-                    .map_err(|e| format!("failed to open raster `{}`: {e}", args.raster_path))?;
+            if let Some(ref vector_path) = prompts_file {
+                let raster = GeoRaster::open(&raster_path)
+                    .map_err(|e| format!("failed to open raster `{raster_path}`: {e}"))?;
                 let raster_crs = raster.crs();
                 let mut combined = match &prompt_crs {
                     Some(crs) => geoai::reproject_prompts(&prompts, crs, &raster_crs)
@@ -1779,14 +1843,16 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 );
             }
 
-            if let Some(ref out_path) = args.output_path {
-                validate_output_path(out_path, allowed_output_dir)?;
-            }
+            let output_path = args
+                .output_path
+                .as_deref()
+                .map(|p| validate_output_path(p, allowed_output_dir))
+                .transpose()?;
 
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let dst_crs = parse_crs(args.dst_crs.as_deref())?;
 
-            let mut req = SegmentRequest::new(args.raster_path, prompts);
+            let mut req = SegmentRequest::new(raster_path, prompts);
             req.prompt_crs = prompt_crs;
             req.read = RasterReadConfig {
                 bands: args.bands,
@@ -1808,7 +1874,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 ..VectorizeOptions::default()
             };
 
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let weights_path = weights.as_deref().map(PathBuf::from);
             let (model_key, segmenter) = provider.load_segmenter(
                 &args.model,
                 weights_path.as_deref(),
@@ -1819,13 +1885,13 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 .map_err(|e| format!("segmentation failed: {e}"))?;
             let output = cached_out.output;
 
-            if let Some(ref out_path) = args.output_path {
+            if let Some(ref out_path) = output_path {
                 output
                     .write_output(out_path)
                     .map_err(|e| format!("failed to write output `{out_path}`: {e}"))?;
             }
 
-            let include_geojson = args.include_geojson.unwrap_or(args.output_path.is_none());
+            let include_geojson = args.include_geojson.unwrap_or(output_path.is_none());
             let mut resp = json!({
                 "feature_count": output.layer.features.len(),
                 "tile_count": output.tile_count,
@@ -1849,10 +1915,12 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "auto_mask_raster" => {
             let args: AutoMaskRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid auto_mask_raster arguments: {e}"))?;
-            validate_input_path(&args.raster_path, policy, true)?;
-            if let Some(ref w) = args.weights {
-                validate_input_path(w, policy, false)?;
-            }
+            let raster_path = validate_input_path(&args.raster_path, policy, true)?;
+            let weights = args
+                .weights
+                .as_deref()
+                .map(|w| validate_input_path(w, policy, false))
+                .transpose()?;
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
@@ -1865,13 +1933,13 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                     args.points_per_side
                 ));
             }
-            validate_output_path(&args.output_path, allowed_output_dir)?;
+            let output_path = validate_output_path(&args.output_path, allowed_output_dir)?;
 
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let dst_crs = parse_crs(args.dst_crs.as_deref())?;
 
-            let mut req = AutoMaskRequest::new(args.raster_path);
+            let mut req = AutoMaskRequest::new(raster_path);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
             req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
@@ -1900,7 +1968,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 ..VectorizeOptions::default()
             };
 
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let weights_path = weights.as_deref().map(PathBuf::from);
             let (_model_key, segmenter) = provider.load_segmenter(
                 &args.model,
                 weights_path.as_deref(),
@@ -1910,8 +1978,8 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             let output =
                 auto_mask_raster(segmenter, &req).map_err(|e| format!("auto-mask failed: {e}"))?;
             output
-                .write_output(&args.output_path)
-                .map_err(|e| format!("failed to write output `{}`: {e}", args.output_path))?;
+                .write_output(&output_path)
+                .map_err(|e| format!("failed to write output `{output_path}`: {e}"))?;
 
             let mut resp = json!({
                 "feature_count": output.layer.features.len(),
@@ -1932,24 +2000,28 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "change_detect_rasters" => {
             let args: ChangeDetectRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid change_detect_rasters arguments: {e}"))?;
-            validate_input_path(&args.before_path, policy, true)?;
-            validate_input_path(&args.after_path, policy, true)?;
-            if let Some(ref w) = args.weights {
-                validate_input_path(w, policy, false)?;
-            }
+            let before_path = validate_input_path(&args.before_path, policy, true)?;
+            let after_path = validate_input_path(&args.after_path, policy, true)?;
+            let weights = args
+                .weights
+                .as_deref()
+                .map(|w| validate_input_path(w, policy, false))
+                .transpose()?;
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
                     args.tile_size
                 ));
             }
-            validate_output_path(&args.output_path, allowed_output_dir)?;
-            if let Some(ref poly_path) = args.polygons_path {
-                validate_output_path(poly_path, allowed_output_dir)?;
-            }
+            let output_path = validate_output_path(&args.output_path, allowed_output_dir)?;
+            let polygons_path = args
+                .polygons_path
+                .as_deref()
+                .map(|p| validate_output_path(p, allowed_output_dir))
+                .transpose()?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
-            let mut req = ChangeDetectRequest::new(&args.before_path, &args.after_path);
+            let mut req = ChangeDetectRequest::new(&before_path, &after_path);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
             req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
@@ -1961,19 +2033,19 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 tile_size: args.tile_size,
                 overlap: args.overlap,
             };
-            if args.polygons_path.is_some() {
+            if polygons_path.is_some() {
                 req.threshold = Some(args.threshold);
             }
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
+            let weights_path = weights.as_deref().map(PathBuf::from);
             let out = provider.run_change_detect(
                 &req,
                 &args.model,
                 weights_path.as_deref(),
                 args.device.as_deref(),
             )?;
-            out.write_change_raster(&args.output_path)
-                .map_err(|e| format!("failed to write change map `{}`: {e}", args.output_path))?;
-            let polygon_count = if let Some(ref poly_path) = args.polygons_path {
+            out.write_change_raster(&output_path)
+                .map_err(|e| format!("failed to write change map `{output_path}`: {e}"))?;
+            let polygon_count = if let Some(ref poly_path) = polygons_path {
                 out.write_polygons(poly_path)
                     .map_err(|e| format!("failed to write polygons `{poly_path}`: {e}"))?;
                 out.layer.as_ref().map_or(0, |l| l.features.len())
@@ -1994,27 +2066,31 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "semantic_segment_raster" => {
             let args: SemanticSegmentRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid semantic_segment_raster arguments: {e}"))?;
-            validate_input_path(&args.raster_path, policy, true)?;
-            if let Some(ref w) = args.weights {
-                validate_input_path(w, policy, false)?;
-            }
-            if let Some(ref c) = args.config {
-                validate_input_path(c, policy, false)?;
-            }
+            let raster_path = validate_input_path(&args.raster_path, policy, true)?;
+            let weights = args
+                .weights
+                .as_deref()
+                .map(|w| validate_input_path(w, policy, false))
+                .transpose()?;
+            let config = args
+                .config
+                .as_deref()
+                .map(|c| validate_input_path(c, policy, false))
+                .transpose()?;
             if args.tile_size == 0 || args.tile_size > MAX_MCP_TILE_SIZE {
                 return Err(format!(
                     "tile_size ({}) must be in 1..={MAX_MCP_TILE_SIZE}",
                     args.tile_size
                 ));
             }
-            validate_output_path(&args.output_path, allowed_output_dir)?;
+            let output_path = validate_output_path(&args.output_path, allowed_output_dir)?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
             let dst_crs = parse_crs(args.dst_crs.as_deref())?;
-            let lower_out = args.output_path.to_ascii_lowercase();
+            let lower_out = output_path.to_ascii_lowercase();
             let is_raster_out = lower_out.ends_with(".tif") || lower_out.ends_with(".tiff");
 
-            let mut req = SemanticSegmentRequest::new(&args.raster_path);
+            let mut req = SemanticSegmentRequest::new(&raster_path);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
             req.aoi_crs = aoi_crs;
             req.polygonize = !is_raster_out;
@@ -2036,8 +2112,8 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 dst_crs,
                 ..VectorizeOptions::default()
             };
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
-            let config_path = args.config.as_deref().map(PathBuf::from);
+            let weights_path = weights.as_deref().map(PathBuf::from);
+            let config_path = config.as_deref().map(PathBuf::from);
             let out = provider.run_semantic_segment(
                 &req,
                 args.repo.as_deref(),
@@ -2047,8 +2123,8 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 args.num_classes,
                 args.device.as_deref(),
             )?;
-            out.write_output(&args.output_path)
-                .map_err(|e| format!("failed to write output `{}`: {e}", args.output_path))?;
+            out.write_output(&output_path)
+                .map_err(|e| format!("failed to write output `{output_path}`: {e}"))?;
             Ok(json!({
                 "output_path": args.output_path,
                 "width": out.width,
@@ -2062,13 +2138,17 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "classify_raster" => {
             let args: ClassifyRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid classify_raster arguments: {e}"))?;
-            validate_input_path(&args.raster_path, policy, true)?;
-            if let Some(ref w) = args.weights {
-                validate_input_path(w, policy, false)?;
-            }
-            if let Some(ref t) = args.tokenizer {
-                validate_input_path(t, policy, false)?;
-            }
+            let raster_path = validate_input_path(&args.raster_path, policy, true)?;
+            let weights = args
+                .weights
+                .as_deref()
+                .map(|w| validate_input_path(w, policy, false))
+                .transpose()?;
+            let tokenizer = args
+                .tokenizer
+                .as_deref()
+                .map(|t| validate_input_path(t, policy, false))
+                .transpose()?;
             if args.labels.is_empty() {
                 return Err("classify_raster requires at least one label".into());
             }
@@ -2080,7 +2160,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             }
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
-            let mut req = ClassifyRequest::new(&args.raster_path, args.labels);
+            let mut req = ClassifyRequest::new(&raster_path, args.labels);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
             req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
@@ -2089,8 +2169,8 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 overview: args.overview,
             };
             req.max_size = args.max_size;
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
-            let tokenizer_path = args.tokenizer.as_deref().map(PathBuf::from);
+            let weights_path = weights.as_deref().map(PathBuf::from);
+            let tokenizer_path = tokenizer.as_deref().map(PathBuf::from);
             let out = provider.run_classify(
                 &req,
                 &args.model,
@@ -2118,13 +2198,17 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
         "search_raster" => {
             let args: SearchRasterArgs = serde_json::from_value(arguments)
                 .map_err(|e| format!("invalid search_raster arguments: {e}"))?;
-            validate_input_path(&args.raster_path, policy, true)?;
-            if let Some(ref w) = args.weights {
-                validate_input_path(w, policy, false)?;
-            }
-            if let Some(ref t) = args.tokenizer {
-                validate_input_path(t, policy, false)?;
-            }
+            let raster_path = validate_input_path(&args.raster_path, policy, true)?;
+            let weights = args
+                .weights
+                .as_deref()
+                .map(|w| validate_input_path(w, policy, false))
+                .transpose()?;
+            let tokenizer = args
+                .tokenizer
+                .as_deref()
+                .map(|t| validate_input_path(t, policy, false))
+                .transpose()?;
             if args.query.trim().is_empty() {
                 return Err("search_raster requires a non-empty `query`".into());
             }
@@ -2146,14 +2230,16 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                     args.batch_size
                 ));
             }
-            if let Some(ref out_path) = args.output_path {
-                validate_output_path(out_path, allowed_output_dir)?;
-            }
+            let output_path = args
+                .output_path
+                .as_deref()
+                .map(|p| validate_output_path(p, allowed_output_dir))
+                .transpose()?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
             let dst_crs = parse_crs(args.dst_crs.as_deref())?;
 
-            let mut req = SearchRequest::new(&args.raster_path, &args.query);
+            let mut req = SearchRequest::new(&raster_path, &args.query);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
             req.aoi_crs = aoi_crs;
             req.read = RasterReadConfig {
@@ -2171,8 +2257,8 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             req.dst_crs = dst_crs;
             req.layer_name = args.layer;
 
-            let weights_path = args.weights.as_deref().map(PathBuf::from);
-            let tokenizer_path = args.tokenizer.as_deref().map(PathBuf::from);
+            let weights_path = weights.as_deref().map(PathBuf::from);
+            let tokenizer_path = tokenizer.as_deref().map(PathBuf::from);
             let out = provider.run_search(
                 &req,
                 &args.model,
@@ -2181,7 +2267,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 args.device.as_deref(),
             )?;
 
-            if let Some(ref out_path) = args.output_path {
+            if let Some(ref out_path) = output_path {
                 out.write_vector(out_path)
                     .map_err(|e| format!("failed to write output `{out_path}`: {e}"))?;
             }

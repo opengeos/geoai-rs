@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use geoai_core::{
-    ClassificationScore, Detection, Detector, ImageTile, PixelBox, SemanticMap, SemanticSegmenter,
+    ClassificationScore, Detection, Detector, ImageTile, PixelBox, RasterTile, SemanticMap,
+    SemanticSegmenter,
 };
 use ort::environment::Environment;
 use ort::session::Session;
@@ -64,11 +65,21 @@ impl OrtSemanticSegmenter {
     pub fn metadata(&self) -> &GeoAiOnnxMetadata {
         &self.metadata
     }
-}
 
-impl SemanticSegmenter for OrtSemanticSegmenter {
-    fn segment_semantic(&mut self, tile: &ImageTile) -> geoai_core::Result<SemanticMap> {
-        let (buf, shape) = self.metadata.preprocess_tile(tile)?;
+    /// Runs semantic segmentation directly on an arbitrary-band `f32` [`RasterTile`] (including
+    /// 4-band RGB+NIR or multi-band satellite imagery) using [`GeoAiOnnxMetadata::preprocess_raster_tile`].
+    pub fn segment_raster_tile(&mut self, tile: &RasterTile) -> geoai_core::Result<SemanticMap> {
+        let (buf, shape) = self.metadata.preprocess_raster_tile(tile)?;
+        self.run_preprocessed(buf, shape, tile.width(), tile.height())
+    }
+
+    fn run_preprocessed(
+        &mut self,
+        buf: Vec<f32>,
+        shape: [usize; 4],
+        out_width: usize,
+        out_height: usize,
+    ) -> geoai_core::Result<SemanticMap> {
         let input_name = self
             .session
             .inputs()
@@ -131,7 +142,7 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
         }
 
         let (class_ids, confidences) =
-            logits_to_semantic(logits, num_classes, lw, lh, tile.width(), tile.height());
+            logits_to_semantic(logits, num_classes, lw, lh, out_width, out_height);
         let (out_classes, class_names) = if num_classes == 1 {
             let mut names = self.metadata.class_names(2);
             if self.metadata.id2label.len() == 1
@@ -144,13 +155,20 @@ impl SemanticSegmenter for OrtSemanticSegmenter {
             (num_classes, self.metadata.class_names(num_classes))
         };
         SemanticMap::new(
-            tile.width(),
-            tile.height(),
+            out_width,
+            out_height,
             out_classes,
             class_ids,
             confidences,
             class_names,
         )
+    }
+}
+
+impl SemanticSegmenter for OrtSemanticSegmenter {
+    fn segment_semantic(&mut self, tile: &ImageTile) -> geoai_core::Result<SemanticMap> {
+        let (buf, shape) = self.metadata.preprocess_tile(tile)?;
+        self.run_preprocessed(buf, shape, tile.width(), tile.height())
     }
 }
 

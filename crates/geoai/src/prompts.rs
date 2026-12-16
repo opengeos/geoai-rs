@@ -89,13 +89,37 @@ pub fn load_prompts_from_vector(
 ) -> Result<Vec<Prompt>> {
     let ds = terrio::open_vector(path, &VectorOpenOptions::default())?;
     let mut all_prompts = Vec::new();
-    let is_geojson = path.to_ascii_lowercase().ends_with(".geojson")
+    let has_geojson_ext = path.to_ascii_lowercase().ends_with(".geojson")
         || path.to_ascii_lowercase().ends_with(".json");
-    let geojson_has_declared_crs = if is_geojson {
+    let parsed_json = if has_geojson_ext || starts_with_json_object(path) {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
-            .and_then(|v| v.get("crs").cloned())
+    } else {
+        None
+    };
+    let is_geojson = has_geojson_ext
+        || parsed_json
+            .as_ref()
+            .and_then(|v| v.get("type").and_then(serde_json::Value::as_str))
+            .is_some_and(|t| {
+                matches!(
+                    t,
+                    "FeatureCollection"
+                        | "Feature"
+                        | "Point"
+                        | "MultiPoint"
+                        | "LineString"
+                        | "MultiLineString"
+                        | "Polygon"
+                        | "MultiPolygon"
+                        | "GeometryCollection"
+                )
+            });
+    let geojson_has_declared_crs = if is_geojson {
+        parsed_json
+            .as_ref()
+            .and_then(|v| v.get("crs"))
             .is_some_and(|c| !c.is_null())
     } else {
         false
@@ -216,6 +240,22 @@ pub fn load_prompts_from_vector(
         )));
     }
     Ok(all_prompts)
+}
+
+fn starts_with_json_object(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let slice = buf[..n].strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf[..n]);
+    slice
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{')
 }
 
 fn is_foreground_attr(val: &FieldValue) -> bool {

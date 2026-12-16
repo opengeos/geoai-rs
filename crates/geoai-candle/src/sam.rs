@@ -8,7 +8,7 @@ use candle_transformers::models::segment_anything::{
     mask_decoder::MaskDecoder,
     tiny_vit::{TinyViT, tiny_vit_5m},
 };
-use geoai_core::{ImageTile, Mask, PixelPrompt, SegmentOptions, Segmenter};
+use geoai_core::{ImageTile, Mask, MaskLogits, PixelPrompt, SegmentOptions, Segmenter};
 
 use crate::prompt_encoder::SamPromptEncoder;
 use crate::{CandleError, DevicePreference, Result, SamModel, resolve_device};
@@ -219,6 +219,7 @@ impl CandleSam {
         embeddings: &SamEmbeddings,
         points: &[(f32, f32, bool)],
         box_prompt: Option<[f32; 4]>,
+        mask_input: Option<&MaskLogits>,
         options: &SegmentOptions,
     ) -> Result<Vec<Mask>> {
         let points_tensors = if points.is_empty() {
@@ -242,10 +243,34 @@ impl CandleSam {
             None => None,
         };
 
+        let mask_tensor = match mask_input {
+            Some(logits) => {
+                let expected_side = IMAGE_SIZE / 4;
+                if logits.width() != expected_side || logits.height() != expected_side {
+                    return Err(CandleError::InvalidPrompt(format!(
+                        "mask_input must have dimensions {expected_side}x{expected_side}, got {}x{}",
+                        logits.width(),
+                        logits.height()
+                    )));
+                }
+                if logits.data().iter().any(|v| !v.is_finite()) {
+                    return Err(CandleError::InvalidPrompt(
+                        "mask_input logits must be finite".into(),
+                    ));
+                }
+                Some(Tensor::from_slice(
+                    logits.data(),
+                    (1, 1, expected_side, expected_side),
+                    &self.device,
+                )?)
+            }
+            None => None,
+        };
+
         let (sparse_pe, dense_pe) = self.prompt_encoder.forward(
             points_tensors.as_ref().map(|(c, l)| (c, l)),
             box_tensor.as_ref(),
-            None,
+            mask_tensor.as_ref(),
         )?;
 
         let (low_res_masks, iou_preds) = self.mask_decoder.forward(
@@ -256,6 +281,54 @@ impl CandleSam {
             options.multimask_output,
         )?;
 
+        self.postprocess_decoder_batch(embeddings, &low_res_masks, &iou_preds, options, true)
+            .map(|mut batch| batch.pop().unwrap_or_default())
+    }
+
+    fn decode_single_point_batch(
+        &self,
+        embeddings: &SamEmbeddings,
+        points_batch: &[(f32, f32, bool)],
+        options: &SegmentOptions,
+    ) -> Result<Vec<Vec<Mask>>> {
+        let batch_size = points_batch.len();
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut coords = Vec::with_capacity(batch_size * 2);
+        let mut labels = Vec::with_capacity(batch_size);
+        for &(x, y, fg) in points_batch {
+            coords.push(x);
+            coords.push(y);
+            labels.push(if fg { 1.0f32 } else { 0.0f32 });
+        }
+        let coords_t = Tensor::from_vec(coords, (batch_size, 1, 2), &self.device)?;
+        let labels_t = Tensor::from_vec(labels, (batch_size, 1), &self.device)?;
+        let (sparse_pe, dense_pe) =
+            self.prompt_encoder
+                .forward(Some((&coords_t, &labels_t)), None, None)?;
+
+        // Candle's `MaskDecoder::forward` expands image_embeddings / dense_pe to batch_size
+        // via broadcast; pass them directly so all `batch_size` prompts decode in one pass.
+        let (low_res_masks, iou_preds) = self.mask_decoder.forward(
+            &embeddings.image_embeddings,
+            &self.dense_pe,
+            &sparse_pe,
+            &dense_pe,
+            options.multimask_output,
+        )?;
+        self.postprocess_decoder_batch(embeddings, &low_res_masks, &iou_preds, options, false)
+    }
+
+    fn postprocess_decoder_batch(
+        &self,
+        embeddings: &SamEmbeddings,
+        low_res_masks: &Tensor,
+        iou_preds: &Tensor,
+        options: &SegmentOptions,
+        attach_logits: bool,
+    ) -> Result<Vec<Vec<Mask>>> {
+        let batch_size = low_res_masks.dim(0)?;
         let num_masks = low_res_masks.dim(1)?;
         let low_res_h = low_res_masks.dim(2)?;
         let low_res_w = low_res_masks.dim(3)?;
@@ -265,23 +338,9 @@ impl CandleSam {
         let valid_h = ((low_res_h as f64 * embeddings.resized_height as f64 / IMAGE_SIZE as f64)
             .round() as usize)
             .clamp(1, low_res_h);
-        let ious = iou_preds.get(0)?.to_vec1::<f32>()?;
 
-        // Compute stability scores on only the unpadded sub-rectangle of the 256x256
-        // decoder logits so zero-padded regions on non-square tiles never corrupt scores.
-        let mut stabilities = Vec::with_capacity(num_masks);
-        let low_res_flat = low_res_masks.get(0)?.to_device(&Device::Cpu)?;
-        for m in 0..num_masks {
-            let logits = low_res_flat.get(m)?.flatten_all()?.to_vec1::<f32>()?;
-            stabilities.push(geoai_core::compute_stability_score_rect(
-                &logits,
-                low_res_w,
-                valid_w,
-                valid_h,
-                options.mask_threshold,
-                options.stability_score_offset,
-            ));
-        }
+        let low_res_cpu = low_res_masks.to_device(&Device::Cpu)?;
+        let iou_cpu = iou_preds.to_device(&Device::Cpu)?;
 
         // Post-process masks on-device: upsample to 1024x1024 -> crop unpadded region ->
         // resize to original tile (skipping no-op crops/resizes) -> threshold to u8.
@@ -300,12 +359,13 @@ impl CandleSam {
         let upsampled = if embeddings.original_height == embeddings.resized_height
             && embeddings.original_width == embeddings.resized_width
         {
-            unpadded.get(0)?
-        } else {
             unpadded
-                .contiguous()?
-                .upsample_bilinear2d(embeddings.original_height, embeddings.original_width, false)?
-                .get(0)?
+        } else {
+            unpadded.contiguous()?.upsample_bilinear2d(
+                embeddings.original_height,
+                embeddings.original_width,
+                false,
+            )?
         };
         let thresh =
             Tensor::new(options.mask_threshold, &self.device)?.broadcast_as(upsampled.shape())?;
@@ -314,22 +374,43 @@ impl CandleSam {
             .to_dtype(DType::U8)?
             .to_device(&Device::Cpu)?;
 
-        let mut masks = Vec::with_capacity(num_masks);
-        for m in 0..num_masks {
-            let raw = binary_u8.get(m)?.flatten_all()?.to_vec1::<u8>()?;
-            let data: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
-            let mask = Mask::new(
-                embeddings.original_width,
-                embeddings.original_height,
-                data,
-                ious[m],
-            )
-            .map_err(|e| CandleError::InvalidPrompt(e.to_string()))?
-            .with_stability_score(stabilities[m]);
-            masks.push(mask);
+        let mut per_item = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            let ious = iou_cpu.get(b)?.to_vec1::<f32>()?;
+            let low_res_b = low_res_cpu.get(b)?;
+            let bin_b = binary_u8.get(b)?;
+            let mut masks = Vec::with_capacity(num_masks);
+            for (m, &iou) in ious.iter().enumerate().take(num_masks) {
+                let logits = low_res_b.get(m)?.flatten_all()?.to_vec1::<f32>()?;
+                let stability = geoai_core::compute_stability_score_rect(
+                    &logits,
+                    low_res_w,
+                    valid_w,
+                    valid_h,
+                    options.mask_threshold,
+                    options.stability_score_offset,
+                );
+                let raw = bin_b.get(m)?.flatten_all()?.to_vec1::<u8>()?;
+                let data: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
+                let mut mask = Mask::new(
+                    embeddings.original_width,
+                    embeddings.original_height,
+                    data,
+                    iou,
+                )
+                .map_err(|e| CandleError::InvalidPrompt(e.to_string()))?
+                .with_stability_score(stability);
+                if attach_logits {
+                    let low_res = MaskLogits::new(low_res_w, low_res_h, logits)
+                        .map_err(|e| CandleError::InvalidPrompt(e.to_string()))?;
+                    mask = mask.with_low_res_logits(low_res);
+                }
+                masks.push(mask);
+            }
+            sort_masks_desc(&mut masks);
+            per_item.push(masks);
         }
-
-        Ok(masks)
+        Ok(per_item)
     }
 }
 
@@ -366,11 +447,35 @@ impl Segmenter for CandleSam {
         prompts: &[PixelPrompt],
         options: &SegmentOptions,
     ) -> geoai_core::Result<Vec<Mask>> {
+        self.decode_with_mask(embeddings, prompts, None, options)
+    }
+
+    fn decode_with_mask(
+        &mut self,
+        embeddings: &Self::Embeddings,
+        prompts: &[PixelPrompt],
+        mask_input: Option<&MaskLogits>,
+        options: &SegmentOptions,
+    ) -> geoai_core::Result<Vec<Mask>> {
         if prompts.is_empty() {
-            return Err(CandleError::InvalidPrompt(
+            return Err(geoai_core::Error::InvalidConfig(
                 "at least one point or box prompt is required".into(),
-            )
-            .into_core());
+            ));
+        }
+        if let Some(logits) = mask_input {
+            let expected_side = IMAGE_SIZE / 4;
+            if logits.width() != expected_side || logits.height() != expected_side {
+                return Err(geoai_core::Error::InvalidConfig(format!(
+                    "mask_input must have dimensions {expected_side}x{expected_side}, got {}x{}",
+                    logits.width(),
+                    logits.height()
+                )));
+            }
+            if logits.data().iter().any(|v| !v.is_finite()) {
+                return Err(geoai_core::Error::InvalidConfig(
+                    "mask_input logits must be finite".into(),
+                ));
+            }
         }
 
         let scale_x = embeddings.resized_width as f64 / embeddings.original_width as f64;
@@ -422,27 +527,93 @@ impl Segmenter for CandleSam {
         }
 
         let mut masks = if boxes.is_empty() {
-            self.decode_single_group(embeddings, &points, None, options)
+            self.decode_single_group(embeddings, &points, None, mask_input, options)
                 .map_err(CandleError::into_core)?
         } else {
             let mut all = Vec::new();
             for b in boxes {
                 let group_masks = self
-                    .decode_single_group(embeddings, &points, Some(b), options)
+                    .decode_single_group(embeddings, &points, Some(b), mask_input, options)
                     .map_err(CandleError::into_core)?;
                 all.extend(group_masks);
             }
             all
         };
 
-        masks.sort_by(|a, b| match (a.score().is_nan(), b.score().is_nan()) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => b.score().total_cmp(&a.score()),
-        });
+        sort_masks_desc(&mut masks);
         Ok(masks)
     }
+
+    fn decode_batch(
+        &mut self,
+        embeddings: &Self::Embeddings,
+        prompt_groups: &[&[PixelPrompt]],
+        options: &SegmentOptions,
+    ) -> geoai_core::Result<Vec<Vec<Mask>>> {
+        // Bound peak upsampled mask tensor memory (~64 MiB of f32 = 16M elements) across
+        // both the 1024x1024 intermediate upsample and the original tile resolution.
+        const MAX_DECODE_BATCH: usize = 8;
+        const TARGET_BATCH_FLOATS: usize = 16 * 1024 * 1024;
+
+        // Fast path: every group is a single point prompt (e.g. automatic mask generation).
+        let all_single_points = !prompt_groups.is_empty()
+            && prompt_groups
+                .iter()
+                .all(|g| g.len() == 1 && matches!(g[0], PixelPrompt::Point { .. }));
+        if !all_single_points {
+            let mut results = Vec::with_capacity(prompt_groups.len());
+            for group in prompt_groups {
+                results.push(self.decode(embeddings, group, options)?);
+            }
+            return Ok(results);
+        }
+
+        let num_masks = if options.multimask_output { 3usize } else { 1 };
+        let orig_pixels = embeddings
+            .original_width
+            .saturating_mul(embeddings.original_height);
+        let max_plane = orig_pixels.max(IMAGE_SIZE * IMAGE_SIZE);
+        let per_item_floats = num_masks.saturating_mul(max_plane).max(1);
+        let batch_size = (TARGET_BATCH_FLOATS / per_item_floats).clamp(1, MAX_DECODE_BATCH);
+
+        let scale_x = embeddings.resized_width as f64 / embeddings.original_width as f64;
+        let scale_y = embeddings.resized_height as f64 / embeddings.original_height as f64;
+        let mut scaled = Vec::with_capacity(prompt_groups.len());
+        for group in prompt_groups {
+            if let PixelPrompt::Point {
+                col,
+                row,
+                foreground,
+            } = group[0]
+            {
+                if !col.is_finite() || !row.is_finite() {
+                    return Err(CandleError::InvalidPrompt(
+                        "point prompt coordinates must be finite".into(),
+                    )
+                    .into_core());
+                }
+                scaled.push(((col * scale_x) as f32, (row * scale_y) as f32, foreground));
+            }
+        }
+
+        let mut out = Vec::with_capacity(prompt_groups.len());
+        for chunk in scaled.chunks(batch_size) {
+            let batch_masks = self
+                .decode_single_point_batch(embeddings, chunk, options)
+                .map_err(CandleError::into_core)?;
+            out.extend(batch_masks);
+        }
+        Ok(out)
+    }
+}
+
+fn sort_masks_desc(masks: &mut [Mask]) {
+    masks.sort_by(|a, b| match (a.score().is_nan(), b.score().is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => b.score().total_cmp(&a.score()),
+    });
 }
 
 /// Computes target `(width, height)` scaling the longest side to `target_longest`.
@@ -507,6 +678,76 @@ mod tests {
         assert!((rect_score - 1.0).abs() < 1e-6);
         let full_score = compute_stability_score(&grid, 0.0, 1.0);
         assert!(full_score < 0.5);
+    }
+
+    #[test]
+    fn decode_batch_and_mask_refinement_work_offline() {
+        use candle_nn::VarMap;
+        use geoai_core::{MaskLogits, PixelPrompt, SegmentOptions, Segmenter};
+
+        let dev = Device::Cpu;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let mut sam = CandleSam::from_var_builder(SamModel::MobileSam, dev.clone(), vb).unwrap();
+
+        let emb = SamEmbeddings {
+            image_embeddings: Tensor::zeros((1, PROMPT_EMBED_DIM, 64, 64), DType::F32, &dev)
+                .unwrap(),
+            original_width: 64,
+            original_height: 64,
+            resized_width: 1024,
+            resized_height: 1024,
+        };
+        let opts = SegmentOptions::default();
+
+        let p0 = [PixelPrompt::Point {
+            col: 16.0,
+            row: 16.0,
+            foreground: true,
+        }];
+        let p1 = [PixelPrompt::Point {
+            col: 32.0,
+            row: 32.0,
+            foreground: true,
+        }];
+        let p2 = [PixelPrompt::Point {
+            col: 48.0,
+            row: 48.0,
+            foreground: false,
+        }];
+
+        let seq0 = sam.decode(&emb, &p0, &opts).unwrap();
+        let seq1 = sam.decode(&emb, &p1, &opts).unwrap();
+        let seq2 = sam.decode(&emb, &p2, &opts).unwrap();
+
+        // Low-res 256x256 logits are attached to every decoded mask.
+        let prior = seq0[0].low_res_logits().expect("expected low_res_logits");
+        assert_eq!((prior.width(), prior.height()), (256, 256));
+
+        // Interactive refinement via decode_with_mask succeeds with prior logits and rejects invalid shapes/NaNs.
+        let refined = sam.decode_with_mask(&emb, &p0, Some(prior), &opts).unwrap();
+        assert_eq!(refined.len(), seq0.len());
+        let bad_shape = MaskLogits::new(16, 16, vec![0.0; 256]).unwrap();
+        assert!(
+            sam.decode_with_mask(&emb, &p0, Some(&bad_shape), &opts)
+                .is_err()
+        );
+        let bad_nan = MaskLogits::new(256, 256, vec![f32::NAN; 256 * 256]).unwrap();
+        assert!(
+            sam.decode_with_mask(&emb, &p0, Some(&bad_nan), &opts)
+                .is_err()
+        );
+
+        // Batched single-point decoding matches sequential decode outputs.
+        let batched = sam.decode_batch(&emb, &[&p0, &p1, &p2], &opts).unwrap();
+        assert_eq!(batched.len(), 3);
+        for (b_masks, s_masks) in batched.iter().zip([&seq0, &seq1, &seq2]) {
+            assert_eq!(b_masks.len(), s_masks.len());
+            for (bm, sm) in b_masks.iter().zip(s_masks.iter()) {
+                assert_eq!(bm.data(), sm.data());
+                assert!((bm.score() - sm.score()).abs() < 1e-4);
+            }
+        }
     }
 
     /// Opt-in end-to-end parity test against real MobileSAM weights on a clean synthetic

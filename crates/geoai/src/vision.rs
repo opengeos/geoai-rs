@@ -1523,4 +1523,115 @@ mod tests {
         let req = ChangeDetectRequest::new(a_path.to_str().unwrap(), b_path.to_str().unwrap());
         assert!(change_detect_rasters(&mut MockEmbedder, &req).is_err());
     }
+
+    #[test]
+    fn classify_raster_aoi_reprojection_and_overview_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("with_overviews.tif");
+        let (w, h) = (64usize, 64usize);
+        let mut r = Vec::with_capacity(w * h);
+        let mut g = Vec::with_capacity(w * h);
+        let mut b = Vec::with_capacity(w * h);
+        for row in 0..h {
+            for col in 0..w {
+                if col >= 32 && row >= 32 {
+                    r.push(245);
+                    g.push(10);
+                    b.push(10);
+                } else {
+                    r.push(10);
+                    g.push(10);
+                    b.push(10);
+                }
+            }
+        }
+        let mut data = r;
+        data.extend(g);
+        data.extend(b);
+        let epsg3857 = SpatialRef::from_epsg(3857).unwrap();
+        let epsg4326 = SpatialRef::from_epsg(4326).unwrap();
+        let gt = [500_000.0, 1.0, 0.0, 4_200_000.0 + h as f64, 0.0, -1.0];
+        let raster = Raster {
+            cols: w,
+            rows: h,
+            bands: 3,
+            x_min: 500_000.0,
+            y_min: 4_200_000.0,
+            cell_size_x: 1.0,
+            cell_size_y: 1.0,
+            nodata: -9999.0,
+            data_type: DataType::U8,
+            crs: epsg3857.to_crs_info(),
+            metadata: Vec::new(),
+            data: RasterData::U8(data),
+        };
+        let mut ds = RasterDataset::new(raster, true);
+        ds.set_geo_transform(gt);
+        terrio::write_raster_dataset(
+            &ds,
+            path.to_str().unwrap(),
+            &RasterWriteOptions {
+                overviews: vec![2, 4],
+                ..RasterWriteOptions::default()
+            },
+        )
+        .unwrap();
+
+        struct RecordingClassifier {
+            seen_dims: Vec<(usize, usize)>,
+        }
+        impl ZeroShotClassifier for RecordingClassifier {
+            fn classify_tile(
+                &mut self,
+                tile: &ImageTile,
+                labels: &[&str],
+            ) -> geoai_core::Result<Vec<ClassificationScore>> {
+                self.seen_dims.push((tile.width(), tile.height()));
+                MockClassifier.classify_tile(tile, labels)
+            }
+        }
+
+        // Convert bottom-right 32x32 quadrant from EPSG:3857 into EPSG:4326 to exercise `aoi_crs`.
+        let br_3857 = (500_032.0, 4_200_000.0, 500_064.0, 4_200_032.0);
+        let br_4326 = resolve_aoi_bounds(&epsg4326, br_3857, Some(&epsg3857)).unwrap();
+
+        let mut clf = RecordingClassifier {
+            seen_dims: Vec::new(),
+        };
+
+        // 1. max_size = 40 fits the full-resolution ~32x32 AOI (with minor CRS round-trip margin)
+        // without stepping down to an overview.
+        let mut req_full = ClassifyRequest::new(
+            path.to_str().unwrap(),
+            vec!["urban".into(), "forest".into()],
+        );
+        req_full.aoi = Some(br_4326);
+        req_full.aoi_crs = Some(epsg4326.clone());
+        req_full.max_size = 40;
+        let out_full = classify_raster(&mut clf, &req_full).unwrap();
+        assert!(!out_full.raster_info.overviews.is_empty());
+        assert_eq!(out_full.scores[0].label, "urban");
+        assert!(
+            (32..=34).contains(&clf.seen_dims[0].0) && (32..=34).contains(&clf.seen_dims[0].1),
+            "expected full-res ~32x32 AOI, got {:?}",
+            clf.seen_dims[0]
+        );
+
+        // 2. max_size = 20 (< full-res 32px AOI) forces automatic overview selection (overview 0
+        // is 32x32 => AOI is ~16x16).
+        let mut req_ov = ClassifyRequest::new(
+            path.to_str().unwrap(),
+            vec!["urban".into(), "forest".into()],
+        );
+        req_ov.aoi = Some(br_4326);
+        req_ov.aoi_crs = Some(epsg4326);
+        req_ov.max_size = 20;
+        let out_ov = classify_raster(&mut clf, &req_ov).unwrap();
+        assert_eq!(out_ov.scores[0].label, "urban");
+        assert!(
+            (15..=18).contains(&clf.seen_dims[1].0) && (15..=18).contains(&clf.seen_dims[1].1),
+            "expected overview-0 ~16x16 AOI, got {:?}",
+            clf.seen_dims[1]
+        );
+    }
 }
