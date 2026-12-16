@@ -213,38 +213,49 @@ test("GeoAiWorkerClient.initFromUrl supports onProgress, AbortSignal, and verifi
     );
     assert.equal(fetchCalls, 0);
 
-    // 2. Failed SHA-256 must NOT populate the cache.
+    // 2. Unhashed downloads must NOT populate the Cache API (prevents stale/unverified caching).
+    const unhashed = await client.initFromUrl(
+      "https://example.test/weights.safetensors",
+      "mobile-sam",
+      undefined,
+      { cacheName: "geoai-test-cache" },
+    );
+    assert.equal(unhashed.modelSlug, "mobile-sam");
+    assert.equal(fetchCalls, 1);
+    assert.equal(cacheStore.get("geoai-test-cache")?.size ?? 0, 0);
+
+    // 3. Failed SHA-256 must NOT populate the cache.
     await assert.rejects(
       client.initFromUrl("https://example.test/weights.safetensors", "mobile-sam", "f".repeat(64), {
         cacheName: "geoai-test-cache",
       }),
       /SHA-256 mismatch/,
     );
-    assert.equal(fetchCalls, 1);
+    assert.equal(fetchCalls, 2);
     assert.equal(cacheStore.get("geoai-test-cache")?.size ?? 0, 0);
 
-    // 3. Verified download streams progress events and populates the cache.
+    // 4. Verified download streams progress events and populates the cache.
     const events = [];
     const res1 = await client.initFromUrl("https://example.test/weights.safetensors", "mobile-sam", hex, {
       cacheName: "geoai-test-cache",
       onProgress: (p) => events.push(p),
     });
     assert.equal(res1.modelSlug, "mobile-sam");
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 3);
     assert.deepEqual(events, [
       { loaded: 4, total: 8 },
       { loaded: 8, total: 8 },
     ]);
     assert.equal(cacheStore.get("geoai-test-cache")?.size, 1);
 
-    // 4. Subsequent call serves verified bytes from Cache API with zero additional fetch calls.
+    // 5. Subsequent call serves verified bytes from Cache API with zero additional fetch calls.
     const cachedEvents = [];
     const res2 = await client.initFromUrl("https://example.test/weights.safetensors", "mobile-sam", hex, {
       cacheName: "geoai-test-cache",
       onProgress: (p) => cachedEvents.push(p),
     });
     assert.equal(res2.modelSlug, "mobile-sam");
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 3);
     assert.deepEqual(cachedEvents, [{ loaded: 8, total: 8 }]);
 
     await client.dispose();

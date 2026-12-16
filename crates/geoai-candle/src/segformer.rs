@@ -135,11 +135,7 @@ impl CandleSegFormer {
         device: DevicePreference,
     ) -> Result<Self> {
         let cfg_text = std::fs::read_to_string(config_path)?;
-        let cfg: SegFormerConfig = serde_json::from_str(&cfg_text).map_err(|e| {
-            CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}"))
-        })?;
-        let num_labels = cfg.id2label.len().max(1);
-        let class_names = extract_class_names(&cfg, num_labels);
+        let (cfg, num_labels, class_names) = parse_segformer_config_json(&cfg_text)?;
         let dev = resolve_device(device)?;
         // SAFETY: Read-only mmap of safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], DType::F32, &dev)? };
@@ -181,11 +177,7 @@ impl CandleSegFormer {
         bytes: &[u8],
         device: DevicePreference,
     ) -> Result<Self> {
-        let cfg: SegFormerConfig = serde_json::from_str(config_json).map_err(|e| {
-            CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}"))
-        })?;
-        let num_labels = cfg.id2label.len().max(1);
-        let class_names = extract_class_names(&cfg, num_labels);
+        let (cfg, num_labels, class_names) = parse_segformer_config_json(config_json)?;
         Self::from_safetensors_bytes(&cfg, num_labels, class_names, bytes, device)
     }
 
@@ -238,6 +230,14 @@ impl CandleSegFormer {
     pub fn num_labels(&self) -> usize {
         self.num_labels
     }
+}
+
+fn parse_segformer_config_json(config_json: &str) -> Result<(SegFormerConfig, usize, Vec<String>)> {
+    let cfg: SegFormerConfig = serde_json::from_str(config_json)
+        .map_err(|e| CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}")))?;
+    let num_labels = cfg.id2label.len().max(1);
+    let class_names = extract_class_names(&cfg, num_labels);
+    Ok((cfg, num_labels, class_names))
 }
 
 fn extract_class_names(cfg: &SegFormerConfig, num_labels: usize) -> Vec<String> {

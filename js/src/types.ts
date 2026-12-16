@@ -83,7 +83,9 @@ export interface InitFromUrlOptions {
   /**
    * Optional Web Cache API cache name (for example `"geoai-weights-v1"`).
    *
-   * Downloaded weights are only stored in the cache after optional SHA-256 verification succeeds.
+   * Requires `expectedSha256`: weights are only read from or written to the Cache API when an
+   * expected SHA-256 digest is supplied and verified, preventing stale or unverified mutable URLs
+   * from persisting indefinitely.
    */
   cacheName?: string;
 }
@@ -110,11 +112,6 @@ export interface GeoAiWasmModuleLike {
   default?: (moduleOrPath?: string | URL | BufferSource) => Promise<unknown>;
   init_panic_hook?: () => void;
   version(): string;
-  previewCogBytes?: (
-    tifBytes: Uint8Array,
-    maxSize: number,
-    bands?: Uint32Array | null,
-  ) => string;
   GeoAiSession: {
     fromWeights(safetensorsBytes: Uint8Array): GeoAiWasmSessionLike;
     fromModelWeights(modelSlug: string, safetensorsBytes: Uint8Array): GeoAiWasmSessionLike;

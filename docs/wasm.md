@@ -29,7 +29,7 @@ const client = new GeoAiWorkerClient({
 await client.initFromUrl(
   "https://huggingface.co/lmz/candle-sam/resolve/8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97/mobile_sam-tiny-vitt.safetensors",
   "mobile-sam",
-  undefined,
+  "<expected-sha256-hex>",
   {
     cacheName: "geoai-weights-v1",
     onProgress: ({ loaded, total }) => {
@@ -49,7 +49,7 @@ const geojson = await client.segment({
 });
 ```
 
-`initFromUrl` also accepts an optional `AbortSignal` (`signal`), streaming progress callback (`onProgress`), and Web Cache API bucket (`cacheName`). Cached weights are written only after optional SHA-256 verification succeeds.
+`initFromUrl` also accepts an optional `AbortSignal` (`signal`), streaming progress callback (`onProgress`), and Web Cache API bucket (`cacheName`). Caching requires `expectedSha256` so only digest-verified weights are stored in or served from the Cache API.
 
 ## Multi-Model WASM Exports and GeoTIFF Previews
 
@@ -57,7 +57,7 @@ In addition to `GeoAiSession` (MobileSAM / SAM), `geoai-wasm` exports:
 
 - **`GeoAiSegFormerSession`**: in-browser SegFormer (`B0`-`B5`) semantic segmentation (`fromWeightsAndConfig`, `fromPresetWeights`, `segmentTile`, `segmentCogBytes`), returning class histograms and polygonized GeoJSON.
 - **`GeoAiDinoV2Session`**: in-browser DINOv2 (`dinov2-small`, `dinov2-base`, `dinov2-large`) global/patch tile embeddings (`embedTile`) and dense patch-embedding change detection (`changeDetectTiles`).
-- **`previewCogBytes(tifBytes, maxSize, bands?)`**: decodes an in-memory GeoTIFF or COG using an appropriate overview level and returns a downsampled RGBA preview (`{ width, height, rgba_base64, info }`, with `alpha = 0` on NoData pixels) suitable for `<canvas>` or MapLibre image overlays.
+- **`previewCogBytes(tifBytes, maxSize, bands?)`**: decodes an in-memory GeoTIFF or COG using an appropriate overview level and returns a box-filtered RGBA preview (`{ width, height, rgba_base64, info }`, with `alpha = 0` on NoData pixels) suitable for `<canvas>` or MapLibre image overlays. For large rasters in 32-bit WASM, include overviews (e.g. a Cloud Optimized GeoTIFF) so preview decoding avoids reading a full 2048 px base image.
 
 ## GeoLibre Plugin (`plugins/geolibre/`)
 

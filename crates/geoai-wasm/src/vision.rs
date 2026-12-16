@@ -6,12 +6,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use terrio::crs::SpatialRef;
 use terrio::ops::polygonize::{PolygonizeOptions, polygonize};
-use terrio::{Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer, VectorWriteOptions};
-
-use crate::session::{
-    decode_cog_bytes_to_rgb, geo_polygon_to_terrio, mask_to_raster_dataset,
-    terrio_geom_to_geo_polygons,
+use terrio::raster::{DataType, Raster, RasterData};
+use terrio::{
+    Feature, FieldDef, FieldType, FieldValue, GeometryType, Layer, RasterDataset,
+    VectorWriteOptions,
 };
+
+use crate::session::{decode_cog_bytes_to_rgb, geo_polygon_to_terrio, terrio_geom_to_geo_polygons};
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -83,18 +84,42 @@ pub fn preview_cog_bytes(
             rgba[o + 3] = if ok { 255 } else { 0 };
         }
     } else {
+        // Box-average each source block to avoid nearest-neighbor aliasing on downscales.
         let sx = src_w as f64 / dst_w as f64;
         let sy = src_h as f64 / dst_h as f64;
         for r in 0..dst_h {
-            let sr = (((r as f64 + 0.5) * sy).floor() as usize).min(src_h - 1);
+            let sr0 = ((r as f64) * sy).floor() as usize;
+            let sr1 = (((r + 1) as f64) * sy).ceil() as usize;
+            let sr0 = sr0.min(src_h - 1);
+            let sr1 = sr1.clamp(sr0 + 1, src_h);
             for c in 0..dst_w {
-                let sc = (((c as f64 + 0.5) * sx).floor() as usize).min(src_w - 1);
-                let src_idx = sr * src_w + sc;
+                let sc0 = ((c as f64) * sx).floor() as usize;
+                let sc1 = (((c + 1) as f64) * sx).ceil() as usize;
+                let sc0 = sc0.min(src_w - 1);
+                let sc1 = sc1.clamp(sc0 + 1, src_w);
+                let mut r_sum = 0u64;
+                let mut g_sum = 0u64;
+                let mut b_sum = 0u64;
+                let mut count = 0u64;
+                for sr in sr0..sr1 {
+                    for sc in sc0..sc1 {
+                        let src_idx = sr * src_w + sc;
+                        if decoded.valid[src_idx] {
+                            r_sum += u64::from(rgb[src_idx * 3]);
+                            g_sum += u64::from(rgb[src_idx * 3 + 1]);
+                            b_sum += u64::from(rgb[src_idx * 3 + 2]);
+                            count += 1;
+                        }
+                    }
+                }
                 let dst_o = (r * dst_w + c) * 4;
-                rgba[dst_o] = rgb[src_idx * 3];
-                rgba[dst_o + 1] = rgb[src_idx * 3 + 1];
-                rgba[dst_o + 2] = rgb[src_idx * 3 + 2];
-                rgba[dst_o + 3] = if decoded.valid[src_idx] { 255 } else { 0 };
+                if let Some(n) = std::num::NonZeroU64::new(count) {
+                    let half = n.get() / 2;
+                    rgba[dst_o] = ((r_sum + half) / n) as u8;
+                    rgba[dst_o + 1] = ((g_sum + half) / n) as u8;
+                    rgba[dst_o + 2] = ((b_sum + half) / n) as u8;
+                    rgba[dst_o + 3] = 255;
+                }
             }
         }
     }
@@ -198,10 +223,33 @@ impl<S: SemanticSegmenter> SegFormerSession<S> {
         info: Option<Value>,
         options: SegFormerOptions,
     ) -> std::result::Result<Value, String> {
+        // Parse and validate dst_crs before running model inference.
+        let dst_crs = match options.dst_crs.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(SpatialRef::parse(raw).map_err(|e| format!("invalid dst_crs `{raw}`: {e}"))?)
+            }
+            _ => None,
+        };
+        if let Some(ref target) = dst_crs
+            && !target.is_unknown()
+            && crs.is_unknown()
+        {
+            return Err(
+                "cannot reproject classes to dst_crs because the tile CRS is unknown".into(),
+            );
+        }
+
         let map = self
             .segmenter
             .segment_semantic(tile)
             .map_err(|e| format!("semantic segmentation failed: {e}"))?;
+
+        if map.class_ids.contains(&u16::MAX) {
+            return Err(format!(
+                "class ID {} is reserved as the semantic NoData sentinel",
+                u16::MAX
+            ));
+        }
 
         let mut histogram: BTreeMap<u16, usize> = BTreeMap::new();
         for (&cid, &ok) in map.class_ids.iter().zip(valid.iter()) {
@@ -209,13 +257,6 @@ impl<S: SemanticSegmenter> SegFormerSession<S> {
                 *histogram.entry(cid).or_insert(0) += 1;
             }
         }
-
-        let dst_crs = match options.dst_crs.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => {
-                Some(SpatialRef::parse(raw).map_err(|e| format!("invalid dst_crs `{raw}`: {e}"))?)
-            }
-            _ => None,
-        };
 
         let mut resp = json!({
             "width": map.width,
@@ -457,32 +498,43 @@ fn semantic_map_to_geojson(
         crs.apply_to_layer(&mut layer);
     }
     layer.add_field(FieldDef::new("class_id", FieldType::Integer).not_null());
-    layer.add_field(FieldDef::new("class_name", FieldType::Text).not_null());
+    layer.add_field(FieldDef::new("label", FieldType::Text).not_null());
     layer.add_field(FieldDef::new("area_px", FieldType::Integer).not_null());
     layer.add_field(FieldDef::new("area_map", FieldType::Float).not_null());
 
-    let pixel_area = transform.pixel_area();
-    let mut present: BTreeMap<u16, ()> = BTreeMap::new();
+    // Build a single UInt16 class raster using u16::MAX as the NoData sentinel for invalid
+    // and background pixels so polygonization runs in one pass (matching native vision.rs).
+    let mut class_buf = Vec::with_capacity(map.class_ids.len());
+    let mut has_foreground = false;
     for (&cid, &ok) in map.class_ids.iter().zip(valid.iter()) {
-        if ok && background_class != Some(cid) {
-            present.insert(cid, ());
+        if !ok || background_class == Some(cid) || cid == u16::MAX {
+            class_buf.push(u16::MAX);
+        } else {
+            has_foreground = true;
+            class_buf.push(cid);
         }
     }
 
-    let mut fid = 0u64;
-    for class_id in present.into_keys() {
-        let mut mask = map
-            .class_mask(class_id)
-            .map_err(|e| format!("failed to build class mask: {e}"))?;
-        mask.apply_valid_mask(valid)
-            .map_err(|e| format!("failed to apply valid mask: {e}"))?;
-        let Some(bbox) = mask.bbox() else {
-            continue;
+    if has_foreground {
+        let (min_x, min_y, _, _) = transform.bounds(map.width, map.height);
+        let cell_x = transform.0[1].hypot(transform.0[4]).max(f64::EPSILON);
+        let cell_y = transform.0[2].hypot(transform.0[5]).max(f64::EPSILON);
+        let raster_u16 = Raster {
+            cols: map.width,
+            rows: map.height,
+            bands: 1,
+            x_min: min_x,
+            y_min: min_y,
+            cell_size_x: cell_x,
+            cell_size_y: cell_y,
+            nodata: f64::from(u16::MAX),
+            data_type: DataType::U16,
+            crs: crs.to_crs_info(),
+            metadata: Vec::new(),
+            data: RasterData::U16(class_buf),
         };
-        let cropped = Mask::new(bbox.width(), bbox.height(), mask.crop(bbox), 1.0)
-            .map_err(|e| format!("failed to crop class mask: {e}"))?;
-        let cropped_gt = transform.sub_transform(bbox.col_min, bbox.row_min);
-        let ds = mask_to_raster_dataset(&cropped, &cropped_gt, crs);
+        let mut ds = RasterDataset::new(raster_u16, true);
+        ds.set_geo_transform(transform.0);
         let poly_layer = polygonize(
             &ds,
             &PolygonizeOptions {
@@ -495,12 +547,32 @@ fn semantic_map_to_geojson(
             },
         )
         .map_err(|e| format!("polygonization failed: {e}"))?;
-        let class_name = map.class_name(class_id).to_string();
+        let dn_idx = poly_layer
+            .schema
+            .field_index("DN")
+            .ok_or_else(|| "polygonize output is missing expected `DN` field".to_string())?;
+        let pixel_area = transform.pixel_area();
+        let mut fid = 0u64;
 
         for feat in poly_layer.features {
+            let dn = match feat.attributes.get(dn_idx) {
+                Some(FieldValue::Integer(v)) => *v,
+                Some(FieldValue::Float(v)) if v.is_finite() => v.round() as i64,
+                other => {
+                    return Err(format!("unexpected polygonize `DN` attribute: {other:?}"));
+                }
+            };
+            if dn < 0 || dn >= i64::from(u16::MAX) {
+                continue;
+            }
+            let class_id = dn as u16;
+            if background_class == Some(class_id) {
+                continue;
+            }
             let Some(geom) = feat.geometry else {
                 continue;
             };
+            let label = map.class_name(class_id).to_string();
             for poly in terrio_geom_to_geo_polygons(&geom) {
                 let area_map = poly.unsigned_area();
                 if area_map <= 0.0 {
@@ -513,7 +585,7 @@ fn semantic_map_to_geojson(
                 f.geometry = Some(geo_polygon_to_terrio(&poly));
                 f.attributes = vec![
                     FieldValue::Integer(i64::from(class_id)),
-                    FieldValue::Text(class_name.clone()),
+                    FieldValue::Text(label.clone()),
                     FieldValue::Integer(area_px),
                     FieldValue::Float(area_map),
                 ];
@@ -680,7 +752,7 @@ mod tests {
         assert_eq!(out["classes"].as_array().unwrap().len(), 256);
         let features = out["geojson"]["features"].as_array().unwrap();
         assert_eq!(features.len(), 1);
-        assert_eq!(features[0]["properties"]["class_name"], "building");
+        assert_eq!(features[0]["properties"]["label"], "building");
     }
 
     #[test]

@@ -184,7 +184,7 @@ export class GeoAiWorkerClient {
     }
 
     let cache: Cache | null = null;
-    if (options?.cacheName && typeof globalThis.caches?.open === "function") {
+    if (options?.cacheName && expectedSha256 && typeof globalThis.caches?.open === "function") {
       try {
         cache = await globalThis.caches.open(options.cacheName);
       } catch {
@@ -194,23 +194,18 @@ export class GeoAiWorkerClient {
 
     let bytes: Uint8Array | null = null;
     let fromCache = false;
-    if (cache) {
+    if (cache && expectedSha256) {
       try {
         const cached = await cache.match(weightsUrl);
         if (cached && cached.ok) {
           const cachedBytes = new Uint8Array(await cached.arrayBuffer());
           throwIfAborted(options?.signal);
-          if (expectedSha256) {
-            const actualHex = await sha256Hex(cachedBytes);
-            if (actualHex === expectedSha256.toLowerCase()) {
-              bytes = cachedBytes;
-              fromCache = true;
-            } else {
-              await cache.delete(weightsUrl).catch(() => {});
-            }
-          } else {
+          const actualHex = await sha256Hex(cachedBytes);
+          if (actualHex === expectedSha256.toLowerCase()) {
             bytes = cachedBytes;
             fromCache = true;
+          } else {
+            await cache.delete(weightsUrl).catch(() => {});
           }
         }
       } catch (err) {
@@ -240,11 +235,11 @@ export class GeoAiWorkerClient {
           );
         }
       }
-      if (cache && !fromCache) {
+      if (cache && expectedSha256 && !fromCache) {
         try {
           await cache.put(
             weightsUrl,
-            new Response(bytes.slice(), {
+            new Response(bytes as Uint8Array<ArrayBuffer>, {
               status: 200,
               headers: {
                 "Content-Type": "application/octet-stream",
