@@ -385,6 +385,7 @@ impl GeoAiOnnxMetadata {
             )));
         }
 
+        let nodata = self.normalization.as_ref().and_then(|n| n.nodata);
         let mut chw = resize_chw_f32(
             tile.data(),
             tile.width(),
@@ -393,6 +394,7 @@ impl GeoAiOnnxMetadata {
             target_h,
             &selected_bands,
             tile.valid(),
+            nodata,
         );
         self.normalize_chw(&mut chw, channels, target_h * target_w)?;
         Ok((chw, [1, channels, target_h, target_w]))
@@ -561,6 +563,7 @@ impl GeoAiOnnxMetadata {
 /// Pixels marked invalid in `valid` (or non-finite) are excluded from bilinear interpolation and
 /// written as `f32::NAN` when no valid neighbor contributes so downstream normalization treats them
 /// as NoData and zeros them cleanly.
+#[allow(clippy::too_many_arguments)]
 fn resize_chw_f32(
     data: &[f32],
     src_w: usize,
@@ -569,6 +572,7 @@ fn resize_chw_f32(
     dst_h: usize,
     band_indices: &[usize],
     valid: Option<&[bool]>,
+    nodata: Option<f32>,
 ) -> Vec<f32> {
     let channels = band_indices.len();
     let src_hw = src_w * src_h;
@@ -625,7 +629,7 @@ fn resize_chw_f32(
                         continue;
                     }
                     let v = data[base + p];
-                    if v.is_finite() {
+                    if !is_nodata(v, nodata) {
                         sum += v * w;
                         wsum += w;
                     }
@@ -1093,6 +1097,29 @@ mod tests {
                 .preprocess_raster_tile_bands(&tile, Some(&[3, 9]))
                 .is_err()
         );
+
+        // Configured NoData sentinel must be excluded before bilinear interpolation.
+        let nd_tile = RasterTile::new(
+            2,
+            1,
+            1,
+            vec![-9999.0, 100.0],
+            GeoTransform::north_up(0.0, 1.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let nd_meta = GeoAiOnnxMetadata {
+            input_channels: Some(1),
+            input_height: Some(1),
+            input_width: Some(1),
+            normalization: Some(OnnxNormalization {
+                method: Some("none".into()),
+                nodata: Some(-9999.0),
+                ..OnnxNormalization::default()
+            }),
+            ..GeoAiOnnxMetadata::default()
+        };
+        let (nd_buf, _) = nd_meta.preprocess_raster_tile(&nd_tile).unwrap();
+        assert!((nd_buf[0] - 100.0).abs() < 1e-4, "got {}", nd_buf[0]);
 
         // Requesting more channels than the RasterTile provides returns an error.
         let mut too_many = meta;

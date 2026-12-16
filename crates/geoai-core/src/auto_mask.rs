@@ -183,7 +183,7 @@ pub fn auto_mask_tile_with_valid<S: Segmenter>(
         })
         .collect();
 
-    const AUTO_MASK_DECODE_CHUNK: usize = 64;
+    const AUTO_MASK_DECODE_CHUNK: usize = 8;
     let mut candidates = Vec::new();
     for chunk in valid_prompts.chunks(AUTO_MASK_DECODE_CHUNK) {
         let groups: Vec<&[PixelPrompt]> = chunk.iter().map(std::slice::from_ref).collect();

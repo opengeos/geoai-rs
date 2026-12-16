@@ -281,7 +281,7 @@ impl CandleSam {
             options.multimask_output,
         )?;
 
-        self.postprocess_decoder_batch(embeddings, &low_res_masks, &iou_preds, options)
+        self.postprocess_decoder_batch(embeddings, &low_res_masks, &iou_preds, options, true)
             .map(|mut batch| batch.pop().unwrap_or_default())
     }
 
@@ -317,7 +317,7 @@ impl CandleSam {
             &dense_pe,
             options.multimask_output,
         )?;
-        self.postprocess_decoder_batch(embeddings, &low_res_masks, &iou_preds, options)
+        self.postprocess_decoder_batch(embeddings, &low_res_masks, &iou_preds, options, false)
     }
 
     fn postprocess_decoder_batch(
@@ -326,6 +326,7 @@ impl CandleSam {
         low_res_masks: &Tensor,
         iou_preds: &Tensor,
         options: &SegmentOptions,
+        attach_logits: bool,
     ) -> Result<Vec<Vec<Mask>>> {
         let batch_size = low_res_masks.dim(0)?;
         let num_masks = low_res_masks.dim(1)?;
@@ -389,19 +390,21 @@ impl CandleSam {
                     options.mask_threshold,
                     options.stability_score_offset,
                 );
-                let low_res = MaskLogits::new(low_res_w, low_res_h, logits)
-                    .map_err(|e| CandleError::InvalidPrompt(e.to_string()))?;
                 let raw = bin_b.get(m)?.flatten_all()?.to_vec1::<u8>()?;
                 let data: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
-                let mask = Mask::new(
+                let mut mask = Mask::new(
                     embeddings.original_width,
                     embeddings.original_height,
                     data,
                     iou,
                 )
                 .map_err(|e| CandleError::InvalidPrompt(e.to_string()))?
-                .with_stability_score(stability)
-                .with_low_res_logits(low_res);
+                .with_stability_score(stability);
+                if attach_logits {
+                    let low_res = MaskLogits::new(low_res_w, low_res_h, logits)
+                        .map_err(|e| CandleError::InvalidPrompt(e.to_string()))?;
+                    mask = mask.with_low_res_logits(low_res);
+                }
                 masks.push(mask);
             }
             sort_masks_desc(&mut masks);
@@ -455,10 +458,24 @@ impl Segmenter for CandleSam {
         options: &SegmentOptions,
     ) -> geoai_core::Result<Vec<Mask>> {
         if prompts.is_empty() {
-            return Err(CandleError::InvalidPrompt(
+            return Err(geoai_core::Error::InvalidConfig(
                 "at least one point or box prompt is required".into(),
-            )
-            .into_core());
+            ));
+        }
+        if let Some(logits) = mask_input {
+            let expected_side = IMAGE_SIZE / 4;
+            if logits.width() != expected_side || logits.height() != expected_side {
+                return Err(geoai_core::Error::InvalidConfig(format!(
+                    "mask_input must have dimensions {expected_side}x{expected_side}, got {}x{}",
+                    logits.width(),
+                    logits.height()
+                )));
+            }
+            if logits.data().iter().any(|v| !v.is_finite()) {
+                return Err(geoai_core::Error::InvalidConfig(
+                    "mask_input logits must be finite".into(),
+                ));
+            }
         }
 
         let scale_x = embeddings.resized_width as f64 / embeddings.original_width as f64;

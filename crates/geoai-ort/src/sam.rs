@@ -322,19 +322,18 @@ impl OrtSam {
         let mask_side = (self.config.input_size / 4).max(1);
         if let Some(logits) = mask_input {
             if logits.width() != mask_side || logits.height() != mask_side {
-                return Err(OrtError::InvalidConfig(format!(
+                return Err(geoai_core::Error::InvalidConfig(format!(
                     "mask_input dimensions {}x{} do not match expected {}x{}",
                     logits.width(),
                     logits.height(),
                     mask_side,
                     mask_side
-                ))
-                .into());
+                )));
             }
             if logits.data().iter().any(|v| !v.is_finite()) {
-                return Err(
-                    OrtError::InvalidConfig("mask_input logits must be finite".into()).into(),
-                );
+                return Err(geoai_core::Error::InvalidConfig(
+                    "mask_input logits must be finite".into(),
+                ));
             }
         }
 
@@ -510,11 +509,10 @@ impl OrtSam {
             }
         }
         if mask_input.is_some() && !mask_fed {
-            return Err(OrtError::InvalidConfig(
+            return Err(geoai_core::Error::InvalidConfig(
                 "this ONNX SAM decoder does not accept a `mask_input` tensor for mask refinement"
                     .into(),
-            )
-            .into());
+            ));
         }
 
         let decoder_outputs: Vec<String> = self
