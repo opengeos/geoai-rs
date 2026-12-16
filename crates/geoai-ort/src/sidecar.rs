@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use geoai_core::ImageTile;
+use geoai_core::{ImageTile, RasterTile};
 use serde::{Deserialize, Serialize};
 
 use crate::{OrtError, Result};
@@ -313,8 +313,57 @@ impl GeoAiOnnxMetadata {
             target_h,
             channels,
         );
-        let hw = target_h * target_w;
+        self.normalize_chw(&mut chw, channels, target_h * target_w)?;
+        Ok((chw, [1, channels, target_h, target_w]))
+    }
 
+    /// Resizes and normalizes an arbitrary-band `f32` [`RasterTile`] (including 4-band RGB+NIR,
+    /// Sentinel-2, or Landsat stacks) into a contiguous NCHW `[1, C, H, W]` `f32` buffer without
+    /// quantizing to 8-bit RGB.
+    pub fn preprocess_raster_tile(&self, tile: &RasterTile) -> Result<(Vec<f32>, [usize; 4])> {
+        if tile.width() == 0 || tile.height() == 0 {
+            return Err(OrtError::InvalidConfig(
+                "source raster tile has zero width or height".into(),
+            ));
+        }
+        let (channels, target_h, target_w) = self.resolved_input_chw(tile.height(), tile.width());
+        if channels == 0 || target_h == 0 || target_w == 0 {
+            return Err(OrtError::InvalidConfig(format!(
+                "invalid ONNX input dimensions ({channels}, {target_h}, {target_w})"
+            )));
+        }
+        if tile.bands() < channels {
+            return Err(OrtError::InvalidConfig(format!(
+                "RasterTile provides {} band(s), but sidecar requires {channels} input channel(s)",
+                tile.bands()
+            )));
+        }
+        let total_elems = channels
+            .checked_mul(target_h)
+            .and_then(|n| n.checked_mul(target_w))
+            .ok_or_else(|| {
+                OrtError::InvalidConfig("ONNX input tensor dimensions overflow".into())
+            })?;
+        if total_elems > MAX_TENSOR_ELEMENTS {
+            return Err(OrtError::InvalidConfig(format!(
+                "ONNX input tensor ({channels}x{target_h}x{target_w}) exceeds maximum element limit ({MAX_TENSOR_ELEMENTS})"
+            )));
+        }
+
+        let mut chw = resize_chw_f32(
+            tile.data(),
+            tile.width(),
+            tile.height(),
+            target_w,
+            target_h,
+            channels,
+            tile.valid(),
+        );
+        self.normalize_chw(&mut chw, channels, target_h * target_w)?;
+        Ok((chw, [1, channels, target_h, target_w]))
+    }
+
+    fn normalize_chw(&self, chw: &mut [f32], channels: usize, hw: usize) -> Result<()> {
         if let Some(ref norm) = self.normalization {
             // Nested `normalization` blocks exported by Python `geoai` default to raw pixel scale
             // (`1.0`) when `scale`/`rescale_factor` is omitted.
@@ -331,11 +380,10 @@ impl GeoAiOnnxMetadata {
                     "normalization nodata must be finite, got {nd}"
                 )));
             }
-            let nodata_mask: Option<Vec<bool>> = norm.nodata.and_then(|nd| {
-                chw.iter()
-                    .any(|&v| is_nodata(v, Some(nd)))
-                    .then(|| chw.iter().map(|&v| is_nodata(v, Some(nd))).collect())
-            });
+            let nodata_mask: Option<Vec<bool>> = chw
+                .iter()
+                .any(|&v| is_nodata(v, norm.nodata))
+                .then(|| chw.iter().map(|&v| is_nodata(v, norm.nodata)).collect());
             let method = norm
                 .method
                 .as_deref()
@@ -344,7 +392,7 @@ impl GeoAiOnnxMetadata {
             match method.as_str() {
                 "minmax" => {
                     apply_minmax(
-                        &mut chw,
+                        chw,
                         channels,
                         hw,
                         norm.resolved_mins(),
@@ -354,7 +402,7 @@ impl GeoAiOnnxMetadata {
                 }
                 "percentile" => match (&norm.p_low, &norm.p_high) {
                     (Some(ScalarOrVec::PerChannel(lo)), Some(ScalarOrVec::PerChannel(hi))) => {
-                        apply_minmax(&mut chw, channels, hw, Some(lo), Some(hi), norm.nodata)?;
+                        apply_minmax(chw, channels, hw, Some(lo), Some(hi), norm.nodata)?;
                     }
                     (lo_opt, hi_opt) => {
                         let p_low = match lo_opt {
@@ -385,7 +433,7 @@ impl GeoAiOnnxMetadata {
                                 "invalid percentile bounds p_low={p_low}, p_high={p_high} (must satisfy 0 <= p_low < p_high <= 100)"
                             )));
                         }
-                        apply_percentile(&mut chw, channels, hw, p_low, p_high, norm.nodata);
+                        apply_percentile(chw, channels, hw, p_low, p_high, norm.nodata);
                     }
                 },
                 "both" => {
@@ -396,14 +444,14 @@ impl GeoAiOnnxMetadata {
                         OrtError::InvalidConfig("normalization method 'both' requires std".into())
                     })?;
                     apply_minmax(
-                        &mut chw,
+                        chw,
                         channels,
                         hw,
                         norm.resolved_mins(),
                         norm.resolved_maxs(),
                         norm.nodata,
                     )?;
-                    apply_zscore(&mut chw, channels, hw, mean, std, 1.0)?;
+                    apply_zscore(chw, channels, hw, mean, std, 1.0)?;
                 }
                 "zscore" | "welford" => {
                     let mean = norm.resolved_mean().ok_or_else(|| {
@@ -416,10 +464,10 @@ impl GeoAiOnnxMetadata {
                             "normalization method '{method}' requires std"
                         ))
                     })?;
-                    apply_zscore(&mut chw, channels, hw, mean, std, rescale)?;
+                    apply_zscore(chw, channels, hw, mean, std, rescale)?;
                 }
                 "none" => {
-                    for v in &mut chw {
+                    for v in chw.iter_mut() {
                         *v *= rescale;
                     }
                 }
@@ -438,6 +486,15 @@ impl GeoAiOnnxMetadata {
             }
         } else {
             let rescale = self.rescale_factor.unwrap_or(1.0 / 255.0);
+            if !rescale.is_finite() {
+                return Err(OrtError::InvalidConfig(format!(
+                    "rescale_factor must be finite, got {rescale}"
+                )));
+            }
+            let non_finite_mask: Option<Vec<bool>> = chw
+                .iter()
+                .any(|v| !v.is_finite())
+                .then(|| chw.iter().map(|v| !v.is_finite()).collect());
             let do_norm = self
                 .do_normalize
                 .unwrap_or(self.image_mean.is_some() || self.image_std.is_some());
@@ -446,16 +503,102 @@ impl GeoAiOnnxMetadata {
                 let default_std = [0.229f32, 0.224, 0.225];
                 let mean = self.image_mean.as_deref().unwrap_or(&default_mean);
                 let std = self.image_std.as_deref().unwrap_or(&default_std);
-                apply_zscore(&mut chw, channels, hw, mean, std, rescale)?;
+                apply_zscore(chw, channels, hw, mean, std, rescale)?;
             } else {
-                for v in &mut chw {
+                for v in chw.iter_mut() {
                     *v *= rescale;
                 }
             }
+            if let Some(mask) = non_finite_mask {
+                for (v, is_nf) in chw.iter_mut().zip(mask) {
+                    if is_nf {
+                        *v = 0.0;
+                    }
+                }
+            }
         }
-
-        Ok((chw, [1, channels, target_h, target_w]))
+        Ok(())
     }
+}
+
+/// Bilinearly resizes planar CHW `f32` bands into `[channels, dst_h, dst_w]`.
+///
+/// Pixels marked invalid in `valid` (or non-finite) are excluded from bilinear interpolation and
+/// written as `f32::NAN` when no valid neighbor contributes so downstream normalization treats them
+/// as NoData and zeros them cleanly.
+fn resize_chw_f32(
+    data: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    channels: usize,
+    valid: Option<&[bool]>,
+) -> Vec<f32> {
+    let src_hw = src_w * src_h;
+    let dst_hw = dst_w * dst_h;
+    let mut out = vec![0.0f32; channels * dst_hw];
+
+    if src_w == dst_w && src_h == dst_h {
+        for ch in 0..channels {
+            let src_plane = &data[ch * src_hw..(ch + 1) * src_hw];
+            let dst_plane = &mut out[ch * dst_hw..(ch + 1) * dst_hw];
+            if let Some(mask) = valid {
+                for (i, (&val, &ok)) in src_plane.iter().zip(mask).enumerate() {
+                    dst_plane[i] = if ok { val } else { f32::NAN };
+                }
+            } else {
+                dst_plane.copy_from_slice(src_plane);
+            }
+        }
+        return out;
+    }
+
+    let scale_x = src_w as f32 / dst_w as f32;
+    let scale_y = src_h as f32 / dst_h as f32;
+    for r in 0..dst_h {
+        let sy = ((r as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = sy - y0 as f32;
+        for c in 0..dst_w {
+            let sx = ((c as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let fx = sx - x0 as f32;
+
+            let idx = [
+                y0 * src_w + x0,
+                y0 * src_w + x1,
+                y1 * src_w + x0,
+                y1 * src_w + x1,
+            ];
+            let weights = [
+                (1.0 - fx) * (1.0 - fy),
+                fx * (1.0 - fy),
+                (1.0 - fx) * fy,
+                fx * fy,
+            ];
+            let dst = r * dst_w + c;
+            for ch in 0..channels {
+                let base = ch * src_hw;
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                for (&p, &w) in idx.iter().zip(&weights) {
+                    if valid.is_some_and(|m| !m[p]) {
+                        continue;
+                    }
+                    let v = data[base + p];
+                    if v.is_finite() {
+                        sum += v * w;
+                        wsum += w;
+                    }
+                }
+                out[ch * dst_hw + dst] = if wsum > 0.0 { sum / wsum } else { f32::NAN };
+            }
+        }
+    }
+    out
 }
 
 /// Bilinearly resizes interleaved RGB bytes into planar `[C, dst_h, dst_w]` `f32` values in `[0, 255]`.
@@ -843,5 +986,57 @@ mod tests {
             ..GeoAiOnnxMetadata::default()
         };
         assert!(bad_pct.preprocess_tile(&tile).is_err());
+    }
+
+    #[test]
+    fn preprocess_raster_tile_supports_multispectral_f32_and_valid_mask() {
+        // 4-band (R, G, B, NIR) 2x2 reflectance tile with pixel 0 marked invalid.
+        let data = vec![
+            // Band 0 (R)
+            9999.0, 1000.0, 1000.0, 1000.0, // Band 1 (G)
+            9999.0, 2000.0, 2000.0, 2000.0, // Band 2 (B)
+            9999.0, 3000.0, 3000.0, 3000.0, // Band 3 (NIR)
+            9999.0, 4000.0, 4000.0, 4000.0,
+        ];
+        let tile = RasterTile::new(2, 2, 4, data, GeoTransform::north_up(0.0, 2.0, 1.0, 1.0))
+            .unwrap()
+            .with_valid(vec![false, true, true, true])
+            .unwrap();
+
+        let meta = GeoAiOnnxMetadata {
+            input_channels: Some(4),
+            input_height: Some(2),
+            input_width: Some(2),
+            normalization: Some(OnnxNormalization {
+                method: Some("zscore".into()),
+                mean: Some(vec![1000.0, 2000.0, 3000.0, 4000.0]),
+                std: Some(vec![500.0, 500.0, 500.0, 500.0]),
+                ..OnnxNormalization::default()
+            }),
+            ..GeoAiOnnxMetadata::default()
+        };
+        let (buf, shape) = meta.preprocess_raster_tile(&tile).unwrap();
+        assert_eq!(shape, [1, 4, 2, 2]);
+        assert_eq!(buf.len(), 16);
+        for ch in 0..4 {
+            assert_eq!(buf[ch * 4], 0.0, "invalid pixel must be zeroed");
+            for px in 1..4 {
+                assert!(buf[ch * 4 + px].abs() < 1e-5);
+            }
+        }
+
+        // Resizing a 4-band tile to 4x4 preserves all 4 channels.
+        let mut resized_meta = meta.clone();
+        resized_meta.input_height = Some(4);
+        resized_meta.input_width = Some(4);
+        let (rbuf, rshape) = resized_meta.preprocess_raster_tile(&tile).unwrap();
+        assert_eq!(rshape, [1, 4, 4, 4]);
+        assert_eq!(rbuf.len(), 64);
+        assert!(rbuf.iter().all(|v| v.is_finite()));
+
+        // Requesting more channels than the RasterTile provides returns an error.
+        let mut too_many = meta;
+        too_many.input_channels = Some(6);
+        assert!(too_many.preprocess_raster_tile(&tile).is_err());
     }
 }

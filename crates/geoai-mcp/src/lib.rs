@@ -78,17 +78,32 @@ pub struct McpServer<P: ModelProvider> {
 
 impl<P: ModelProvider> McpServer<P> {
     /// Creates a new MCP server using `provider` and `config`.
+    ///
+    /// Configured `output_dir` and `input_dirs` roots are canonicalized eagerly when valid.
+    /// Prefer [`Self::try_new`] when startup should fail immediately on invalid directory paths.
     #[must_use]
     pub fn new(provider: P, config: ServerConfig) -> Self {
         Self {
             provider,
             tile_cache: TileEmbeddingCache::new(config.tile_cache_capacity),
-            policy: tools::AccessPolicy {
-                output_dir: config.output_dir,
-                input_dirs: config.input_dirs,
-                allow_remote: config.allow_remote,
-            },
+            policy: tools::AccessPolicy::from_config_eager(&config),
         }
+    }
+
+    /// Creates a new MCP server after validating and pre-canonicalizing configured
+    /// `output_dir` and `input_dirs` roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if any configured `output_dir` or `input_dirs` entry does not exist,
+    /// is not a directory, or cannot be canonicalized.
+    pub fn try_new(provider: P, config: ServerConfig) -> io::Result<Self> {
+        let policy = tools::AccessPolicy::try_from_config(&config)?;
+        Ok(Self {
+            provider,
+            tile_cache: TileEmbeddingCache::new(config.tile_cache_capacity),
+            policy,
+        })
     }
 
     /// Borrow the underlying model provider (useful in tests for inspecting call counts).
@@ -406,7 +421,7 @@ pub fn serve_io<P: ModelProvider, R: BufRead, W: Write>(
 #[cfg(feature = "candle")]
 pub fn serve_stdio(device: &str, config: ServerConfig) -> io::Result<()> {
     let provider = CandleModelProvider::new(device).with_offline(config.offline);
-    let mut server = McpServer::new(provider, config);
+    let mut server = McpServer::try_new(provider, config)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_io(
@@ -1275,5 +1290,40 @@ mod tests {
         let am_resp: Value =
             serde_json::from_str(&server.handle_line(&bad_am.to_string()).unwrap()).unwrap();
         assert_eq!(am_resp["result"]["isError"], true);
+    }
+
+    #[test]
+    fn try_new_pre_canonicalizes_and_rejects_invalid_policy_dirs() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("not_a_dir.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let bad_in = McpServer::try_new(
+            MockProvider::new(),
+            ServerConfig {
+                input_dirs: vec![dir.path().join("missing_dir")],
+                ..ServerConfig::default()
+            },
+        );
+        assert!(bad_in.is_err());
+
+        let bad_out = McpServer::try_new(
+            MockProvider::new(),
+            ServerConfig {
+                output_dir: Some(file),
+                ..ServerConfig::default()
+            },
+        );
+        assert!(bad_out.is_err());
+
+        let ok = McpServer::try_new(
+            MockProvider::new(),
+            ServerConfig {
+                input_dirs: vec![dir.path().to_path_buf()],
+                output_dir: Some(dir.path().to_path_buf()),
+                ..ServerConfig::default()
+            },
+        );
+        assert!(ok.is_ok());
     }
 }

@@ -20,7 +20,7 @@ pub use auto_mask::{
     AutoMaskConfig, auto_mask_tile, auto_mask_tile_with_valid, build_point_grid, nms_masks,
 };
 pub use error::{Error, Result};
-pub use image::{ImageTile, Mask, PixelBox};
+pub use image::{ImageTile, Mask, MaskLogits, PixelBox, RasterTile};
 pub use normalize::{BandStretch, compute_rgb_ranges, normalize_rgb_f32};
 pub use prompt::{PixelPrompt, Prompt};
 pub use segmenter::{SegmentOptions, Segmenter, compute_stability_score_rect};

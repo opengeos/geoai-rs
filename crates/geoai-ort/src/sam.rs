@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use geoai_core::{ImageTile, Mask, PixelPrompt, SegmentOptions, Segmenter};
+use geoai_core::{ImageTile, Mask, MaskLogits, PixelPrompt, SegmentOptions, Segmenter};
 use ort::environment::Environment;
 use ort::session::{Session, SessionInputValue};
-use ort::value::{Tensor, TensorRef};
+use ort::value::{Tensor, TensorElementType, TensorRef, ValueType};
 
 use crate::sidecar::resize_rgb_to_chw_f32;
 use crate::{OrtError, Result, default_environment};
@@ -50,6 +50,20 @@ impl OrtSamConfig {
             rescale_to_unit: false,
             encoder_input_name: None,
         }
+    }
+
+    /// Preset for SAM 2 / SAM 2.1 ONNX exports (1024x1024 input normalized to `[0, 1]` with
+    /// ImageNet mean/std and multi-scale high-resolution feature maps).
+    #[must_use]
+    pub fn sam2() -> Self {
+        Self::default()
+    }
+
+    /// Preset for SAM 3 ONNX image-prompt encoder + decoder exports (1024x1024 input
+    /// normalized to `[0, 1]` with ImageNet mean/std).
+    #[must_use]
+    pub fn sam3() -> Self {
+        Self::default()
     }
 }
 
@@ -224,10 +238,11 @@ impl Segmenter for OrtSam {
             return Err(OrtError::InvalidOutput("SAM encoder produced no outputs".into()).into());
         }
 
-        // Prefer an output named `image_embed` / `image_embeddings` as primary, falling back to index 0.
+        // Prefer an output named `image_embed` / `image_embeddings` / `vision_features`,
+        // falling back to index 0.
         let primary_idx = extracted
             .iter()
-            .position(|(n, _, _)| n.contains("image_embed"))
+            .position(|(n, _, _)| is_primary_image_embed_name(n))
             .unwrap_or(0);
         let image_embed = extracted.remove(primary_idx);
 
@@ -245,6 +260,16 @@ impl Segmenter for OrtSam {
         &mut self,
         embeddings: &Self::Embeddings,
         prompts: &[PixelPrompt],
+        options: &SegmentOptions,
+    ) -> geoai_core::Result<Vec<Mask>> {
+        self.decode_with_mask(embeddings, prompts, None, options)
+    }
+
+    fn decode_with_mask(
+        &mut self,
+        embeddings: &Self::Embeddings,
+        prompts: &[PixelPrompt],
+        mask_input: Option<&MaskLogits>,
         options: &SegmentOptions,
     ) -> geoai_core::Result<Vec<Mask>> {
         if prompts.is_empty() {
@@ -269,7 +294,7 @@ impl Segmenter for OrtSam {
             for bx in boxes {
                 let mut group = points.clone();
                 group.push(bx);
-                let mut decoded = self.decode_group(embeddings, &group, options)?;
+                let mut decoded = self.decode_group(embeddings, &group, mask_input, options)?;
                 if !options.multimask_output && decoded.len() > 1 {
                     decoded.truncate(1);
                 }
@@ -277,7 +302,7 @@ impl Segmenter for OrtSam {
             }
             all_masks.sort_by(|a, b| b.score().total_cmp(&a.score()));
         } else {
-            all_masks = self.decode_group(embeddings, prompts, options)?;
+            all_masks = self.decode_group(embeddings, prompts, mask_input, options)?;
             if !options.multimask_output && all_masks.len() > 1 {
                 all_masks.truncate(1);
             }
@@ -291,8 +316,28 @@ impl OrtSam {
         &mut self,
         embeddings: &OrtSamEmbeddings,
         prompts: &[PixelPrompt],
+        mask_input: Option<&MaskLogits>,
         options: &SegmentOptions,
     ) -> geoai_core::Result<Vec<Mask>> {
+        let mask_side = (self.config.input_size / 4).max(1);
+        if let Some(logits) = mask_input {
+            if logits.width() != mask_side || logits.height() != mask_side {
+                return Err(OrtError::InvalidConfig(format!(
+                    "mask_input dimensions {}x{} do not match expected {}x{}",
+                    logits.width(),
+                    logits.height(),
+                    mask_side,
+                    mask_side
+                ))
+                .into());
+            }
+            if logits.data().iter().any(|v| !v.is_finite()) {
+                return Err(
+                    OrtError::InvalidConfig("mask_input logits must be finite".into()).into(),
+                );
+            }
+        }
+
         let sx = embeddings.resized_width as f32 / embeddings.orig_width as f32;
         let sy = embeddings.resized_height as f32 / embeddings.orig_height as f32;
         let mut coords: Vec<f32> = Vec::new();
@@ -352,26 +397,31 @@ impl OrtSam {
         }
 
         let num_pts = labels.len();
-        let decoder_inputs: Vec<String> = self
+        let decoder_inputs: Vec<(String, Option<TensorElementType>)> = self
             .decoder
             .inputs()
             .iter()
-            .map(|i| i.name().to_string())
+            .map(|i| {
+                let elem_ty = match i.dtype() {
+                    ValueType::Tensor { ty, .. } => Some(*ty),
+                    _ => None,
+                };
+                (i.name().to_string(), elem_ty)
+            })
             .collect();
 
         // Borrow cached encoder feature buffers via `TensorRef::from_array_view` (zero copy).
         let mut feed: Vec<(String, SessionInputValue<'_>)> = Vec::new();
-        for name in &decoder_inputs {
-            if *name == embeddings.image_embed.0 || name.contains("image_embed") {
+        for (name, elem_ty) in &decoder_inputs {
+            if *name == embeddings.image_embed.0 || is_primary_image_embed_name(name) {
                 let view = TensorRef::from_array_view((
                     embeddings.image_embed.1.as_slice(),
                     embeddings.image_embed.2.as_slice(),
                 ))
                 .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(view)));
-            } else if let Some((_, dims, data)) =
-                embeddings.extra_features.iter().find(|(n, _, _)| n == name)
-            {
+            } else if let Some(idx) = find_extra_feature_index(name, &embeddings.extra_features) {
+                let (_, ref dims, ref data) = embeddings.extra_features[idx];
                 let view = TensorRef::from_array_view((dims.as_slice(), data.as_slice()))
                     .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(view)));
@@ -384,23 +434,77 @@ impl OrtSam {
                     .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("mask_input") && !name.contains("has_") {
-                let mask_side = (self.config.input_size / 4).max(1);
-                let t = Tensor::from_array((
-                    [1usize, 1, mask_side, mask_side],
-                    vec![0.0f32; mask_side * mask_side],
-                ))
-                .map_err(OrtError::from)?;
+                let mask_data = match mask_input {
+                    Some(logits) => logits.data().to_vec(),
+                    None => vec![0.0f32; mask_side * mask_side],
+                };
+                let t = Tensor::from_array(([1usize, 1, mask_side, mask_side], mask_data))
+                    .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("has_mask_input") {
-                let t = Tensor::from_array(([1usize], vec![0.0f32])).map_err(OrtError::from)?;
-                feed.push((name.clone(), SessionInputValue::from(t)));
+                let has_mask = mask_input.is_some();
+                let val: SessionInputValue<'_> = match elem_ty {
+                    Some(TensorElementType::Bool) => Tensor::from_array(([1usize], vec![has_mask]))
+                        .map_err(OrtError::from)?
+                        .into(),
+                    Some(TensorElementType::Int64) => {
+                        Tensor::from_array(([1usize], vec![i64::from(has_mask)]))
+                            .map_err(OrtError::from)?
+                            .into()
+                    }
+                    Some(TensorElementType::Int32) => {
+                        Tensor::from_array(([1usize], vec![i32::from(has_mask)]))
+                            .map_err(OrtError::from)?
+                            .into()
+                    }
+                    _ => Tensor::from_array(([1usize], vec![if has_mask { 1.0f32 } else { 0.0 }]))
+                        .map_err(OrtError::from)?
+                        .into(),
+                };
+                feed.push((name.clone(), val));
+            } else if name.contains("multimask") {
+                let mm = options.multimask_output;
+                let val: SessionInputValue<'_> = match elem_ty {
+                    Some(TensorElementType::Bool) => Tensor::from_array(([1usize], vec![mm]))
+                        .map_err(OrtError::from)?
+                        .into(),
+                    Some(TensorElementType::Int64) => {
+                        Tensor::from_array(([1usize], vec![i64::from(mm)]))
+                            .map_err(OrtError::from)?
+                            .into()
+                    }
+                    Some(TensorElementType::Int32) => {
+                        Tensor::from_array(([1usize], vec![i32::from(mm)]))
+                            .map_err(OrtError::from)?
+                            .into()
+                    }
+                    _ => Tensor::from_array(([1usize], vec![if mm { 1.0f32 } else { 0.0 }]))
+                        .map_err(OrtError::from)?
+                        .into(),
+                };
+                feed.push((name.clone(), val));
             } else if name.contains("orig_im_size") {
-                let t = Tensor::from_array((
-                    [2usize],
-                    vec![embeddings.orig_height as f32, embeddings.orig_width as f32],
-                ))
-                .map_err(OrtError::from)?;
-                feed.push((name.clone(), SessionInputValue::from(t)));
+                let val: SessionInputValue<'_> = match elem_ty {
+                    Some(TensorElementType::Int64) => Tensor::from_array((
+                        [2usize],
+                        vec![embeddings.orig_height as i64, embeddings.orig_width as i64],
+                    ))
+                    .map_err(OrtError::from)?
+                    .into(),
+                    Some(TensorElementType::Int32) => Tensor::from_array((
+                        [2usize],
+                        vec![embeddings.orig_height as i32, embeddings.orig_width as i32],
+                    ))
+                    .map_err(OrtError::from)?
+                    .into(),
+                    _ => Tensor::from_array((
+                        [2usize],
+                        vec![embeddings.orig_height as f32, embeddings.orig_width as f32],
+                    ))
+                    .map_err(OrtError::from)?
+                    .into(),
+                };
+                feed.push((name.clone(), val));
             }
         }
 
@@ -412,16 +516,14 @@ impl OrtSam {
             .collect();
         let outputs = self.decoder.run(feed).map_err(OrtError::from)?;
 
-        let mask_name = decoder_outputs
-            .iter()
-            .find(|n| n.contains("mask"))
-            .or_else(|| decoder_outputs.first())
+        let mask_name = find_primary_mask_output_name(&decoder_outputs)
             .ok_or_else(|| OrtError::InvalidOutput("SAM decoder produced no outputs".into()))?;
-        // Only an explicit IoU output supplies per-mask quality scores; never fall back to
+        let low_res_name = find_low_res_mask_output_name(&decoder_outputs);
+        // Only an explicit IoU/score output supplies per-mask quality scores; never fall back to
         // an unrelated positional output or non-IoU logits tensor.
-        let iou_name = decoder_outputs.iter().find(|n| n.contains("iou"));
+        let iou_name = find_iou_output_name(&decoder_outputs);
 
-        let mask_val = outputs.get(mask_name.as_str()).ok_or_else(|| {
+        let mask_val = outputs.get(mask_name).ok_or_else(|| {
             OrtError::InvalidOutput(format!("missing SAM decoder output `{mask_name}`"))
         })?;
         let (m_shape, m_data) = mask_val
@@ -448,8 +550,32 @@ impl OrtSam {
             .into());
         }
 
+        // Optional dedicated `low_res_masks` output (for example SAM 1 ONNX exports that emit
+        // both full-res `masks` and 256x256 `low_res_masks`).
+        let low_res_tensor: Option<(usize, usize, &[f32])> = if let Some(lr_name) = low_res_name
+            && lr_name != mask_name
+            && let Some(lr_val) = outputs.get(lr_name)
+            && let Ok((lr_shape, lr_data)) = lr_val.try_extract_tensor::<f32>()
+            && lr_shape.len() == 4
+            && lr_shape.iter().all(|&d| d >= 0)
+            && lr_shape[1] as usize == num_masks
+        {
+            let lr_h = lr_shape[2] as usize;
+            let lr_w = lr_shape[3] as usize;
+            let lr_elems = num_masks
+                .checked_mul(lr_h)
+                .and_then(|n| n.checked_mul(lr_w));
+            if lr_h > 0 && lr_w > 0 && lr_elems.is_some_and(|e| lr_data.len() >= e) {
+                Some((lr_w, lr_h, lr_data))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let scores: Vec<f32> = if let Some(sname) = iou_name {
-            let score_val = outputs.get(sname.as_str()).ok_or_else(|| {
+            let score_val = outputs.get(sname).ok_or_else(|| {
                 OrtError::InvalidOutput(format!("missing SAM decoder output `{sname}`"))
             })?;
             let (_, s_data) = score_val
@@ -522,6 +648,12 @@ impl OrtSam {
                 options.mask_threshold,
                 options.stability_score_offset,
             );
+            let low_res_logits = if let Some((lr_w, lr_h, lr_data)) = low_res_tensor {
+                let lr_plane = &lr_data[m * lr_h * lr_w..(m + 1) * lr_h * lr_w];
+                MaskLogits::new(lr_w, lr_h, lr_plane.to_vec())?
+            } else {
+                MaskLogits::new(mw, mh, plane.to_vec())?
+            };
             masks.push(
                 Mask::new(
                     embeddings.orig_width,
@@ -529,13 +661,77 @@ impl OrtSam {
                     upsampled,
                     score,
                 )?
-                .with_stability_score(stability),
+                .with_stability_score(stability)
+                .with_low_res_logits(low_res_logits),
             );
         }
 
         masks.sort_by(|a, b| b.score().total_cmp(&a.score()));
         Ok(masks)
     }
+}
+
+fn is_primary_image_embed_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("image_embed") || lower == "vision_features" || lower == "image_encoder_features"
+}
+
+fn high_res_feature_slot(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    let is_feat = lower.contains("high_res") || lower.contains("feat");
+    if is_feat && (lower.ends_with("_0") || lower.ends_with("_s0") || lower.ends_with("feats0")) {
+        return Some(0);
+    }
+    if is_feat && (lower.ends_with("_1") || lower.ends_with("_s1") || lower.ends_with("feats1")) {
+        return Some(1);
+    }
+    None
+}
+
+fn find_extra_feature_index(
+    decoder_input_name: &str,
+    extras: &[(String, Vec<usize>, Vec<f32>)],
+) -> Option<usize> {
+    if let Some(idx) = extras.iter().position(|(n, _, _)| n == decoder_input_name) {
+        return Some(idx);
+    }
+    if let Some(slot) = high_res_feature_slot(decoder_input_name) {
+        return extras
+            .iter()
+            .position(|(n, _, _)| high_res_feature_slot(n) == Some(slot));
+    }
+    None
+}
+
+fn find_primary_mask_output_name(outputs: &[String]) -> Option<&str> {
+    outputs
+        .iter()
+        .find(|n| matches!(n.as_str(), "masks" | "pred_masks"))
+        .or_else(|| {
+            outputs
+                .iter()
+                .find(|n| n.contains("low_res") && n.contains("mask"))
+        })
+        .or_else(|| outputs.iter().find(|n| n.contains("mask")))
+        .or_else(|| outputs.first())
+        .map(String::as_str)
+}
+
+fn find_low_res_mask_output_name(outputs: &[String]) -> Option<&str> {
+    outputs
+        .iter()
+        .find(|n| n.contains("low_res") && n.contains("mask"))
+        .map(String::as_str)
+}
+
+fn find_iou_output_name(outputs: &[String]) -> Option<&str> {
+    outputs
+        .iter()
+        .find(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("iou") || lower == "scores" || lower == "pred_iou"
+        })
+        .map(String::as_str)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,5 +802,68 @@ mod tests {
         assert!(
             (geoai_core::compute_stability_score_rect(&grid, 4, 4, 2, 0.0, 1.0) - 1.0).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn sam2_and_sam3_presets_and_tensor_name_aliases_resolve() {
+        let s1 = OrtSamConfig::sam1();
+        let s2 = OrtSamConfig::sam2();
+        let s3 = OrtSamConfig::sam3();
+        assert!(!s1.rescale_to_unit);
+        assert!(s2.rescale_to_unit);
+        assert!(s3.rescale_to_unit);
+        assert_eq!(s2.input_size, 1024);
+        assert_eq!(s3.input_size, 1024);
+
+        assert!(is_primary_image_embed_name("image_embed"));
+        assert!(is_primary_image_embed_name("image_embeddings"));
+        assert!(is_primary_image_embed_name("vision_features"));
+        assert!(!is_primary_image_embed_name("high_res_feats_0"));
+
+        let extras = vec![
+            (
+                "high_res_feats_s0".to_string(),
+                vec![1, 32, 256, 256],
+                vec![],
+            ),
+            (
+                "high_res_feats_s1".to_string(),
+                vec![1, 64, 128, 128],
+                vec![],
+            ),
+        ];
+        assert_eq!(
+            find_extra_feature_index("high_res_feats_0", &extras),
+            Some(0)
+        );
+        assert_eq!(
+            find_extra_feature_index("high_res_feats_1", &extras),
+            Some(1)
+        );
+        assert_eq!(
+            find_extra_feature_index("high_res_feats_s1", &extras),
+            Some(1)
+        );
+        assert_eq!(find_extra_feature_index("point_coords", &extras), None);
+
+        let sam1_outs = vec![
+            "masks".to_string(),
+            "iou_predictions".to_string(),
+            "low_res_masks".to_string(),
+        ];
+        assert_eq!(find_primary_mask_output_name(&sam1_outs), Some("masks"));
+        assert_eq!(
+            find_low_res_mask_output_name(&sam1_outs),
+            Some("low_res_masks")
+        );
+        assert_eq!(find_iou_output_name(&sam1_outs), Some("iou_predictions"));
+
+        let sam2_outs = vec!["pred_masks".to_string(), "scores".to_string()];
+        assert_eq!(
+            find_primary_mask_output_name(&sam2_outs),
+            Some("pred_masks")
+        );
+        assert_eq!(find_low_res_mask_output_name(&sam2_outs), None);
+        assert_eq!(find_iou_output_name(&sam2_outs), Some("scores"));
     }
 }

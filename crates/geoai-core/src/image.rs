@@ -1,4 +1,4 @@
-use crate::{Error, GeoTransform, Result};
+use crate::{BandStretch, Error, GeoTransform, Result, normalize_rgb_f32};
 
 /// Returns `width * height * channels`, or an error when it overflows.
 fn buffer_len(width: usize, height: usize, channels: usize) -> Result<usize> {
@@ -115,6 +115,232 @@ impl PixelBox {
     }
 }
 
+/// Raw low-resolution mask logits (typically `256 x 256` for SAM) suitable for
+/// passing back into [`crate::Segmenter::decode_with_mask`] during interactive
+/// mask refinement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskLogits {
+    width: usize,
+    height: usize,
+    data: Vec<f32>,
+}
+
+impl MaskLogits {
+    /// Creates a validated low-resolution logit grid (`width * height` values).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionOverflow`] on overflow or [`Error::BufferSize`] when
+    /// `data.len() != width * height`.
+    pub fn new(width: usize, height: usize, data: Vec<f32>) -> Result<Self> {
+        let expected = buffer_len(width, height, 1)?;
+        if data.len() != expected {
+            return Err(Error::BufferSize {
+                expected,
+                actual: data.len(),
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Grid width in pixels (for example `256`).
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Grid height in pixels (for example `256`).
+    #[must_use]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Row-major `f32` logit buffer.
+    #[must_use]
+    pub fn data(&self) -> &[f32] {
+        &self.data
+    }
+}
+
+/// Multi-band (`C >= 1`) floating-point CHW raster tile with optional pixel validity mask
+/// and geotransform, enabling multispectral (`> 3` band) inference pipelines without
+/// truncating imagery to 8-bit RGB.
+#[derive(Debug, Clone)]
+pub struct RasterTile {
+    width: usize,
+    height: usize,
+    bands: usize,
+    data: Vec<f32>,
+    valid: Option<Vec<bool>>,
+    transform: GeoTransform,
+}
+
+impl RasterTile {
+    /// Creates a CHW (`bands x height x width`) multispectral tile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] when `bands == 0`, [`Error::DimensionOverflow`]
+    /// on overflow, or [`Error::BufferSize`] when `data.len() != bands * width * height`.
+    pub fn new(
+        width: usize,
+        height: usize,
+        bands: usize,
+        data: Vec<f32>,
+        transform: GeoTransform,
+    ) -> Result<Self> {
+        if bands == 0 {
+            return Err(Error::InvalidConfig(
+                "RasterTile requires at least 1 band".into(),
+            ));
+        }
+        let expected = buffer_len(width, height, bands)?;
+        if data.len() != expected {
+            return Err(Error::BufferSize {
+                expected,
+                actual: data.len(),
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            bands,
+            data,
+            valid: None,
+            transform,
+        })
+    }
+
+    /// Attaches a per-pixel validity mask (`width * height`, `false` = NoData).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BufferSize`] when `valid.len() != width * height`.
+    pub fn with_valid(mut self, valid: Vec<bool>) -> Result<Self> {
+        let expected = buffer_len(self.width, self.height, 1)?;
+        if valid.len() != expected {
+            return Err(Error::BufferSize {
+                expected,
+                actual: valid.len(),
+            });
+        }
+        self.valid = Some(valid);
+        Ok(self)
+    }
+
+    /// Promotes an 8-bit interleaved RGB [`ImageTile`] into a 3-band `f32` CHW [`RasterTile`].
+    #[must_use]
+    pub fn from_image_tile(tile: &ImageTile) -> Self {
+        let w = tile.width();
+        let h = tile.height();
+        let hw = w * h;
+        let mut data = vec![0.0f32; 3 * hw];
+        for (i, px) in tile.rgb().as_chunks::<3>().0.iter().enumerate() {
+            data[i] = f32::from(px[0]);
+            data[hw + i] = f32::from(px[1]);
+            data[2 * hw + i] = f32::from(px[2]);
+        }
+        Self {
+            width: w,
+            height: h,
+            bands: 3,
+            data,
+            valid: None,
+            transform: *tile.transform(),
+        }
+    }
+
+    /// Projects any three 0-based band indices `[r, g, b]` into an 8-bit RGB [`ImageTile`]
+    /// using `stretch` (for example visualizing or feeding RGB-only models from 4-band RGBN
+    /// or Sentinel-2 multispectral tiles).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if any band index is out of range or `stretch` is invalid.
+    pub fn to_image_tile_rgb(
+        &self,
+        band_indices: [usize; 3],
+        stretch: BandStretch,
+    ) -> Result<ImageTile> {
+        for &idx in &band_indices {
+            if idx >= self.bands {
+                return Err(Error::InvalidConfig(format!(
+                    "band index {idx} out of range for {}-band RasterTile",
+                    self.bands
+                )));
+            }
+        }
+        let r = self.band_slice(band_indices[0]).expect("validated band");
+        let g = self.band_slice(band_indices[1]).expect("validated band");
+        let b = self.band_slice(band_indices[2]).expect("validated band");
+        let (rgb, _valid) = if let Some(valid) = self.valid.as_deref() {
+            let mask_band = |src: &[f32]| -> Vec<f32> {
+                src.iter()
+                    .zip(valid.iter())
+                    .map(|(&v, &ok)| if ok { v } else { f32::NAN })
+                    .collect()
+            };
+            let rm = mask_band(r);
+            let gm = mask_band(g);
+            let bm = mask_band(b);
+            normalize_rgb_f32([&rm, &gm, &bm], self.width, self.height, stretch)?
+        } else {
+            normalize_rgb_f32([r, g, b], self.width, self.height, stretch)?
+        };
+        ImageTile::new(self.width, self.height, rgb, self.transform)
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Number of spectral bands.
+    #[must_use]
+    pub fn bands(&self) -> usize {
+        self.bands
+    }
+
+    /// Planar CHW (`bands x height x width`) `f32` pixel buffer.
+    #[must_use]
+    pub fn data(&self) -> &[f32] {
+        &self.data
+    }
+
+    /// Slice for 0-based `band` (`width * height` values), or `None` if out of range.
+    #[must_use]
+    pub fn band_slice(&self, band: usize) -> Option<&[f32]> {
+        if band >= self.bands {
+            return None;
+        }
+        let hw = self.width * self.height;
+        Some(&self.data[band * hw..(band + 1) * hw])
+    }
+
+    /// Optional per-pixel validity mask (`false` = NoData).
+    #[must_use]
+    pub fn valid(&self) -> Option<&[bool]> {
+        self.valid.as_deref()
+    }
+
+    /// Tile affine geotransform.
+    #[must_use]
+    pub fn transform(&self) -> &GeoTransform {
+        &self.transform
+    }
+}
+
 /// A binary mask returned by a model for one tile, with its quality score.
 #[derive(Debug, Clone)]
 pub struct Mask {
@@ -123,6 +349,7 @@ pub struct Mask {
     data: Vec<bool>,
     score: f32,
     stability_score: Option<f32>,
+    low_res_logits: Option<MaskLogits>,
 }
 
 impl Mask {
@@ -147,6 +374,7 @@ impl Mask {
             data,
             score,
             stability_score: None,
+            low_res_logits: None,
         })
     }
 
@@ -154,6 +382,18 @@ impl Mask {
     pub fn with_stability_score(mut self, stability_score: f32) -> Self {
         self.stability_score = Some(stability_score);
         self
+    }
+
+    /// Attaches raw low-resolution mask logits (e.g. `256 x 256`) for interactive refinement.
+    pub fn with_low_res_logits(mut self, logits: MaskLogits) -> Self {
+        self.low_res_logits = Some(logits);
+        self
+    }
+
+    /// Raw low-resolution mask logits if supplied by the backend.
+    #[must_use]
+    pub fn low_res_logits(&self) -> Option<&MaskLogits> {
+        self.low_res_logits.as_ref()
     }
 
     /// Width in pixels.
@@ -458,5 +698,53 @@ mod tests {
         assert_eq!(iou_small, 0.0);
         let iou_huge = mask.iou_with_boxes(full, usize::MAX, &mask, full, usize::MAX);
         assert!(iou_huge.is_finite() && iou_huge >= 0.0);
+    }
+
+    #[test]
+    fn raster_tile_supports_multispectral_bands_and_rgb_projection() {
+        let gt = GeoTransform::north_up(0.0, 2.0, 1.0, 1.0);
+        // 2x2 4-band RGBN tile (bands 0..4).
+        let mut data = Vec::with_capacity(16);
+        data.extend_from_slice(&[10.0, 20.0, 30.0, 40.0]); // R
+        data.extend_from_slice(&[50.0, 60.0, 70.0, 80.0]); // G
+        data.extend_from_slice(&[90.0, 100.0, 110.0, 120.0]); // B
+        data.extend_from_slice(&[200.0, 210.0, 220.0, 230.0]); // NIR
+        let rt = RasterTile::new(2, 2, 4, data, gt)
+            .unwrap()
+            .with_valid(vec![true, true, true, false])
+            .unwrap();
+        assert_eq!(rt.bands(), 4);
+        assert_eq!(rt.band_slice(3).unwrap(), &[200.0, 210.0, 220.0, 230.0]);
+        assert!(rt.band_slice(4).is_none());
+
+        // Project NIR-R-G false color into an 8-bit ImageTile.
+        let rgb = rt
+            .to_image_tile_rgb([3, 0, 1], BandStretch::PassThroughU8)
+            .unwrap();
+        assert_eq!(rgb.rgb()[0..3], [200, 10, 50]);
+        // Pixel 3 is invalid (NoData), so it maps to 0.
+        assert_eq!(rgb.rgb()[9..12], [0, 0, 0]);
+
+        // Round-trip ImageTile -> RasterTile.
+        let promoted = RasterTile::from_image_tile(&rgb);
+        assert_eq!(promoted.bands(), 3);
+        assert_eq!(promoted.band_slice(0).unwrap()[0], 200.0);
+
+        // Zero bands and out-of-range band projection are rejected.
+        assert!(RasterTile::new(2, 2, 0, vec![], gt).is_err());
+        assert!(
+            rt.to_image_tile_rgb([4, 0, 1], BandStretch::PassThroughU8)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mask_logits_round_trip_on_mask() {
+        let logits = MaskLogits::new(2, 2, vec![1.5, -1.5, 0.5, -0.5]).unwrap();
+        assert!(MaskLogits::new(2, 2, vec![1.0]).is_err());
+        let mask = Mask::new(2, 2, vec![true, false, true, false], 0.9)
+            .unwrap()
+            .with_low_res_logits(logits.clone());
+        assert_eq!(mask.low_res_logits(), Some(&logits));
     }
 }
