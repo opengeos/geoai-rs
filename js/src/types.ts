@@ -66,6 +66,28 @@ export interface GeoAiFeatureCollection {
   features: GeoAiFeature[];
 }
 
+/** Progress event emitted while streaming model weights in `GeoAiWorkerClient.initFromUrl`. */
+export interface InitFromUrlProgress {
+  /** Number of bytes received so far. */
+  loaded: number;
+  /** Total expected byte length from `Content-Length`, or `null` when unknown. */
+  total: number | null;
+}
+
+/** Optional download, cancellation, and caching controls for `GeoAiWorkerClient.initFromUrl`. */
+export interface InitFromUrlOptions {
+  /** Optional `AbortSignal` to cancel the weight download before worker initialization. */
+  signal?: AbortSignal;
+  /** Optional streaming download progress callback. */
+  onProgress?: (progress: InitFromUrlProgress) => void;
+  /**
+   * Optional Web Cache API cache name (for example `"geoai-weights-v1"`).
+   *
+   * Downloaded weights are only stored in the cache after optional SHA-256 verification succeeds.
+   */
+  cacheName?: string;
+}
+
 /** Minimal interface matching the wasm-bindgen generated module. */
 export interface GeoAiWasmSessionLike {
   setTile(
@@ -88,6 +110,11 @@ export interface GeoAiWasmModuleLike {
   default?: (moduleOrPath?: string | URL | BufferSource) => Promise<unknown>;
   init_panic_hook?: () => void;
   version(): string;
+  previewCogBytes?: (
+    tifBytes: Uint8Array,
+    maxSize: number,
+    bands?: Uint32Array | null,
+  ) => string;
   GeoAiSession: {
     fromWeights(safetensorsBytes: Uint8Array): GeoAiWasmSessionLike;
     fromModelWeights(modelSlug: string, safetensorsBytes: Uint8Array): GeoAiWasmSessionLike;

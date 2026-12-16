@@ -174,6 +174,21 @@ impl CandleSegFormer {
         Self::from_var_builder(config, num_labels, class_names, vb, dev)
     }
 
+    /// Loads SegFormer weights from in-memory Hugging Face `config.json` text and `.safetensors`
+    /// bytes (works on WASM without filesystem access).
+    pub fn from_config_json_and_bytes(
+        config_json: &str,
+        bytes: &[u8],
+        device: DevicePreference,
+    ) -> Result<Self> {
+        let cfg: SegFormerConfig = serde_json::from_str(config_json).map_err(|e| {
+            CandleError::InvalidConfig(format!("invalid SegFormer config.json: {e}"))
+        })?;
+        let num_labels = cfg.id2label.len().max(1);
+        let class_names = extract_class_names(&cfg, num_labels);
+        Self::from_safetensors_bytes(&cfg, num_labels, class_names, bytes, device)
+    }
+
     /// Constructs [`CandleSegFormer`] from a Candle [`VarBuilder`].
     pub fn from_var_builder(
         config: &SegFormerConfig,

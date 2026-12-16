@@ -10,6 +10,8 @@ export type {
   GeoAiWasmSessionLike,
   GeoJsonPolygon,
   GeoTransform,
+  InitFromUrlOptions,
+  InitFromUrlProgress,
   WorkerRequest,
   WorkerResponse,
 } from "./types.js";

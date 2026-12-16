@@ -4,6 +4,7 @@ import type {
   GeoAiFeatureCollection,
   GeoAiPrompts,
   GeoTransform,
+  InitFromUrlOptions,
   WorkerRequest,
   WorkerResponse,
 } from "./types.js";
@@ -158,15 +159,20 @@ export class GeoAiWorkerClient {
     return this.initOwned(copy, modelSlug);
   }
 
-  /** Fetches safetensors weights from `weightsUrl`, optionally verifies SHA-256, and initializes the worker session. */
+  /**
+   * Fetches safetensors weights from `weightsUrl`, optionally verifies SHA-256,
+   * optionally caches verified weights via the Web Cache API, and initializes the worker session.
+   */
   async initFromUrl(
     weightsUrl: string,
     modelSlug = "mobile-sam",
     expectedSha256?: string,
+    options?: InitFromUrlOptions,
   ): Promise<{ version: string; modelSlug: string }> {
     if (this.disposed || this.disposing) {
       throw new Error("GeoAiWorkerClient has been disposed.");
     }
+    throwIfAborted(options?.signal);
     if (expectedSha256 && !globalThis.crypto?.subtle) {
       throw new Error(
         "Cannot verify weights SHA-256: crypto.subtle is unavailable (secure context required).",
@@ -176,24 +182,85 @@ export class GeoAiWorkerClient {
       this.worker = this.spawnWorker();
       this.workerError = null;
     }
-    const resp = await fetch(weightsUrl);
-    if (!resp.ok) {
-      throw new Error(`Failed to fetch weights from ${weightsUrl}: HTTP ${resp.status}`);
+
+    let cache: Cache | null = null;
+    if (options?.cacheName && typeof globalThis.caches?.open === "function") {
+      try {
+        cache = await globalThis.caches.open(options.cacheName);
+      } catch {
+        cache = null;
+      }
     }
+
+    let bytes: Uint8Array | null = null;
+    let fromCache = false;
+    if (cache) {
+      try {
+        const cached = await cache.match(weightsUrl);
+        if (cached && cached.ok) {
+          const cachedBytes = new Uint8Array(await cached.arrayBuffer());
+          throwIfAborted(options?.signal);
+          if (expectedSha256) {
+            const actualHex = await sha256Hex(cachedBytes);
+            if (actualHex === expectedSha256.toLowerCase()) {
+              bytes = cachedBytes;
+              fromCache = true;
+            } else {
+              await cache.delete(weightsUrl).catch(() => {});
+            }
+          } else {
+            bytes = cachedBytes;
+            fromCache = true;
+          }
+        }
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        bytes = null;
+      }
+    }
+
+    if (bytes) {
+      options?.onProgress?.({ loaded: bytes.byteLength, total: bytes.byteLength });
+    } else {
+      const fetchInit = options?.signal ? { signal: options.signal } : undefined;
+      const resp = await fetch(weightsUrl, fetchInit);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch weights from ${weightsUrl}: HTTP ${resp.status}`);
+      }
+      if (this.workerError) {
+        throw this.workerError;
+      }
+      bytes = await readResponseBytes(resp, options);
+      throwIfAborted(options?.signal);
+      if (expectedSha256) {
+        const actualHex = await sha256Hex(bytes);
+        if (actualHex !== expectedSha256.toLowerCase()) {
+          throw new Error(
+            `Weight SHA-256 mismatch for ${modelSlug}: expected ${expectedSha256}, got ${actualHex}`,
+          );
+        }
+      }
+      if (cache && !fromCache) {
+        try {
+          await cache.put(
+            weightsUrl,
+            new Response(bytes.slice(), {
+              status: 200,
+              headers: {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": String(bytes.byteLength),
+              },
+            }),
+          );
+        } catch {
+          // Ignore Cache API quota/security errors; inference can still proceed.
+        }
+      }
+    }
+
+    throwIfAborted(options?.signal);
     if (this.workerError) {
       throw this.workerError;
-    }
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    if (expectedSha256) {
-      const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-      const actualHex = Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
-      if (actualHex !== expectedSha256.toLowerCase()) {
-        throw new Error(
-          `Weight SHA-256 mismatch for ${modelSlug}: expected ${expectedSha256}, got ${actualHex}`,
-        );
-      }
     }
     // Transfer the freshly fetched buffer directly to avoid doubling peak memory.
     return this.initOwned(bytes, modelSlug);
@@ -274,4 +341,76 @@ export class GeoAiWorkerClient {
       this.worker.terminate();
     }
   }
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException === "function") {
+    return new DOMException("The operation was aborted.", "AbortError");
+  }
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : createAbortError();
+  }
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    bytes as Uint8Array<ArrayBuffer>,
+  );
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function readResponseBytes(
+  resp: Response,
+  options?: InitFromUrlOptions,
+): Promise<Uint8Array> {
+  const onProgress = options?.onProgress;
+  if (!onProgress || !resp.body || typeof resp.body.getReader !== "function") {
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    onProgress?.({ loaded: bytes.byteLength, total: bytes.byteLength });
+    return bytes;
+  }
+
+  const rawLen = resp.headers?.get("content-length");
+  const parsedLen = rawLen !== null && rawLen !== undefined ? Number(rawLen) : Number.NaN;
+  const total = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : null;
+
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  try {
+    for (;;) {
+      throwIfAborted(options?.signal);
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress({ loaded, total });
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+
+  const out = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
