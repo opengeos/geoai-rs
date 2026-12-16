@@ -412,6 +412,7 @@ impl OrtSam {
 
         // Borrow cached encoder feature buffers via `TensorRef::from_array_view` (zero copy).
         let mut feed: Vec<(String, SessionInputValue<'_>)> = Vec::new();
+        let mut mask_fed = false;
         for (name, elem_ty) in &decoder_inputs {
             if *name == embeddings.image_embed.0 || is_primary_image_embed_name(name) {
                 let view = TensorRef::from_array_view((
@@ -434,6 +435,7 @@ impl OrtSam {
                     .map_err(OrtError::from)?;
                 feed.push((name.clone(), SessionInputValue::from(t)));
             } else if name.contains("mask_input") && !name.contains("has_") {
+                mask_fed = true;
                 let mask_data = match mask_input {
                     Some(logits) => logits.data().to_vec(),
                     None => vec![0.0f32; mask_side * mask_side],
@@ -506,6 +508,13 @@ impl OrtSam {
                 };
                 feed.push((name.clone(), val));
             }
+        }
+        if mask_input.is_some() && !mask_fed {
+            return Err(OrtError::InvalidConfig(
+                "this ONNX SAM decoder does not accept a `mask_input` tensor for mask refinement"
+                    .into(),
+            )
+            .into());
         }
 
         let decoder_outputs: Vec<String> = self
@@ -650,20 +659,23 @@ impl OrtSam {
             );
             let low_res_logits = if let Some((lr_w, lr_h, lr_data)) = low_res_tensor {
                 let lr_plane = &lr_data[m * lr_h * lr_w..(m + 1) * lr_h * lr_w];
-                MaskLogits::new(lr_w, lr_h, lr_plane.to_vec())?
+                Some(MaskLogits::new(lr_w, lr_h, lr_plane.to_vec())?)
+            } else if mw == mask_side && mh == mask_side {
+                Some(MaskLogits::new(mw, mh, plane.to_vec())?)
             } else {
-                MaskLogits::new(mw, mh, plane.to_vec())?
+                None
             };
-            masks.push(
-                Mask::new(
-                    embeddings.orig_width,
-                    embeddings.orig_height,
-                    upsampled,
-                    score,
-                )?
-                .with_stability_score(stability)
-                .with_low_res_logits(low_res_logits),
-            );
+            let mut mask = Mask::new(
+                embeddings.orig_width,
+                embeddings.orig_height,
+                upsampled,
+                score,
+            )?
+            .with_stability_score(stability);
+            if let Some(logits) = low_res_logits {
+                mask = mask.with_low_res_logits(logits);
+            }
+            masks.push(mask);
         }
 
         masks.sort_by(|a, b| b.score().total_cmp(&a.score()));

@@ -204,6 +204,7 @@ pub fn auto_mask_tile_with_valid<S: Segmenter>(
                 if mask.area() < config.min_mask_region_area {
                     continue;
                 }
+                mask.clear_low_res_logits();
                 candidates.push(mask);
             }
         }

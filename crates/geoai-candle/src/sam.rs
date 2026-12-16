@@ -533,7 +533,10 @@ impl Segmenter for CandleSam {
         prompt_groups: &[&[PixelPrompt]],
         options: &SegmentOptions,
     ) -> geoai_core::Result<Vec<Vec<Mask>>> {
-        const DECODE_BATCH_SIZE: usize = 16;
+        // Bound peak upsampled mask tensor memory (~64 MiB of f32 = 16M elements) across
+        // both the 1024x1024 intermediate upsample and the original tile resolution.
+        const MAX_DECODE_BATCH: usize = 8;
+        const TARGET_BATCH_FLOATS: usize = 16 * 1024 * 1024;
 
         // Fast path: every group is a single point prompt (e.g. automatic mask generation).
         let all_single_points = !prompt_groups.is_empty()
@@ -547,6 +550,14 @@ impl Segmenter for CandleSam {
             }
             return Ok(results);
         }
+
+        let num_masks = if options.multimask_output { 3usize } else { 1 };
+        let orig_pixels = embeddings
+            .original_width
+            .saturating_mul(embeddings.original_height);
+        let max_plane = orig_pixels.max(IMAGE_SIZE * IMAGE_SIZE);
+        let per_item_floats = num_masks.saturating_mul(max_plane).max(1);
+        let batch_size = (TARGET_BATCH_FLOATS / per_item_floats).clamp(1, MAX_DECODE_BATCH);
 
         let scale_x = embeddings.resized_width as f64 / embeddings.original_width as f64;
         let scale_y = embeddings.resized_height as f64 / embeddings.original_height as f64;
@@ -569,7 +580,7 @@ impl Segmenter for CandleSam {
         }
 
         let mut out = Vec::with_capacity(prompt_groups.len());
-        for chunk in scaled.chunks(DECODE_BATCH_SIZE) {
+        for chunk in scaled.chunks(batch_size) {
             let batch_masks = self
                 .decode_single_point_batch(embeddings, chunk, options)
                 .map_err(CandleError::into_core)?;

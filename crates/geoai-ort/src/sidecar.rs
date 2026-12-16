@@ -320,7 +320,20 @@ impl GeoAiOnnxMetadata {
     /// Resizes and normalizes an arbitrary-band `f32` [`RasterTile`] (including 4-band RGB+NIR,
     /// Sentinel-2, or Landsat stacks) into a contiguous NCHW `[1, C, H, W]` `f32` buffer without
     /// quantizing to 8-bit RGB.
+    ///
+    /// Uses the first `C` bands (`0..C`) in order. Use [`Self::preprocess_raster_tile_bands`] to
+    /// select an explicit 0-based band mapping when `tile.bands() > C` or band order differs.
     pub fn preprocess_raster_tile(&self, tile: &RasterTile) -> Result<(Vec<f32>, [usize; 4])> {
+        self.preprocess_raster_tile_bands(tile, None)
+    }
+
+    /// Like [`Self::preprocess_raster_tile`], with optional explicit 0-based `band_indices`
+    /// mapping each model input channel `0..C` to a band in `tile`.
+    pub fn preprocess_raster_tile_bands(
+        &self,
+        tile: &RasterTile,
+        band_indices: Option<&[usize]>,
+    ) -> Result<(Vec<f32>, [usize; 4])> {
         if tile.width() == 0 || tile.height() == 0 {
             return Err(OrtError::InvalidConfig(
                 "source raster tile has zero width or height".into(),
@@ -332,12 +345,34 @@ impl GeoAiOnnxMetadata {
                 "invalid ONNX input dimensions ({channels}, {target_h}, {target_w})"
             )));
         }
-        if tile.bands() < channels {
-            return Err(OrtError::InvalidConfig(format!(
-                "RasterTile provides {} band(s), but sidecar requires {channels} input channel(s)",
-                tile.bands()
-            )));
-        }
+        let selected_bands: Vec<usize> = match band_indices {
+            Some(indices) => {
+                if indices.len() != channels {
+                    return Err(OrtError::InvalidConfig(format!(
+                        "band_indices has {} entry/entries, but sidecar requires {channels} input channel(s)",
+                        indices.len()
+                    )));
+                }
+                for &b in indices {
+                    if b >= tile.bands() {
+                        return Err(OrtError::InvalidConfig(format!(
+                            "band index {b} out of range for {}-band RasterTile",
+                            tile.bands()
+                        )));
+                    }
+                }
+                indices.to_vec()
+            }
+            None => {
+                if tile.bands() < channels {
+                    return Err(OrtError::InvalidConfig(format!(
+                        "RasterTile provides {} band(s), but sidecar requires {channels} input channel(s)",
+                        tile.bands()
+                    )));
+                }
+                (0..channels).collect()
+            }
+        };
         let total_elems = channels
             .checked_mul(target_h)
             .and_then(|n| n.checked_mul(target_w))
@@ -356,7 +391,7 @@ impl GeoAiOnnxMetadata {
             tile.height(),
             target_w,
             target_h,
-            channels,
+            &selected_bands,
             tile.valid(),
         );
         self.normalize_chw(&mut chw, channels, target_h * target_w)?;
@@ -532,16 +567,17 @@ fn resize_chw_f32(
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-    channels: usize,
+    band_indices: &[usize],
     valid: Option<&[bool]>,
 ) -> Vec<f32> {
+    let channels = band_indices.len();
     let src_hw = src_w * src_h;
     let dst_hw = dst_w * dst_h;
     let mut out = vec![0.0f32; channels * dst_hw];
 
     if src_w == dst_w && src_h == dst_h {
-        for ch in 0..channels {
-            let src_plane = &data[ch * src_hw..(ch + 1) * src_hw];
+        for (ch, &src_band) in band_indices.iter().enumerate() {
+            let src_plane = &data[src_band * src_hw..(src_band + 1) * src_hw];
             let dst_plane = &mut out[ch * dst_hw..(ch + 1) * dst_hw];
             if let Some(mask) = valid {
                 for (i, (&val, &ok)) in src_plane.iter().zip(mask).enumerate() {
@@ -580,8 +616,8 @@ fn resize_chw_f32(
                 fx * fy,
             ];
             let dst = r * dst_w + c;
-            for ch in 0..channels {
-                let base = ch * src_hw;
+            for (ch, &src_band) in band_indices.iter().enumerate() {
+                let base = src_band * src_hw;
                 let mut sum = 0.0f32;
                 let mut wsum = 0.0f32;
                 for (&p, &w) in idx.iter().zip(&weights) {
@@ -1033,6 +1069,30 @@ mod tests {
         assert_eq!(rshape, [1, 4, 4, 4]);
         assert_eq!(rbuf.len(), 64);
         assert!(rbuf.iter().all(|v| v.is_finite()));
+
+        // Explicit band subset/reordering via preprocess_raster_tile_bands (e.g. NIR + R).
+        let subset_meta = GeoAiOnnxMetadata {
+            input_channels: Some(2),
+            input_height: Some(2),
+            input_width: Some(2),
+            normalization: Some(OnnxNormalization {
+                method: Some("none".into()),
+                ..OnnxNormalization::default()
+            }),
+            ..GeoAiOnnxMetadata::default()
+        };
+        let (sbuf, sshape) = subset_meta
+            .preprocess_raster_tile_bands(&tile, Some(&[3, 0]))
+            .unwrap();
+        assert_eq!(sshape, [1, 2, 2, 2]);
+        assert_eq!(sbuf[0], 0.0); // invalid pixel zeroed
+        assert_eq!(sbuf[1], 4000.0); // band 3 (NIR)
+        assert_eq!(sbuf[5], 1000.0); // band 0 (R)
+        assert!(
+            subset_meta
+                .preprocess_raster_tile_bands(&tile, Some(&[3, 9]))
+                .is_err()
+        );
 
         // Requesting more channels than the RasterTile provides returns an error.
         let mut too_many = meta;

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{BandStretch, Error, GeoTransform, Result, normalize_rgb_f32};
 
 /// Returns `width * height * channels`, or an error when it overflows.
@@ -122,7 +124,7 @@ impl PixelBox {
 pub struct MaskLogits {
     width: usize,
     height: usize,
-    data: Vec<f32>,
+    data: Arc<[f32]>,
 }
 
 impl MaskLogits {
@@ -143,7 +145,7 @@ impl MaskLogits {
         Ok(Self {
             width,
             height,
-            data,
+            data: Arc::from(data),
         })
     }
 
@@ -394,6 +396,12 @@ impl Mask {
     #[must_use]
     pub fn low_res_logits(&self) -> Option<&MaskLogits> {
         self.low_res_logits.as_ref()
+    }
+
+    /// Drops any attached low-resolution mask logits to reclaim memory when iterative refinement
+    /// is not needed (for example during automatic mask generation).
+    pub fn clear_low_res_logits(&mut self) {
+        self.low_res_logits = None;
     }
 
     /// Width in pixels.
