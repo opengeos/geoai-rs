@@ -56,7 +56,7 @@ const geojson = await client.segment({
 In addition to `GeoAiSession` (MobileSAM / SAM), `geoai-wasm` exports:
 
 - **`GeoAiSegFormerSession`**: in-browser SegFormer (`B0`-`B5`) semantic segmentation (`fromWeightsAndConfig`, `fromPresetWeights`, `segmentTile`, `segmentCogBytes`), returning class histograms and polygonized GeoJSON.
-- **`GeoAiDinoV2Session`**: in-browser DINOv2 (`dinov2-small`, `dinov2-base`, `dinov2-large`) global/patch tile embeddings (`embedTile`) and dense patch-embedding change detection (`changeDetectTiles`).
+- **`GeoAiDinoV2Session`**: in-browser DINOv2 (`dinov2-small`, `dinov2-base`, `dinov2-large`) global/patch tile embeddings (`embedTile`) and dense patch-embedding change detection (`changeDetectTiles`, defaulting `threshold` to `0.35` to emit polygons for map overlays, or `threshold: null` to skip polygonization).
 - **`previewCogBytes(tifBytes, maxSize, bands?)`**: decodes an in-memory GeoTIFF or COG using an appropriate overview level and returns a box-filtered RGBA preview (`{ width, height, rgba_base64, info }`, with `alpha = 0` on NoData pixels) suitable for `<canvas>` or MapLibre image overlays. For large rasters in 32-bit WASM, include overviews (e.g. a Cloud Optimized GeoTIFF) so preview decoding avoids reading a full 2048 px base image.
 
 ## GeoLibre Plugin (`plugins/geolibre/`)

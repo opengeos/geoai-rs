@@ -136,8 +136,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_change_threshold() -> f32 {
-    0.35
+fn default_change_threshold() -> Option<f32> {
+    Some(0.35)
 }
 
 /// JSON-deserializable options for [`SegFormerSession`].
@@ -289,11 +289,17 @@ impl<S: SemanticSegmenter> SegFormerSession<S> {
 }
 
 /// JSON-deserializable options for [`DinoV2Session::change_detect_tiles`].
+///
+/// Unlike native `ChangeDetectRequest` (which defaults `threshold` to `None` because it always
+/// writes a Float32 GeoTIFF), browser usage defaults `threshold` to `Some(0.35)` (matching the
+/// CLI and MCP server defaults) so map overlays receive change polygons out of the box. Pass
+/// `"threshold": null` to skip polygonization and return only summary statistics / `change_map`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChangeDetectOptions {
-    /// Cosine-distance threshold (`0.0..=1.0`, default `0.35`) for polygonizing changed areas.
+    /// Cosine-distance threshold (`0.0..=1.0`, default `Some(0.35)`) for polygonizing changed
+    /// areas, or `None` (`null` in JSON) to skip polygonization.
     #[serde(default = "default_change_threshold")]
-    pub threshold: f32,
+    pub threshold: Option<f32>,
     /// Optional destination CRS for output GeoJSON (for example `"EPSG:4326"`).
     pub dst_crs: Option<String>,
     /// Whether to include the flat row-major `f32` change map in the JSON response (default `false`).
@@ -363,10 +369,11 @@ impl<E: ImageEmbedder> DinoV2Session<E> {
         crs_input: Option<&str>,
         options: ChangeDetectOptions,
     ) -> std::result::Result<Value, String> {
-        if !(options.threshold.is_finite() && (0.0..=1.0).contains(&options.threshold)) {
+        if let Some(thresh) = options.threshold
+            && !(thresh.is_finite() && (0.0..=1.0).contains(&thresh))
+        {
             return Err(format!(
-                "threshold must be finite and within 0.0..=1.0, got {}",
-                options.threshold
+                "threshold must be finite and within 0.0..=1.0, got {thresh}"
             ));
         }
         let gt = validate_geotransform(geotransform)?;
@@ -412,21 +419,23 @@ impl<E: ImageEmbedder> DinoV2Session<E> {
         }
         let mean_change = (sum / change_map.len().max(1) as f64) as f32;
 
-        let binary: Vec<bool> = change_map.iter().map(|&v| v >= options.threshold).collect();
-        let mask = Mask::new(width, height, binary, max_change)
-            .map_err(|e| format!("failed to build change mask: {e}"))?;
-        let geojson_str = crate::session::masks_to_geojson(&[mask], &gt, &crs, dst_crs.as_ref())?;
-        let geojson_val: Value = serde_json::from_str(&geojson_str)
-            .map_err(|e| format!("invalid GeoJSON output: {e}"))?;
-
         let mut resp = json!({
             "width": width,
             "height": height,
             "mean_change": mean_change,
             "max_change": max_change,
             "threshold": options.threshold,
-            "geojson": geojson_val,
         });
+        if let Some(thresh) = options.threshold {
+            let binary: Vec<bool> = change_map.iter().map(|&v| v >= thresh).collect();
+            let mask = Mask::new(width, height, binary, max_change)
+                .map_err(|e| format!("failed to build change mask: {e}"))?;
+            let geojson_str =
+                crate::session::masks_to_geojson(&[mask], &gt, &crs, dst_crs.as_ref())?;
+            let geojson_val: Value = serde_json::from_str(&geojson_str)
+                .map_err(|e| format!("invalid GeoJSON output: {e}"))?;
+            resp["geojson"] = geojson_val;
+        }
         if options.include_change_map {
             resp["change_map"] = json!(change_map);
         }
@@ -783,7 +792,7 @@ mod tests {
                 gt,
                 Some("EPSG:3857"),
                 ChangeDetectOptions {
-                    threshold: 0.5,
+                    threshold: Some(0.5),
                     dst_crs: Some("EPSG:4326".into()),
                     include_change_map: true,
                 },

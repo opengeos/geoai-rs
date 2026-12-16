@@ -383,6 +383,11 @@ async function readResponseBytes(
   const total = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : null;
 
   const reader = resp.body.getReader();
+  // Preallocate when Content-Length is known (capped at 2 GiB) to avoid holding both the
+  // chunk array and the concatenated output buffer in memory at once.
+  const MAX_PREALLOC_BYTES = 2 * 1024 * 1024 * 1024;
+  let prealloc: Uint8Array | null =
+    total !== null && total <= MAX_PREALLOC_BYTES ? new Uint8Array(total) : null;
   const chunks: Uint8Array[] = [];
   let loaded = 0;
   try {
@@ -391,7 +396,20 @@ async function readResponseBytes(
       const { done, value } = await reader.read();
       if (done) break;
       if (value && value.byteLength > 0) {
-        chunks.push(value);
+        if (prealloc) {
+          if (loaded + value.byteLength <= prealloc.byteLength) {
+            prealloc.set(value, loaded);
+          } else {
+            // Stream exceeded Content-Length (e.g. decompressed transfer encoding); spill to chunks.
+            if (loaded > 0) {
+              chunks.push(prealloc.slice(0, loaded));
+            }
+            prealloc = null;
+            chunks.push(value);
+          }
+        } else {
+          chunks.push(value);
+        }
         loaded += value.byteLength;
         onProgress({ loaded, total });
       }
@@ -399,6 +417,10 @@ async function readResponseBytes(
   } catch (err) {
     await reader.cancel().catch(() => {});
     throw err;
+  }
+
+  if (prealloc) {
+    return loaded === prealloc.byteLength ? prealloc : prealloc.slice(0, loaded);
   }
 
   const out = new Uint8Array(loaded);
