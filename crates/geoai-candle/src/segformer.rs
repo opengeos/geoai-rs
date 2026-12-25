@@ -18,7 +18,10 @@ const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const DEFAULT_SEGFORMER_SIZE: usize = 512;
 
-/// Upper bound on the `classes * rows * width` elements upsampled at once (64 MiB of `f32`).
+/// Target `classes * rows * width` elements per upsampled row chunk (64 MiB of `f32`).
+///
+/// This is not a hard memory ceiling: softmax holds a few chunk-sized tensors at once, and a chunk
+/// always covers at least one row.
 const MAX_UPSAMPLE_CHUNK_ELEMENTS: usize = 16 * 1024 * 1024;
 
 /// Supported SegFormer MiT encoder presets (`B0` through `B5`).
