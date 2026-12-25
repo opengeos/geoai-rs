@@ -96,13 +96,15 @@ pub struct CandleClip {
 }
 
 impl CandleClip {
-    /// Downloads CLIP ViT-B/32 weights and tokenizer from Hugging Face Hub.
+    /// Downloads CLIP ViT-B/32 weights and tokenizer from Hugging Face Hub at their pinned
+    /// revisions with SHA-256 verification.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hub(device: DevicePreference) -> Result<Self> {
-        let (w_owner, w_repo, weights_file) = ZeroShotModel::ClipVitBasePatch32.hf_weights_source();
-        let (t_owner, t_repo, tok_file) = ZeroShotModel::ClipVitBasePatch32.hf_tokenizer_source();
-        let weights_path = crate::download_hf_file(w_owner, w_repo, weights_file)?;
-        let tok_path = crate::download_hf_file(t_owner, t_repo, tok_file)?;
+        let (weights_path, tok_path) =
+            crate::models::download_preset_files(ZeroShotModel::ClipVitBasePatch32.slug())?;
+        let tok_path = tok_path.ok_or_else(|| {
+            CandleError::InvalidConfig("CLIP preset is missing tokenizer.json companion".into())
+        })?;
         Self::from_files(&weights_path, &tok_path, device)
     }
 
@@ -284,15 +286,15 @@ pub struct CandleSigLip {
 }
 
 impl CandleSigLip {
-    /// Downloads SigLIP Base Patch16-224 weights and tokenizer from Hugging Face Hub.
+    /// Downloads SigLIP Base Patch16-224 weights and tokenizer from Hugging Face Hub at their
+    /// pinned revisions with SHA-256 verification.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hub(device: DevicePreference) -> Result<Self> {
-        let (w_owner, w_repo, weights_file) =
-            ZeroShotModel::SigLipBasePatch16_224.hf_weights_source();
-        let (t_owner, t_repo, tok_file) =
-            ZeroShotModel::SigLipBasePatch16_224.hf_tokenizer_source();
-        let weights_path = crate::download_hf_file(w_owner, w_repo, weights_file)?;
-        let tok_path = crate::download_hf_file(t_owner, t_repo, tok_file)?;
+        let (weights_path, tok_path) =
+            crate::models::download_preset_files(ZeroShotModel::SigLipBasePatch16_224.slug())?;
+        let tok_path = tok_path.ok_or_else(|| {
+            CandleError::InvalidConfig("SigLIP preset is missing tokenizer.json companion".into())
+        })?;
         Self::from_files(&weights_path, &tok_path, device)
     }
 

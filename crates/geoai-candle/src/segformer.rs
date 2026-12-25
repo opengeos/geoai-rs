@@ -111,9 +111,21 @@ pub struct CandleSegFormer {
     input_size: usize,
 }
 
+/// Finds the pinned SegFormer preset for a Hub repository. Hub repo ids are case-insensitive, so
+/// a different spelling of a catalog repository must not skip its pins.
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+fn pinned_preset(owner: &str, repo: &str) -> Option<&'static crate::PresetSpec> {
+    crate::all_presets().iter().find(|p| {
+        p.family == "segformer"
+            && p.hf_repo
+                .is_some_and(|(o, r)| o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo))
+    })
+}
+
 impl CandleSegFormer {
     /// Downloads a SegFormer checkpoint (`model.safetensors` + `config.json`) from a
     /// Hugging Face repository (for example `"nvidia/segformer-b0-finetuned-ade-512-512"`).
+    /// Known catalog presets use their pinned commit revision and SHA-256 digests.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hf_repo(repo_id: &str, device: DevicePreference) -> Result<Self> {
         let (owner, repo) = repo_id.split_once('/').ok_or_else(|| {
@@ -121,8 +133,20 @@ impl CandleSegFormer {
                 "invalid Hugging Face repo id `{repo_id}` (expected owner/repo)"
             ))
         })?;
-        let config_path = crate::download_hf_file(owner, repo, "config.json")?;
-        let weights_path = crate::download_hf_file(owner, repo, "model.safetensors")?;
+        let (weights_path, config_path) = if let Some(preset) = pinned_preset(owner, repo) {
+            let (w, c) = crate::models::download_preset_files(preset.slug)?;
+            let c = c.ok_or_else(|| {
+                CandleError::InvalidConfig(format!(
+                    "SegFormer preset `{}` is missing config.json companion",
+                    preset.slug
+                ))
+            })?;
+            (w, c)
+        } else {
+            let config_path = crate::download_hf_file(owner, repo, "config.json")?;
+            let weights_path = crate::download_hf_file(owner, repo, "model.safetensors")?;
+            (weights_path, config_path)
+        };
         Self::from_files(&weights_path, &config_path, device)
     }
 
@@ -414,6 +438,21 @@ fn logits_to_semantic_map(
 mod tests {
     use super::*;
     use geoai_core::GeoTransform;
+
+    #[cfg(all(feature = "hub", not(target_family = "wasm")))]
+    #[test]
+    fn pinned_preset_ignores_repo_id_case() {
+        let repo = "segformer-b0-finetuned-ade-512-512";
+        for (owner, repo) in [
+            ("nvidia", repo.to_string()),
+            ("NVIDIA", repo.to_uppercase()),
+        ] {
+            let preset = pinned_preset(owner, &repo).expect("catalog repository is pinned");
+            assert_eq!(preset.slug, "segformer-b0-ade");
+        }
+        assert!(pinned_preset("nvidia", "segformer-b1-finetuned-ade-512-512").is_none());
+        assert!(pinned_preset("someone", repo).is_none());
+    }
 
     #[test]
     fn segformer_presets_and_forward_pass() {
