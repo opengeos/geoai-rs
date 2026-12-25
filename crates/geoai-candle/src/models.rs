@@ -579,35 +579,66 @@ mod tests {
 
     #[test]
     fn all_hub_presets_pin_revisions_and_sha256() {
+        let is_hex = |s: &str, len: usize| {
+            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
         for preset in all_presets() {
             if preset.hf_repo.is_some() {
                 assert!(
-                    preset.hf_revision.is_some_and(|r| r.len() == 40),
+                    preset.hf_revision.is_some_and(|r| is_hex(r, 40)),
                     "preset {} must pin a 40-char HF commit revision",
                     preset.slug
                 );
                 assert!(
-                    preset
-                        .sha256
-                        .is_some_and(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())),
+                    preset.sha256.is_some_and(|h| is_hex(h, 64)),
                     "preset {} must pin a 64-char hex SHA-256 digest",
                     preset.slug
                 );
             }
             if preset.hf_companion.is_some() {
                 assert!(
-                    preset.hf_companion_revision.is_some_and(|r| r.len() == 40),
+                    preset.hf_companion_revision.is_some_and(|r| is_hex(r, 40)),
                     "preset {} companion must pin a 40-char HF commit revision",
                     preset.slug
                 );
                 assert!(
-                    preset
-                        .hf_companion_sha256
-                        .is_some_and(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())),
+                    preset.hf_companion_sha256.is_some_and(|h| is_hex(h, 64)),
                     "preset {} companion must pin a 64-char hex SHA-256 digest",
                     preset.slug
                 );
             }
+        }
+    }
+
+    #[test]
+    fn model_hub_sources_match_pinned_presets() {
+        let weights = |slug: &str| {
+            let p = find_preset(slug).unwrap();
+            let (owner, repo) = p.hf_repo?;
+            Some((owner, repo, p.hf_filename?))
+        };
+        for model in [
+            crate::DinoV2Model::Small,
+            crate::DinoV2Model::Base,
+            crate::DinoV2Model::Large,
+        ] {
+            assert_eq!(model.hf_source(), weights(model.slug()), "{model}");
+        }
+        #[cfg(feature = "vision-text")]
+        for model in [
+            crate::ZeroShotModel::ClipVitBasePatch32,
+            crate::ZeroShotModel::SigLipBasePatch16_224,
+        ] {
+            assert_eq!(
+                Some(model.hf_weights_source()),
+                weights(model.slug()),
+                "{model}"
+            );
+            assert_eq!(
+                Some(model.hf_tokenizer_source()),
+                find_preset(model.slug()).unwrap().hf_companion,
+                "{model}"
+            );
         }
     }
 }

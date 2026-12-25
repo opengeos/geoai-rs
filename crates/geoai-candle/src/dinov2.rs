@@ -96,11 +96,6 @@ impl CandleDinoV2 {
     /// at its pinned revision with SHA-256 verification.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hub(variant: DinoV2Model, device: DevicePreference) -> Result<Self> {
-        if variant.hf_source().is_none() {
-            return Err(CandleError::NoHubWeights {
-                model: variant.slug().to_string(),
-            });
-        }
         let path = crate::download_preset(variant.slug())?;
         Self::from_safetensors_file(variant, &path, device)
     }
