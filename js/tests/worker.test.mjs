@@ -133,26 +133,29 @@ test("worker reports a WASM trap as fatal and never touches the aborted instance
   const segment = { type: "segFormerSegmentCogBytes", tifBytes: bytes };
   await request({ type: "initSegFormer", configJson: "{}", ...load });
 
-  globalThis.__geoaiThrow = new Error("bad options");
-  const ordinary = await request(segment);
-  assert.equal(ordinary.error, "bad options");
-  assert.equal(ordinary.fatal, undefined);
-  globalThis.__geoaiThrow = null;
-  assert.equal((await request(segment)).ok, true);
+  try {
+    globalThis.__geoaiThrow = new Error("bad options");
+    const ordinary = await request(segment);
+    assert.equal(ordinary.error, "bad options");
+    assert.equal(ordinary.fatal, undefined);
+    globalThis.__geoaiThrow = null;
+    assert.equal((await request(segment)).ok, true);
 
-  calls.length = 0;
-  globalThis.__geoaiThrow = new WebAssembly.RuntimeError("unreachable");
-  // Sent together, so the later requests are already queued when the first one traps.
-  const results = Promise.all([
-    request(segment),
-    request({ type: "initSegFormer", configJson: "{}", ...load }),
-    request({ type: "dispose" }),
-  ]);
-  for (const resp of await results) {
-    assert.equal(resp.ok, false);
-    assert.equal(resp.error, "unreachable");
-    assert.equal(resp.fatal, true);
+    calls.length = 0;
+    globalThis.__geoaiThrow = new WebAssembly.RuntimeError("unreachable");
+    // Sent together, so the later requests are already queued when the first one traps.
+    const results = Promise.all([
+      request(segment),
+      request({ type: "initSegFormer", configJson: "{}", ...load }),
+      request({ type: "dispose" }),
+    ]);
+    for (const resp of await results) {
+      assert.equal(resp.ok, false);
+      assert.equal(resp.error, "unreachable");
+      assert.equal(resp.fatal, true);
+    }
+    assert.deepEqual(calls, []);
+  } finally {
+    globalThis.__geoaiThrow = null;
   }
-  globalThis.__geoaiThrow = null;
-  assert.deepEqual(calls, []);
 });

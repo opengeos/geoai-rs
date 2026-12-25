@@ -153,6 +153,16 @@ export class GeoAiWorkerClient {
     }
   }
 
+  /** Rejects a download that outlived its worker, so it cannot replace a session loaded since. */
+  private throwIfWorkerLost(startedOn: Worker): void {
+    if (this.workerError) {
+      throw this.workerError;
+    }
+    if (this.worker !== startedOn) {
+      throw new Error("GeoAI Web Worker was replaced while the weights were loading.");
+    }
+  }
+
   private initOwned(
     weights: Uint8Array,
     modelSlug: string,
@@ -202,6 +212,7 @@ export class GeoAiWorkerClient {
       );
     }
     this.ensureWorkerReady();
+    const startedOn = this.worker;
 
     let cache: Cache | null = null;
     if (options?.cacheName && expectedSha256 && typeof globalThis.caches?.open === "function") {
@@ -242,9 +253,7 @@ export class GeoAiWorkerClient {
       if (!resp.ok) {
         throw new Error(`Failed to fetch weights from ${weightsUrl}: HTTP ${resp.status}`);
       }
-      if (this.workerError) {
-        throw this.workerError;
-      }
+      this.throwIfWorkerLost(startedOn);
       bytes = await readResponseBytes(resp, options);
       throwIfAborted(options?.signal);
       if (expectedSha256) {
@@ -274,9 +283,7 @@ export class GeoAiWorkerClient {
     }
 
     throwIfAborted(options?.signal);
-    if (this.workerError) {
-      throw this.workerError;
-    }
+    this.throwIfWorkerLost(startedOn);
     // Transfer the freshly fetched buffer directly to avoid doubling peak memory.
     return this.initOwned(bytes, modelSlug);
   }
