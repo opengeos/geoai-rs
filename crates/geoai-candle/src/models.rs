@@ -48,6 +48,25 @@ const ALL_MODELS: [SamModel; 4] = [
 ];
 
 const CANDLE_SAM_REVISION: &str = "8b4cb7c743f3b3cb8afd212a86ae15b1bbfdac97";
+const CANDLE_DINOV2_REVISION: &str = "550d8ab8dc45ae1e23815176ea881ee3dfd47627";
+const DINOV2_SMALL_SHA256: &str =
+    "955569066831c824335ca9d6779b2225d3c06133e3a3e59ba176855135adc721";
+const SEGFORMER_B0_ADE_REVISION: &str = "489d5cd81a0b59fab9b7ea758d3548ebe99677da";
+const SEGFORMER_B0_ADE_SHA256: &str =
+    "6ae39addd01de6b1b8bde2cf677d43a5cd733424b8d186de3f95d1c51fee23f9";
+const SEGFORMER_B0_ADE_CONFIG_SHA256: &str =
+    "209caa9091e4632f7c8883c11170cd08ad29af68b23c09590aa4a5befb1a2a7f";
+const CLIP_VIT_B_32_WEIGHTS_REVISION: &str = "327ab6726d33c0e22f920c83f2ff9e4bd38ca37f";
+const CLIP_VIT_B_32_WEIGHTS_SHA256: &str =
+    "99d28a652e6ec46629ab7047a0ac82c69b1fe11e0ce672c43af65d3a9a3fc05d";
+const CLIP_VIT_B_32_TOKENIZER_REVISION: &str = "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268";
+const CLIP_VIT_B_32_TOKENIZER_SHA256: &str =
+    "b556ac8c99757ffb677208af34bc8c6721572114111a6e0aaf5fa69ff0b8d842";
+const SIGLIP_BASE_224_REVISION: &str = "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed";
+const SIGLIP_BASE_224_WEIGHTS_SHA256: &str =
+    "2c63cb7d1f2e95ba501893cbb8faeb4ea9a3af295498d35097126228659c2af8";
+const SIGLIP_BASE_224_TOKENIZER_SHA256: &str =
+    "c6e405cb7c670d56636a9402c81023a55bc6c3c53d89cf02b92f5c5005bfe920";
 
 impl SamModel {
     /// Returns all supported SAM architecture variants.
@@ -294,6 +313,10 @@ pub struct PresetSpec {
     pub sha256: Option<&'static str>,
     /// Optional companion Hugging Face `(owner, repo, filename)` (for example `config.json` or `tokenizer.json`).
     pub hf_companion: Option<(&'static str, &'static str, &'static str)>,
+    /// Optional pinned Hugging Face git commit revision for `hf_companion`.
+    pub hf_companion_revision: Option<&'static str>,
+    /// Optional expected SHA-256 hex digest of `hf_companion`.
+    pub hf_companion_sha256: Option<&'static str>,
 }
 
 const fn sam_preset(model: SamModel) -> PresetSpec {
@@ -308,6 +331,8 @@ const fn sam_preset(model: SamModel) -> PresetSpec {
         hf_filename: s.hf_filename,
         sha256: s.sha256,
         hf_companion: None,
+        hf_companion_revision: None,
+        hf_companion_sha256: None,
     }
 }
 
@@ -322,10 +347,12 @@ const ALL_PRESETS: &[PresetSpec] = &[
         description: "DINOv2 ViT-S/14 dense embeddings & change detection",
         approx_size_mb: 88,
         hf_repo: Some(("lmz", "candle-dino-v2")),
-        hf_revision: None,
+        hf_revision: Some(CANDLE_DINOV2_REVISION),
         hf_filename: Some("dinov2_vits14.safetensors"),
-        sha256: None,
+        sha256: Some(DINOV2_SMALL_SHA256),
         hf_companion: None,
+        hf_companion_revision: None,
+        hf_companion_sha256: None,
     },
     PresetSpec {
         family: "dinov2",
@@ -337,6 +364,8 @@ const ALL_PRESETS: &[PresetSpec] = &[
         hf_filename: None,
         sha256: None,
         hf_companion: None,
+        hf_companion_revision: None,
+        hf_companion_sha256: None,
     },
     PresetSpec {
         family: "dinov2",
@@ -348,6 +377,8 @@ const ALL_PRESETS: &[PresetSpec] = &[
         hf_filename: None,
         sha256: None,
         hf_companion: None,
+        hf_companion_revision: None,
+        hf_companion_sha256: None,
     },
     PresetSpec {
         family: "segformer",
@@ -355,14 +386,16 @@ const ALL_PRESETS: &[PresetSpec] = &[
         description: "SegFormer-B0 fine-tuned on ADE20K (150 semantic classes)",
         approx_size_mb: 15,
         hf_repo: Some(("nvidia", "segformer-b0-finetuned-ade-512-512")),
-        hf_revision: None,
+        hf_revision: Some(SEGFORMER_B0_ADE_REVISION),
         hf_filename: Some("model.safetensors"),
-        sha256: None,
+        sha256: Some(SEGFORMER_B0_ADE_SHA256),
         hf_companion: Some((
             "nvidia",
             "segformer-b0-finetuned-ade-512-512",
             "config.json",
         )),
+        hf_companion_revision: Some(SEGFORMER_B0_ADE_REVISION),
+        hf_companion_sha256: Some(SEGFORMER_B0_ADE_CONFIG_SHA256),
     },
     PresetSpec {
         family: "clip",
@@ -370,10 +403,12 @@ const ALL_PRESETS: &[PresetSpec] = &[
         description: "CLIP ViT-B/32 zero-shot image-text classification",
         approx_size_mb: 605,
         hf_repo: Some(("sentence-transformers", "clip-ViT-B-32")),
-        hf_revision: None,
+        hf_revision: Some(CLIP_VIT_B_32_WEIGHTS_REVISION),
         hf_filename: Some("0_CLIPModel/model.safetensors"),
-        sha256: None,
+        sha256: Some(CLIP_VIT_B_32_WEIGHTS_SHA256),
         hf_companion: Some(("openai", "clip-vit-base-patch32", "tokenizer.json")),
+        hf_companion_revision: Some(CLIP_VIT_B_32_TOKENIZER_REVISION),
+        hf_companion_sha256: Some(CLIP_VIT_B_32_TOKENIZER_SHA256),
     },
     PresetSpec {
         family: "siglip",
@@ -381,10 +416,12 @@ const ALL_PRESETS: &[PresetSpec] = &[
         description: "SigLIP Base Patch16-224 zero-shot image-text classification",
         approx_size_mb: 813,
         hf_repo: Some(("google", "siglip-base-patch16-224")),
-        hf_revision: None,
+        hf_revision: Some(SIGLIP_BASE_224_REVISION),
         hf_filename: Some("model.safetensors"),
-        sha256: None,
+        sha256: Some(SIGLIP_BASE_224_WEIGHTS_SHA256),
         hf_companion: Some(("google", "siglip-base-patch16-224", "tokenizer.json")),
+        hf_companion_revision: Some(SIGLIP_BASE_224_REVISION),
+        hf_companion_sha256: Some(SIGLIP_BASE_224_TOKENIZER_SHA256),
     },
 ];
 
@@ -467,7 +504,8 @@ pub fn cached_preset_path(slug: &str) -> Option<PathBuf> {
 }
 
 /// Downloads (or returns the cached path of) the weights and any companion config/tokenizer
-/// for any preset slug across SAM, DINOv2, SegFormer, CLIP, and SigLIP.
+/// for any preset slug across SAM, DINOv2, SegFormer, CLIP, and SigLIP, verifying SHA-256
+/// checksums when pinned.
 ///
 /// # Errors
 ///
@@ -476,6 +514,12 @@ pub fn cached_preset_path(slug: &str) -> Option<PathBuf> {
 /// [`CandleError::ChecksumMismatch`] when a pinned SHA-256 verification fails.
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
 pub fn download_preset(slug: &str) -> Result<PathBuf> {
+    let (weights_path, _companion) = download_preset_files(slug)?;
+    Ok(weights_path)
+}
+
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+pub(crate) fn download_preset_files(slug: &str) -> Result<(PathBuf, Option<PathBuf>)> {
     let spec = find_preset(slug).ok_or_else(|| {
         let valid: Vec<&str> = ALL_PRESETS.iter().map(|p| p.slug).collect();
         CandleError::InvalidPrompt(format!(
@@ -492,10 +536,16 @@ pub fn download_preset(slug: &str) -> Result<PathBuf> {
     if let Some(expected) = spec.sha256 {
         verify_sha256(&path, expected, spec.slug)?;
     }
-    if let Some((c_owner, c_repo, c_file)) = spec.hf_companion {
-        let _ = download_hf_file_at(c_owner, c_repo, c_file, None)?;
-    }
-    Ok(path)
+    let companion_path = if let Some((c_owner, c_repo, c_file)) = spec.hf_companion {
+        let cp = download_hf_file_at(c_owner, c_repo, c_file, spec.hf_companion_revision)?;
+        if let Some(expected) = spec.hf_companion_sha256 {
+            verify_sha256(&cp, expected, &format!("{} ({c_file})", spec.slug))?;
+        }
+        Some(cp)
+    } else {
+        None
+    };
+    Ok((path, companion_path))
 }
 
 #[cfg(test)]
@@ -525,5 +575,39 @@ mod tests {
         assert_eq!(find_preset("clip").unwrap().slug, "clip-vit-b-32");
         assert_eq!(find_preset("siglip").unwrap().slug, "siglip-base-224");
         assert!(find_preset("nonexistent").is_none());
+    }
+
+    #[test]
+    fn all_hub_presets_pin_revisions_and_sha256() {
+        for preset in all_presets() {
+            if preset.hf_repo.is_some() {
+                assert!(
+                    preset.hf_revision.is_some_and(|r| r.len() == 40),
+                    "preset {} must pin a 40-char HF commit revision",
+                    preset.slug
+                );
+                assert!(
+                    preset
+                        .sha256
+                        .is_some_and(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())),
+                    "preset {} must pin a 64-char hex SHA-256 digest",
+                    preset.slug
+                );
+            }
+            if preset.hf_companion.is_some() {
+                assert!(
+                    preset.hf_companion_revision.is_some_and(|r| r.len() == 40),
+                    "preset {} companion must pin a 40-char HF commit revision",
+                    preset.slug
+                );
+                assert!(
+                    preset
+                        .hf_companion_sha256
+                        .is_some_and(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())),
+                    "preset {} companion must pin a 64-char hex SHA-256 digest",
+                    preset.slug
+                );
+            }
+        }
     }
 }

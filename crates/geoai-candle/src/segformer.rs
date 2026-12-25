@@ -114,6 +114,7 @@ pub struct CandleSegFormer {
 impl CandleSegFormer {
     /// Downloads a SegFormer checkpoint (`model.safetensors` + `config.json`) from a
     /// Hugging Face repository (for example `"nvidia/segformer-b0-finetuned-ade-512-512"`).
+    /// Known catalog presets use their pinned commit revision and SHA-256 digests.
     #[cfg(all(feature = "hub", not(target_family = "wasm")))]
     pub fn from_hf_repo(repo_id: &str, device: DevicePreference) -> Result<Self> {
         let (owner, repo) = repo_id.split_once('/').ok_or_else(|| {
@@ -121,8 +122,26 @@ impl CandleSegFormer {
                 "invalid Hugging Face repo id `{repo_id}` (expected owner/repo)"
             ))
         })?;
-        let config_path = crate::download_hf_file(owner, repo, "config.json")?;
-        let weights_path = crate::download_hf_file(owner, repo, "model.safetensors")?;
+        let preset_match = crate::all_presets().iter().find(|p| {
+            p.family == "segformer"
+                && p.hf_repo == Some((owner, repo))
+                && p.hf_filename == Some("model.safetensors")
+                && p.hf_companion == Some((owner, repo, "config.json"))
+        });
+        let (weights_path, config_path) = if let Some(preset) = preset_match {
+            let (w, c) = crate::models::download_preset_files(preset.slug)?;
+            let c = c.ok_or_else(|| {
+                CandleError::InvalidConfig(format!(
+                    "SegFormer preset `{}` is missing config.json companion",
+                    preset.slug
+                ))
+            })?;
+            (w, c)
+        } else {
+            let config_path = crate::download_hf_file(owner, repo, "config.json")?;
+            let weights_path = crate::download_hf_file(owner, repo, "model.safetensors")?;
+            (weights_path, config_path)
+        };
         Self::from_files(&weights_path, &config_path, device)
     }
 
