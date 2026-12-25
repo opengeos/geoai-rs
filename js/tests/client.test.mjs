@@ -13,6 +13,9 @@ function createMockWorker(handler) {
       queueMicrotask(() => {
         if (terminated) return;
         handler(worker, payload, transfer);
+        // Detach transferred buffers as a real Worker would, so tests catch a client that
+        // transfers the caller's own buffer.
+        for (const buffer of transfer ?? []) structuredClone(buffer, { transfer: [buffer] });
       });
     },
     terminate() {
@@ -263,4 +266,142 @@ test("GeoAiWorkerClient.initFromUrl supports onProgress, AbortSignal, and verifi
     globalThis.fetch = originalFetch;
     globalThis.caches = originalCaches;
   }
+});
+
+test("GeoAiWorkerClient dispatches previewCogBytes, SegFormer, and DINOv2 RPCs with transferable buffers", async () => {
+  const seen = [];
+  const client = new GeoAiWorkerClient({
+    wasmModuleUrl: "/fake/geoai_wasm.js",
+    wasmBinaryUrl: "/fake/geoai_wasm_bg.wasm",
+    createWorker: () =>
+      createMockWorker((w, req, transfer) => {
+        seen.push({ type: req.type, transferLen: transfer.length });
+        switch (req.type) {
+          case "previewCogBytes":
+            assert.equal(req.maxSize, 512);
+            assert.deepEqual(req.bands, [4, 3, 2]);
+            assert.equal(transfer[0], req.tifBytes.buffer);
+            w.onmessage?.({
+              data: {
+                id: req.id,
+                ok: true,
+                result: { width: 2, height: 2, rgba_base64: "AAAA", info: { width: 2, height: 2, bands: 4, crs_label: "EPSG:4326", crs_authority: "EPSG:4326", geotransform: [0, 1, 0, 2, 0, -1], bounds: [0, 0, 2, 2] } },
+              },
+            });
+            break;
+          case "initSegFormer":
+            assert.equal(transfer[0], req.weights.buffer);
+            w.onmessage?.({
+              data: {
+                id: req.id,
+                ok: true,
+                result: {
+                  version: "0.3.1",
+                  modelSlug: req.configJson ? "segformer-config" : req.presetSlug,
+                },
+              },
+            });
+            break;
+          case "segFormerSegmentTile":
+            assert.equal(transfer[0], req.rgbBytes.buffer);
+            w.onmessage?.({
+              data: {
+                id: req.id,
+                ok: true,
+                result: { width: 2, height: 2, num_classes: 2, class_names: ["bg", "building"], class_histogram: { "1": 4 } },
+              },
+            });
+            break;
+          case "segFormerSegmentCogBytes":
+            assert.equal(transfer[0], req.tifBytes.buffer);
+            w.onmessage?.({
+              data: {
+                id: req.id,
+                ok: true,
+                result: { width: 2, height: 2, num_classes: 2, class_names: ["bg", "building"], class_histogram: { "0": 4 } },
+              },
+            });
+            break;
+          case "initDinoV2":
+            assert.equal(req.modelSlug, "dinov2-small");
+            assert.equal(transfer[0], req.weights.buffer);
+            w.onmessage?.({
+              data: { id: req.id, ok: true, result: { version: "0.3.1", modelSlug: req.modelSlug } },
+            });
+            break;
+          case "dinoV2EmbedTile":
+            assert.equal(transfer[0], req.rgbBytes.buffer);
+            w.onmessage?.({
+              data: {
+                id: req.id,
+                ok: true,
+                result: { vector: [0.5, 0.5], patch_grid: { rows: 1, cols: 1, dim: 2 } },
+              },
+            });
+            break;
+          case "dinoV2ChangeDetectTiles":
+            assert.equal(transfer.length, 2);
+            assert.equal(transfer[0], req.beforeRgb.buffer);
+            assert.equal(transfer[1], req.afterRgb.buffer);
+            w.onmessage?.({
+              data: {
+                id: req.id,
+                ok: true,
+                result: { width: 2, height: 2, mean_change: 0.25, max_change: 0.8, threshold: 0.35 },
+              },
+            });
+            break;
+          default:
+            w.onmessage?.({ data: { id: req.id, ok: true, result: { ok: true } } });
+        }
+      }),
+  });
+
+  const gt = [0, 1, 0, 2, 0, -1];
+  const rgb = new Uint8Array(2 * 2 * 3);
+  const tif = new Uint8Array([73, 73, 42, 0]);
+  const weights = new Uint8Array([1, 2, 3]);
+
+  const preview = await client.previewCogBytes(tif, 512, [4, 3, 2]);
+  assert.equal(preview.width, 2);
+
+  const sf1 = await client.initSegFormerFromConfig(weights, "{}");
+  assert.equal(sf1.modelSlug, "segformer-config");
+  const sf2 = await client.initSegFormerFromPreset("segformer-b0", 2, weights, ["bg", "building"]);
+  assert.equal(sf2.modelSlug, "segformer-b0");
+  const segTile = await client.segmentSemanticTile(rgb, 2, 2, gt, "EPSG:4326", { polygonize: false });
+  assert.equal(segTile.num_classes, 2);
+  const segCog = await client.segmentSemanticCogBytes(tif, { background_class: 0 });
+  assert.equal(segCog.num_classes, 2);
+  await client.disposeSegFormer();
+
+  const dino = await client.initDinoV2(weights, "dinov2-small");
+  assert.equal(dino.modelSlug, "dinov2-small");
+  const emb = await client.embedTile(rgb, 2, 2, gt);
+  assert.deepEqual(emb.vector, [0.5, 0.5]);
+  const chg = await client.changeDetectTiles(rgb, rgb, 2, 2, gt, "EPSG:4326", { threshold: 0.35 });
+  assert.equal(chg.mean_change, 0.25);
+  await client.disposeDinoV2();
+
+  // Original caller buffers must remain intact (not detached).
+  assert.equal(tif.byteLength, 4);
+  assert.equal(rgb.byteLength, 12);
+  assert.equal(weights.byteLength, 3);
+  assert.deepEqual(
+    seen.map((s) => s.type),
+    [
+      "previewCogBytes",
+      "initSegFormer",
+      "initSegFormer",
+      "segFormerSegmentTile",
+      "segFormerSegmentCogBytes",
+      "disposeSegFormer",
+      "initDinoV2",
+      "dinoV2EmbedTile",
+      "dinoV2ChangeDetectTiles",
+      "disposeDinoV2",
+    ],
+  );
+
+  await client.dispose();
 });

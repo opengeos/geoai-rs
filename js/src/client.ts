@@ -1,10 +1,16 @@
 import type {
   AutoMaskOptions,
+  ChangeDetectOptions,
+  ChangeDetectResult,
   CogMetadata,
+  CogPreviewResult,
+  DinoV2EmbedResult,
   GeoAiFeatureCollection,
   GeoAiPrompts,
   GeoTransform,
   InitFromUrlOptions,
+  SegFormerOptions,
+  SegFormerResult,
   WorkerRequest,
   WorkerResponse,
 } from "./types.js";
@@ -29,8 +35,12 @@ interface PendingCall {
 }
 
 /**
- * Promise-based client driving a `geoai-wasm` MobileSAM session inside a dedicated Web Worker
- * so image encoding and decoding never block the MapLibre / browser UI thread.
+ * Promise-based client driving `geoai-wasm` MobileSAM / SAM, SegFormer, and DINOv2 sessions inside
+ * a dedicated Web Worker so model inference never blocks the MapLibre / browser UI thread.
+ *
+ * The three sessions are independent but share one worker and one WASM memory, so a crash
+ * drops all of them. Byte-array arguments are copied before being
+ * transferred to the worker, so the caller's buffers stay usable.
  */
 export class GeoAiWorkerClient {
   private worker: Worker;
@@ -126,6 +136,14 @@ export class GeoAiWorkerClient {
     });
   }
 
+  private ensureWorkerReady(): void {
+    if (this.workerError) {
+      // Recreate the worker after a startup or runtime crash so retries can recover.
+      this.worker = this.spawnWorker();
+      this.workerError = null;
+    }
+  }
+
   private initOwned(
     weights: Uint8Array,
     modelSlug: string,
@@ -133,11 +151,7 @@ export class GeoAiWorkerClient {
     if (this.disposed || this.disposing) {
       return Promise.reject(new Error("GeoAiWorkerClient has been disposed."));
     }
-    if (this.workerError) {
-      // Recreate the worker after a startup or runtime crash so retries can recover.
-      this.worker = this.spawnWorker();
-      this.workerError = null;
-    }
+    this.ensureWorkerReady();
     return this.send(
       {
         type: "init",
@@ -178,10 +192,7 @@ export class GeoAiWorkerClient {
         "Cannot verify weights SHA-256: crypto.subtle is unavailable (secure context required).",
       );
     }
-    if (this.workerError) {
-      this.worker = this.spawnWorker();
-      this.workerError = null;
-    }
+    this.ensureWorkerReady();
 
     let cache: Cache | null = null;
     if (options?.cacheName && expectedSha256 && typeof globalThis.caches?.open === "function") {
@@ -313,7 +324,216 @@ export class GeoAiWorkerClient {
     await this.send({ type: "clearTile" });
   }
 
-  /** Frees the WASM session and terminates the Web Worker. */
+  /**
+   * Decodes an in-memory GeoTIFF / COG and returns a downsampled RGBA preview
+   * (`{ width, height, rgba_base64, info }`, with `alpha = 0` on NoData pixels).
+   *
+   * No model session is required. `maxSize` must be in `1..=2048`, and `bands` are 1-based.
+   */
+  async previewCogBytes(
+    tifBytes: Uint8Array,
+    maxSize = 1024,
+    bands?: [number, number, number],
+  ): Promise<CogPreviewResult> {
+    if (this.disposed || this.disposing) {
+      throw new Error("GeoAiWorkerClient has been disposed.");
+    }
+    this.ensureWorkerReady();
+    const copy = new Uint8Array(tifBytes);
+    return this.send(
+      {
+        type: "previewCogBytes",
+        wasmModuleUrl: this.wasmModuleUrl,
+        wasmBinaryUrl: this.wasmBinaryUrl,
+        tifBytes: copy,
+        maxSize,
+        bands,
+      },
+      [copy.buffer],
+    );
+  }
+
+  /**
+   * Initializes a SegFormer session inside the worker from `.safetensors` bytes and HF `config.json`.
+   *
+   * Any previous SegFormer session is freed before the new weights load, so a failed load leaves
+   * no SegFormer session.
+   */
+  async initSegFormerFromConfig(
+    weights: Uint8Array,
+    configJson: string,
+  ): Promise<{ version: string; modelSlug: string }> {
+    if (this.disposed || this.disposing) {
+      throw new Error("GeoAiWorkerClient has been disposed.");
+    }
+    this.ensureWorkerReady();
+    const copy = new Uint8Array(weights);
+    return this.send(
+      {
+        type: "initSegFormer",
+        wasmModuleUrl: this.wasmModuleUrl,
+        wasmBinaryUrl: this.wasmBinaryUrl,
+        weights: copy,
+        configJson,
+      },
+      [copy.buffer],
+    );
+  }
+
+  /**
+   * Initializes a SegFormer session inside the worker from a preset (`"segformer-b0"`..`"segformer-b5"`).
+   *
+   * Any previous SegFormer session is freed before the new weights load, so a failed load leaves
+   * no SegFormer session.
+   */
+  async initSegFormerFromPreset(
+    presetSlug: string,
+    numClasses: number,
+    weights: Uint8Array,
+    classNames?: string[],
+  ): Promise<{ version: string; modelSlug: string }> {
+    if (this.disposed || this.disposing) {
+      throw new Error("GeoAiWorkerClient has been disposed.");
+    }
+    this.ensureWorkerReady();
+    const copy = new Uint8Array(weights);
+    return this.send(
+      {
+        type: "initSegFormer",
+        wasmModuleUrl: this.wasmModuleUrl,
+        wasmBinaryUrl: this.wasmBinaryUrl,
+        weights: copy,
+        presetSlug,
+        numClasses,
+        classNames,
+      },
+      [copy.buffer],
+    );
+  }
+
+  /** Runs SegFormer semantic segmentation on an 8-bit interleaved RGB tile inside the worker. */
+  async segmentSemanticTile(
+    rgbBytes: Uint8Array,
+    width: number,
+    height: number,
+    geotransform: GeoTransform,
+    crs?: string,
+    options?: SegFormerOptions,
+  ): Promise<SegFormerResult> {
+    const copy = new Uint8Array(rgbBytes);
+    return this.send(
+      {
+        type: "segFormerSegmentTile",
+        rgbBytes: copy,
+        width,
+        height,
+        geotransform,
+        crs,
+        options,
+      },
+      [copy.buffer],
+    );
+  }
+
+  /**
+   * Decodes in-memory GeoTIFF / COG bytes and runs SegFormer semantic segmentation inside the worker.
+   *
+   * Rasters decode at up to 2048 px per side. Many-class models can exhaust 32-bit WASM memory at
+   * that size; crop the raster or use `segmentSemanticTile` with smaller tiles.
+   */
+  async segmentSemanticCogBytes(
+    tifBytes: Uint8Array,
+    options?: SegFormerOptions,
+  ): Promise<SegFormerResult> {
+    const copy = new Uint8Array(tifBytes);
+    return this.send({ type: "segFormerSegmentCogBytes", tifBytes: copy, options }, [copy.buffer]);
+  }
+
+  /** Frees the SegFormer session inside the worker without terminating the worker. */
+  async disposeSegFormer(): Promise<void> {
+    await this.send({ type: "disposeSegFormer" });
+  }
+
+  /**
+   * Initializes a DINOv2 session (`"dinov2-small"`, `"dinov2-base"`, `"dinov2-large"`) inside the worker.
+   *
+   * Any previous DINOv2 session is freed before the new weights load, so a failed load leaves
+   * no DINOv2 session.
+   */
+  async initDinoV2(
+    weights: Uint8Array,
+    modelSlug = "dinov2-small",
+  ): Promise<{ version: string; modelSlug: string }> {
+    if (this.disposed || this.disposing) {
+      throw new Error("GeoAiWorkerClient has been disposed.");
+    }
+    this.ensureWorkerReady();
+    const copy = new Uint8Array(weights);
+    return this.send(
+      {
+        type: "initDinoV2",
+        wasmModuleUrl: this.wasmModuleUrl,
+        wasmBinaryUrl: this.wasmBinaryUrl,
+        modelSlug,
+        weights: copy,
+      },
+      [copy.buffer],
+    );
+  }
+
+  /** Computes global and dense patch embeddings for an 8-bit interleaved RGB tile inside the worker. */
+  async embedTile(
+    rgbBytes: Uint8Array,
+    width: number,
+    height: number,
+    geotransform: GeoTransform,
+  ): Promise<DinoV2EmbedResult> {
+    const copy = new Uint8Array(rgbBytes);
+    return this.send(
+      {
+        type: "dinoV2EmbedTile",
+        rgbBytes: copy,
+        width,
+        height,
+        geotransform,
+      },
+      [copy.buffer],
+    );
+  }
+
+  /** Runs dense DINOv2 patch-embedding change detection between two co-registered RGB tiles. */
+  async changeDetectTiles(
+    beforeRgb: Uint8Array,
+    afterRgb: Uint8Array,
+    width: number,
+    height: number,
+    geotransform: GeoTransform,
+    crs?: string,
+    options?: ChangeDetectOptions,
+  ): Promise<ChangeDetectResult> {
+    const beforeCopy = new Uint8Array(beforeRgb);
+    const afterCopy = new Uint8Array(afterRgb);
+    return this.send(
+      {
+        type: "dinoV2ChangeDetectTiles",
+        beforeRgb: beforeCopy,
+        afterRgb: afterCopy,
+        width,
+        height,
+        geotransform,
+        crs,
+        options,
+      },
+      [beforeCopy.buffer, afterCopy.buffer],
+    );
+  }
+
+  /** Frees the DINOv2 session inside the worker without terminating the worker. */
+  async disposeDinoV2(): Promise<void> {
+    await this.send({ type: "disposeDinoV2" });
+  }
+
+  /** Frees all WASM sessions and terminates the Web Worker. */
   async dispose(): Promise<void> {
     if (this.disposed || this.disposing) return;
     this.disposing = true;

@@ -108,13 +108,151 @@ export interface GeoAiWasmSessionLike {
   free(): void;
 }
 
+/** Options for `GeoAiSegFormerSession.segmentTile` and `segmentCogBytes`. */
+export interface SegFormerOptions {
+  /** Optional 1-based [R, G, B] band indices when decoding GeoTIFF bytes. */
+  bands?: [number, number, number];
+  /** Optional background class ID excluded from polygonized GeoJSON output. */
+  background_class?: number;
+  /** Optional destination CRS for output GeoJSON (e.g. "EPSG:4326"). */
+  dst_crs?: string;
+  /** Whether to polygonize semantic class regions into GeoJSON (default true). */
+  polygonize?: boolean;
+  /** Whether to include the flat row-major per-pixel class ID array (default false). */
+  include_classes?: boolean;
+}
+
+/** RGBA preview image returned by `previewCogBytes`. */
+export interface CogPreviewResult {
+  width: number;
+  height: number;
+  rgba_base64: string;
+  info: CogMetadata;
+}
+
+/** Semantic segmentation GeoJSON feature returned by `GeoAiSegFormerSession`. */
+export interface SemanticFeature {
+  type: "Feature";
+  geometry: GeoJsonPolygon;
+  properties: {
+    class_id: number;
+    label: string;
+    area_px: number;
+    area_map: number;
+  };
+}
+
+export interface SemanticFeatureCollection {
+  type: "FeatureCollection";
+  features: SemanticFeature[];
+}
+
+/** Result returned by `GeoAiSegFormerSession.segmentTile` and `segmentCogBytes`. */
+export interface SegFormerResult {
+  width: number;
+  height: number;
+  num_classes: number;
+  class_names: string[];
+  class_histogram: Record<string, number>;
+  info?: CogMetadata;
+  classes?: number[];
+  geojson?: SemanticFeatureCollection;
+}
+
+/** Result returned by `GeoAiDinoV2Session.embedTile`. */
+export interface DinoV2EmbedResult {
+  vector: number[];
+  patch_grid: { rows: number; cols: number; dim: number } | null;
+}
+
+/** Options for `GeoAiDinoV2Session.changeDetectTiles`. */
+export interface ChangeDetectOptions {
+  /**
+   * Cosine-distance threshold (`0.0..=1.0`, default `0.35`) for polygonizing changed areas,
+   * or `null` to skip polygonization and return only summary statistics / `change_map`.
+   */
+  threshold?: number | null;
+  /** Optional destination CRS for output GeoJSON (e.g. "EPSG:4326"). */
+  dst_crs?: string;
+  /** Whether to include the flat row-major `f32` change map in the response (default false). */
+  include_change_map?: boolean;
+}
+
+/** Result returned by `GeoAiDinoV2Session.changeDetectTiles`. */
+export interface ChangeDetectResult {
+  width: number;
+  height: number;
+  mean_change: number;
+  max_change: number;
+  threshold: number | null;
+  geojson?: GeoAiFeatureCollection;
+  change_map?: number[];
+}
+
+/** Minimal interface matching the wasm-bindgen generated SegFormer session. */
+export interface GeoAiWasmSegFormerSessionLike {
+  segmentTile(
+    rgbBytes: Uint8Array,
+    width: number,
+    height: number,
+    geotransform: Float64Array,
+    crs?: string | null,
+    optionsJson?: string | null,
+  ): string;
+  segmentCogBytes(tifBytes: Uint8Array, optionsJson?: string | null): string;
+  free(): void;
+}
+
+/** Minimal interface matching the wasm-bindgen generated DINOv2 session. */
+export interface GeoAiWasmDinoV2SessionLike {
+  embedTile(
+    rgbBytes: Uint8Array,
+    width: number,
+    height: number,
+    geotransform: Float64Array,
+  ): string;
+  changeDetectTiles(
+    beforeRgb: Uint8Array,
+    afterRgb: Uint8Array,
+    width: number,
+    height: number,
+    geotransform: Float64Array,
+    crs?: string | null,
+    optionsJson?: string | null,
+  ): string;
+  free(): void;
+}
+
 export interface GeoAiWasmModuleLike {
   default?: (moduleOrPath?: string | URL | BufferSource) => Promise<unknown>;
   init_panic_hook?: () => void;
   version(): string;
+  previewCogBytes?: (
+    tifBytes: Uint8Array,
+    maxSize: number,
+    bands?: Uint32Array | null,
+  ) => string;
   GeoAiSession: {
     fromWeights(safetensorsBytes: Uint8Array): GeoAiWasmSessionLike;
     fromModelWeights(modelSlug: string, safetensorsBytes: Uint8Array): GeoAiWasmSessionLike;
+  };
+  GeoAiSegFormerSession?: {
+    fromWeightsAndConfig(
+      safetensorsBytes: Uint8Array,
+      configJson: string,
+    ): GeoAiWasmSegFormerSessionLike;
+    fromPresetWeights(
+      presetSlug: string,
+      numClasses: number,
+      safetensorsBytes: Uint8Array,
+      classNamesJson?: string | null,
+    ): GeoAiWasmSegFormerSessionLike;
+  };
+  GeoAiDinoV2Session?: {
+    fromModelWeights(
+      modelSlug: string,
+      safetensorsBytes: Uint8Array,
+    ): GeoAiWasmDinoV2SessionLike;
   };
 }
 
@@ -162,6 +300,77 @@ export type WorkerRequest =
   | {
       id: number;
       type: "clearTile";
+    }
+  | {
+      id: number;
+      type: "previewCogBytes";
+      wasmModuleUrl: string;
+      wasmBinaryUrl?: string;
+      tifBytes: Uint8Array;
+      maxSize: number;
+      bands?: [number, number, number];
+    }
+  | {
+      id: number;
+      type: "initSegFormer";
+      wasmModuleUrl: string;
+      wasmBinaryUrl?: string;
+      weights: Uint8Array;
+      configJson?: string;
+      presetSlug?: string;
+      numClasses?: number;
+      classNames?: string[];
+    }
+  | {
+      id: number;
+      type: "segFormerSegmentTile";
+      rgbBytes: Uint8Array;
+      width: number;
+      height: number;
+      geotransform: GeoTransform;
+      crs?: string;
+      options?: SegFormerOptions;
+    }
+  | {
+      id: number;
+      type: "segFormerSegmentCogBytes";
+      tifBytes: Uint8Array;
+      options?: SegFormerOptions;
+    }
+  | {
+      id: number;
+      type: "disposeSegFormer";
+    }
+  | {
+      id: number;
+      type: "initDinoV2";
+      wasmModuleUrl: string;
+      wasmBinaryUrl?: string;
+      modelSlug?: string;
+      weights: Uint8Array;
+    }
+  | {
+      id: number;
+      type: "dinoV2EmbedTile";
+      rgbBytes: Uint8Array;
+      width: number;
+      height: number;
+      geotransform: GeoTransform;
+    }
+  | {
+      id: number;
+      type: "dinoV2ChangeDetectTiles";
+      beforeRgb: Uint8Array;
+      afterRgb: Uint8Array;
+      width: number;
+      height: number;
+      geotransform: GeoTransform;
+      crs?: string;
+      options?: ChangeDetectOptions;
+    }
+  | {
+      id: number;
+      type: "disposeDinoV2";
     }
   | {
       id: number;
