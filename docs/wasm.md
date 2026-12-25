@@ -77,7 +77,7 @@ console.log(semantic.class_histogram, semantic.geojson);
 
 MobileSAM, SegFormer, and DINOv2 sessions can be loaded side by side, but they share one worker and one 32-bit WASM memory. If a call aborts inside WASM (it rejects with `unreachable`, typically out of memory), dispose the client and create a new one. Use a second `GeoAiWorkerClient` for previews to isolate them from loaded models.
 
-SegFormer upsamples one logit plane per class to the tile size, so memory grows with `width * height * num_classes`: the 150-class ADE20K model fits a 1200 x 1200 tile but runs out of memory at 1448 x 1448. `segmentSemanticCogBytes` decodes up to 2048 px per side, so crop larger rasters or pass smaller tiles to `segmentSemanticTile`.
+SegFormer upsamples and reduces its logits in row chunks, so memory no longer grows with `width * height * num_classes`. With SegFormer-B0 and 150 ADE20K classes, WASM memory peaked at about 420 MB for a 1734 x 1743 GeoTIFF with polygon output, and a 2048 x 2048 tile also fits. `segmentSemanticCogBytes` decodes up to 2048 px per side.
 
 ## GeoLibre Plugin (`plugins/geolibre/`)
 

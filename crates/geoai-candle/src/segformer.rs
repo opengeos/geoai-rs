@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::str::FromStr;
@@ -16,6 +17,9 @@ use crate::{CandleError, DevicePreference, Result, resolve_device};
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const DEFAULT_SEGFORMER_SIZE: usize = 512;
+
+/// Upper bound on the `classes * rows * width` elements upsampled at once (64 MiB of `f32`).
+const MAX_UPSAMPLE_CHUNK_ELEMENTS: usize = 16 * 1024 * 1024;
 
 /// Supported SegFormer MiT encoder presets (`B0` through `B5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -268,17 +272,14 @@ impl SemanticSegmenter for CandleSegFormer {
             .model
             .forward(&input)
             .map_err(|e| CandleError::Candle(e).into_core())?;
-        let upsampled = logits
-            .contiguous()
-            .and_then(|t| t.upsample_bilinear2d(tile.height(), tile.width(), false))
-            .map_err(|e| CandleError::Candle(e).into_core())?;
 
         logits_to_semantic_map(
-            &upsampled,
+            &logits,
             tile.width(),
             tile.height(),
             self.num_labels,
             self.class_names.clone(),
+            MAX_UPSAMPLE_CHUNK_ELEMENTS,
         )
         .map_err(CandleError::into_core)
     }
@@ -343,71 +344,109 @@ fn validate_segformer_config(config: &SegFormerConfig) -> Result<()> {
     Ok(())
 }
 
+/// Bilinearly resamples `logits` (`[1, C, H, W]`) to `height x width` and returns only the output
+/// rows in `rows`, as `[1, C, rows, width]`.
+///
+/// Rows sample the same source coordinates as
+/// `logits.upsample_bilinear2d(height, width, false)`, so consecutive ranges join without seams.
+fn upsample_logit_rows(
+    logits: &Tensor,
+    width: usize,
+    height: usize,
+    rows: Range<usize>,
+) -> candle_core::Result<Tensor> {
+    let (_, _, src_height, _) = logits.dims4()?;
+    let device = logits.device();
+    let count = rows.len();
+    let scale = src_height as f64 / height as f64;
+    let mut upper = Vec::with_capacity(count);
+    let mut lower = Vec::with_capacity(count);
+    let mut weights = Vec::with_capacity(count);
+    for row in rows {
+        let src = (scale * (row as f64 + 0.5) - 0.5).max(0.0);
+        let top = (src.floor() as usize).min(src_height - 1);
+        upper.push(top as u32);
+        lower.push((top + 1).min(src_height - 1) as u32);
+        weights.push((src - top as f64).clamp(0.0, 1.0) as f32);
+    }
+
+    let upper = logits.index_select(&Tensor::from_vec(upper, count, device)?, 2)?;
+    let lower = logits.index_select(&Tensor::from_vec(lower, count, device)?, 2)?;
+    let weights = Tensor::from_vec(weights, (1, 1, count, 1), device)?.to_dtype(logits.dtype())?;
+    let blended = (&upper + (lower - &upper)?.broadcast_mul(&weights)?)?;
+    // The height already matches, so this interpolates along the width only.
+    blended.upsample_bilinear2d(count, width, false)
+}
+
+/// Resamples raw `[1, C, H, W]` logits to `width x height` and reduces them to per-pixel class
+/// IDs and confidences.
+///
+/// Works in row chunks of at most `max_chunk_elements` upsampled values (but at least one row), so
+/// peak memory does not grow with `height * num_classes`.
 fn logits_to_semantic_map(
     logits: &Tensor,
     width: usize,
     height: usize,
     num_classes: usize,
     class_names: Vec<String>,
+    max_chunk_elements: usize,
 ) -> Result<SemanticMap> {
-    if num_classes == 1 {
-        let flat = logits
-            .squeeze(0)?
-            .squeeze(0)?
-            .to_device(&Device::Cpu)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let mut class_ids = Vec::with_capacity(flat.len());
-        let mut confidences = Vec::with_capacity(flat.len());
-        for v in flat {
-            let p = 1.0 / (1.0 + (-v).exp());
-            if v > 0.0 {
-                class_ids.push(1u16);
-                confidences.push(p.clamp(0.0, 1.0));
-            } else {
-                class_ids.push(0u16);
-                confidences.push((1.0 - p).clamp(0.0, 1.0));
+    let logits = logits.contiguous()?;
+    let chunk_rows = (max_chunk_elements / (num_classes * width).max(1)).max(1);
+    let mut class_ids: Vec<u16> = Vec::with_capacity(width * height);
+    let mut confidences: Vec<f32> = Vec::with_capacity(width * height);
+
+    for start in (0..height).step_by(chunk_rows) {
+        let end = (start + chunk_rows).min(height);
+        let chunk = upsample_logit_rows(&logits, width, height, start..end)?;
+
+        if num_classes == 1 {
+            let flat = chunk
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for v in flat {
+                let p = 1.0 / (1.0 + (-v).exp());
+                if v > 0.0 {
+                    class_ids.push(1);
+                    confidences.push(p.clamp(0.0, 1.0));
+                } else {
+                    class_ids.push(0);
+                    confidences.push((1.0 - p).clamp(0.0, 1.0));
+                }
             }
-        }
-        let names = if class_names.len() >= 2 {
-            class_names
         } else {
-            let fg = class_names
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "foreground".into());
-            vec!["background".into(), fg]
-        };
-        return SemanticMap::new(width, height, 2, class_ids, confidences, names)
-            .map_err(|e| CandleError::InvalidConfig(e.to_string()));
+            // Softmax over the class dimension, then reduce on-device so only class IDs and
+            // confidences are copied to CPU RAM.
+            let probs = candle_nn::ops::softmax(&chunk, 1)?.squeeze(0)?;
+            let argmax = probs
+                .argmax(0)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            let max_probs = probs
+                .max(0)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            class_ids.extend(argmax.into_iter().map(|c| c as u16));
+            confidences.extend(max_probs.into_iter().map(|p| p.clamp(0.0, 1.0)));
+        }
     }
 
-    // logits: [1, C, H, W] -> softmax over dim 1 -> [C, H, W], then reduce on-device so
-    // only [H, W] class IDs and confidences are copied to CPU RAM.
-    let probs = candle_nn::ops::softmax(logits, 1)?.squeeze(0)?;
-    let argmax_u32 = probs
-        .argmax(0)?
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<u32>()?;
-    let max_probs = probs
-        .max(0)?
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-
-    let class_ids: Vec<u16> = argmax_u32.into_iter().map(|c| c as u16).collect();
-    let confidences: Vec<f32> = max_probs.into_iter().map(|p| p.clamp(0.0, 1.0)).collect();
-
-    SemanticMap::new(
-        width,
-        height,
-        num_classes,
-        class_ids,
-        confidences,
-        class_names,
-    )
-    .map_err(|e| CandleError::InvalidConfig(e.to_string()))
+    let (map_classes, names) = if num_classes > 1 {
+        (num_classes, class_names)
+    } else if class_names.len() >= 2 {
+        (2, class_names)
+    } else {
+        let fg = class_names
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "foreground".into());
+        (2, vec!["background".into(), fg])
+    };
+    SemanticMap::new(width, height, map_classes, class_ids, confidences, names)
+        .map_err(|e| CandleError::InvalidConfig(e.to_string()))
 }
 
 #[cfg(test)]
@@ -489,7 +528,7 @@ mod tests {
         let bin_logits =
             Tensor::from_vec(vec![-3.0f32, 3.0, 0.0, 2.0], (1, 1, 2, 2), &Device::Cpu).unwrap();
         let bin_map =
-            logits_to_semantic_map(&bin_logits, 2, 2, 1, vec!["building".into()]).unwrap();
+            logits_to_semantic_map(&bin_logits, 2, 2, 1, vec!["building".into()], 1024).unwrap();
         assert_eq!(bin_map.num_classes, 2);
         assert_eq!(bin_map.class_ids, vec![0, 1, 0, 1]);
         assert_eq!(bin_map.class_name(0), "background");
@@ -514,9 +553,76 @@ mod tests {
             2,
             3,
             vec!["a".into(), "b".into(), "c".into()],
+            1024,
         )
         .unwrap();
         assert_eq!(mc_map.class_ids, vec![0, 1, 2, 2]);
         assert!(mc_map.confidences.iter().all(|&c| c > 0.5 && c <= 1.0));
+    }
+
+    /// Deterministic logits with distinct, well-separated values.
+    fn varied_logits(classes: usize, h: usize, w: usize) -> Tensor {
+        let data: Vec<f32> = (0..classes * h * w)
+            .map(|i| ((i as f32 * 12.9898).sin() * 43_758.547).fract() * 8.0)
+            .collect();
+        Tensor::from_vec(data, (1, classes, h, w), &Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn chunked_upsampling_matches_full_tile_upsampling() {
+        // Upsampling (even and odd ratios), same size, downsampling, mixed axes, single row/column.
+        let sizes = [(32, 32), (37, 29), (8, 9), (5, 3), (4, 31), (31, 4), (1, 1)];
+        for classes in [1usize, 5] {
+            let logits = varied_logits(classes, 9, 8);
+            for (width, height) in sizes {
+                let full = logits.upsample_bilinear2d(height, width, false).unwrap();
+                let (ids, confs) = if classes == 1 {
+                    let v = full.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    v.iter()
+                        .map(|&v| {
+                            let p = 1.0 / (1.0 + (-v).exp());
+                            if v > 0.0 { (1, p) } else { (0, 1.0 - p) }
+                        })
+                        .unzip()
+                } else {
+                    let probs = candle_nn::ops::softmax(&full, 1)
+                        .unwrap()
+                        .squeeze(0)
+                        .unwrap();
+                    let ids = probs.argmax(0).unwrap().flatten_all().unwrap();
+                    let max = probs.max(0).unwrap().flatten_all().unwrap();
+                    (ids.to_vec1::<u32>().unwrap(), max.to_vec1::<f32>().unwrap())
+                };
+
+                // Fewer elements than one row, 1, 2 and 7 rows per chunk, and a single chunk.
+                for rows in [0, 1, 2, 7, height] {
+                    let map = logits_to_semantic_map(
+                        &logits,
+                        width,
+                        height,
+                        classes,
+                        vec![],
+                        rows * classes * width,
+                    )
+                    .unwrap();
+                    let case = format!("{classes} classes, {width}x{height}, {rows} rows");
+                    assert_eq!(map.class_ids.len(), width * height, "{case}");
+                    assert!(
+                        map.class_ids
+                            .iter()
+                            .zip(&ids)
+                            .all(|(&a, &b)| u32::from(a) == b),
+                        "class IDs differ: {case}"
+                    );
+                    assert!(
+                        map.confidences
+                            .iter()
+                            .zip(&confs)
+                            .all(|(a, b)| (a - b).abs() < 1e-5),
+                        "confidences differ: {case}"
+                    );
+                }
+            }
+        }
     }
 }
