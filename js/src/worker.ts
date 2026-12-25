@@ -1,13 +1,39 @@
 /// <reference lib="webworker" />
 
 import type {
+  GeoAiWasmDinoV2SessionLike,
   GeoAiWasmModuleLike,
+  GeoAiWasmSegFormerSessionLike,
   GeoAiWasmSessionLike,
   WorkerRequest,
   WorkerResponse,
 } from "./types.js";
 
+let wasmMod: GeoAiWasmModuleLike | null = null;
+let wasmModuleKey: string | null = null;
 let session: GeoAiWasmSessionLike | null = null;
+let segFormerSession: GeoAiWasmSegFormerSessionLike | null = null;
+let dinoV2Session: GeoAiWasmDinoV2SessionLike | null = null;
+
+async function ensureWasmModule(
+  wasmModuleUrl: string,
+  wasmBinaryUrl?: string,
+): Promise<GeoAiWasmModuleLike> {
+  const key = `${wasmModuleUrl}|${wasmBinaryUrl ?? ""}`;
+  if (wasmMod && wasmModuleKey === key) {
+    return wasmMod;
+  }
+  const mod = (await import(/* @vite-ignore */ wasmModuleUrl)) as GeoAiWasmModuleLike;
+  if (typeof mod.default === "function") {
+    await mod.default(wasmBinaryUrl);
+  }
+  if (typeof mod.init_panic_hook === "function") {
+    mod.init_panic_hook();
+  }
+  wasmMod = mod;
+  wasmModuleKey = key;
+  return mod;
+}
 
 function requireSession(): GeoAiWasmSessionLike {
   if (!session) {
@@ -16,18 +42,28 @@ function requireSession(): GeoAiWasmSessionLike {
   return session;
 }
 
+function requireSegFormerSession(): GeoAiWasmSegFormerSessionLike {
+  if (!segFormerSession) {
+    throw new Error(
+      "GeoAiSegFormerSession is not initialized; send an 'initSegFormer' message first.",
+    );
+  }
+  return segFormerSession;
+}
+
+function requireDinoV2Session(): GeoAiWasmDinoV2SessionLike {
+  if (!dinoV2Session) {
+    throw new Error(
+      "GeoAiDinoV2Session is not initialized; send an 'initDinoV2' message first.",
+    );
+  }
+  return dinoV2Session;
+}
+
 async function handleRequest(req: WorkerRequest): Promise<unknown> {
   switch (req.type) {
     case "init": {
-      const mod = (await import(
-        /* @vite-ignore */ req.wasmModuleUrl
-      )) as GeoAiWasmModuleLike;
-      if (typeof mod.default === "function") {
-        await mod.default(req.wasmBinaryUrl);
-      }
-      if (typeof mod.init_panic_hook === "function") {
-        mod.init_panic_hook();
-      }
+      const mod = await ensureWasmModule(req.wasmModuleUrl, req.wasmBinaryUrl);
       if (session) {
         session.free();
         session = null;
@@ -70,10 +106,123 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
       }
       return { ok: true };
     }
+    case "previewCogBytes": {
+      const mod = await ensureWasmModule(req.wasmModuleUrl, req.wasmBinaryUrl);
+      if (typeof mod.previewCogBytes !== "function") {
+        throw new Error("This geoai-wasm module does not export previewCogBytes.");
+      }
+      const bands = req.bands ? new Uint32Array(req.bands) : null;
+      return JSON.parse(mod.previewCogBytes(req.tifBytes, req.maxSize, bands));
+    }
+    case "initSegFormer": {
+      const mod = await ensureWasmModule(req.wasmModuleUrl, req.wasmBinaryUrl);
+      if (!mod.GeoAiSegFormerSession) {
+        throw new Error("This geoai-wasm module does not export GeoAiSegFormerSession.");
+      }
+      if (segFormerSession) {
+        segFormerSession.free();
+        segFormerSession = null;
+      }
+      if (req.configJson !== undefined) {
+        segFormerSession = mod.GeoAiSegFormerSession.fromWeightsAndConfig(
+          req.weights,
+          req.configJson,
+        );
+        return { version: mod.version(), modelSlug: "segformer-config" };
+      }
+      if (!req.presetSlug || req.numClasses === undefined) {
+        throw new Error(
+          "initSegFormer requires either 'configJson' or both 'presetSlug' and 'numClasses'.",
+        );
+      }
+      const classNamesJson = req.classNames ? JSON.stringify(req.classNames) : null;
+      segFormerSession = mod.GeoAiSegFormerSession.fromPresetWeights(
+        req.presetSlug,
+        req.numClasses,
+        req.weights,
+        classNamesJson,
+      );
+      return { version: mod.version(), modelSlug: req.presetSlug };
+    }
+    case "segFormerSegmentTile": {
+      const s = requireSegFormerSession();
+      const optionsJson = req.options ? JSON.stringify(req.options) : null;
+      return JSON.parse(
+        s.segmentTile(
+          req.rgbBytes,
+          req.width,
+          req.height,
+          new Float64Array(req.geotransform),
+          req.crs ?? null,
+          optionsJson,
+        ),
+      );
+    }
+    case "segFormerSegmentCogBytes": {
+      const s = requireSegFormerSession();
+      const optionsJson = req.options ? JSON.stringify(req.options) : null;
+      return JSON.parse(s.segmentCogBytes(req.tifBytes, optionsJson));
+    }
+    case "disposeSegFormer": {
+      if (segFormerSession) {
+        segFormerSession.free();
+        segFormerSession = null;
+      }
+      return { ok: true };
+    }
+    case "initDinoV2": {
+      const mod = await ensureWasmModule(req.wasmModuleUrl, req.wasmBinaryUrl);
+      if (!mod.GeoAiDinoV2Session) {
+        throw new Error("This geoai-wasm module does not export GeoAiDinoV2Session.");
+      }
+      if (dinoV2Session) {
+        dinoV2Session.free();
+        dinoV2Session = null;
+      }
+      const slug = req.modelSlug ?? "dinov2-small";
+      dinoV2Session = mod.GeoAiDinoV2Session.fromModelWeights(slug, req.weights);
+      return { version: mod.version(), modelSlug: slug };
+    }
+    case "dinoV2EmbedTile": {
+      const s = requireDinoV2Session();
+      return JSON.parse(
+        s.embedTile(req.rgbBytes, req.width, req.height, new Float64Array(req.geotransform)),
+      );
+    }
+    case "dinoV2ChangeDetectTiles": {
+      const s = requireDinoV2Session();
+      const optionsJson = req.options ? JSON.stringify(req.options) : null;
+      return JSON.parse(
+        s.changeDetectTiles(
+          req.beforeRgb,
+          req.afterRgb,
+          req.width,
+          req.height,
+          new Float64Array(req.geotransform),
+          req.crs ?? null,
+          optionsJson,
+        ),
+      );
+    }
+    case "disposeDinoV2": {
+      if (dinoV2Session) {
+        dinoV2Session.free();
+        dinoV2Session = null;
+      }
+      return { ok: true };
+    }
     case "dispose": {
       if (session) {
         session.free();
         session = null;
+      }
+      if (segFormerSession) {
+        segFormerSession.free();
+        segFormerSession = null;
+      }
+      if (dinoV2Session) {
+        dinoV2Session.free();
+        dinoV2Session = null;
       }
       return { ok: true };
     }
