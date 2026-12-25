@@ -721,11 +721,22 @@ mod tests {
     }
 
     fn write_test_geotiff(path: &Path, width: usize, height: usize) {
+        write_test_geotiff_with(path, width, height, |b, r, c| {
+            ((c + r + b * 20) % 250 + 1) as u8
+        });
+    }
+
+    fn write_test_geotiff_with(
+        path: &Path,
+        width: usize,
+        height: usize,
+        pixel: impl Fn(usize, usize, usize) -> u8,
+    ) {
         let mut data = vec![0u8; 3 * width * height];
         for b in 0..3 {
             for r in 0..height {
                 for c in 0..width {
-                    data[b * width * height + r * width + c] = ((c + r + b * 20) % 250 + 1) as u8;
+                    data[b * width * height + r * width + c] = pixel(b, r, c);
                 }
             }
         }
@@ -1020,6 +1031,75 @@ mod tests {
             assert_eq!(resp_link["result"]["isError"], true);
             assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "{}");
         }
+    }
+
+    #[test]
+    fn mcp_change_detect_applies_vector_options() {
+        let dir = tempdir().unwrap();
+        let before = dir.path().join("before.tif");
+        let after = dir.path().join("after.tif");
+        write_test_geotiff_with(&before, 96, 64, |_, _, _| 20);
+        // Two diagonally adjacent 32 px tiles change, touching only at a corner.
+        write_test_geotiff_with(&after, 96, 64, |_, r, c| {
+            if c < 64 && (r < 32) == (c < 32) {
+                240
+            } else {
+                20
+            }
+        });
+        let mut server = McpServer::new(
+            MockProvider::new(),
+            ServerConfig {
+                output_dir: Some(dir.path().to_path_buf()),
+                ..ServerConfig::default()
+            },
+        );
+        let polygons = dir.path().join("changes.geojson");
+        let mut call = |extra: Value| -> (Value, String) {
+            let mut arguments = json!({
+                "before_path": before.to_str().unwrap(),
+                "after_path": after.to_str().unwrap(),
+                "output_path": dir.path().join("change.tif").to_str().unwrap(),
+                "polygons_path": polygons.to_str().unwrap(),
+                "tile_size": 32,
+                "overlap": 0
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                arguments[key] = value.clone();
+            }
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "change_detect_rasters", "arguments": arguments }
+            });
+            let resp: Value =
+                serde_json::from_str(&server.handle_line(&req.to_string()).unwrap()).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            (
+                resp["result"]["structuredContent"].clone(),
+                std::fs::read_to_string(&polygons).unwrap(),
+            )
+        };
+
+        let (out, text) = call(json!({}));
+        assert_eq!(out["polygon_count"], 2);
+        assert_eq!(out["polygon_crs"], "EPSG:32610");
+        let geojson: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(geojson["name"], "changes");
+
+        let (out, _) = call(json!({"eight_connected": true}));
+        assert_eq!(out["polygon_count"], 1);
+        // Each changed tile covers 32 x 32 = 1024 pixels of 1 square map unit.
+        let (out, _) = call(json!({"min_area": 1500.0}));
+        assert_eq!(out["polygon_count"], 0);
+        let (out, _) = call(json!({"sieve": 1500}));
+        assert_eq!(out["polygon_count"], 0);
+        let (out, text) = call(json!({"layer": "diff", "dst_crs": "EPSG:4326", "simplify": 0.5}));
+        assert_eq!(out["polygon_count"], 2);
+        assert_eq!(out["polygon_crs"], "EPSG:4326");
+        let geojson: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(geojson["name"], "diff");
     }
 
     #[test]

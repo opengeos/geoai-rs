@@ -979,6 +979,34 @@ pub fn tool_definitions() -> Value {
                         "type": "integer",
                         "minimum": 0,
                         "default": 64
+                    },
+                    "layer": {
+                        "type": "string",
+                        "default": "changes",
+                        "description": "Change polygon layer name. Applies only when polygons_path is set."
+                    },
+                    "simplify": {
+                        "type": "number",
+                        "description": "Optional Douglas-Peucker simplification tolerance in map units. Applies only when polygons_path is set."
+                    },
+                    "sieve": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Minimum region size in pixels kept before polygonization (0 disables). Applies only when polygons_path is set."
+                    },
+                    "min_area": {
+                        "type": "number",
+                        "description": "Optional minimum polygon area in squared map units. Applies only when polygons_path is set."
+                    },
+                    "eight_connected": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Connect diagonal pixels when polygonizing. Applies only when polygons_path is set."
+                    },
+                    "dst_crs": {
+                        "type": "string",
+                        "description": "Optional destination CRS for change polygons (for example 'EPSG:4326'); the GeoTIFF keeps the raster CRS. Applies only when polygons_path is set."
                     }
                 },
                 "required": ["before_path", "after_path", "output_path"],
@@ -1391,6 +1419,15 @@ struct ChangeDetectRasterArgs {
     tile_size: usize,
     #[serde(default = "default_small_overlap")]
     overlap: usize,
+    #[serde(default = "default_change_layer")]
+    layer: String,
+    simplify: Option<f64>,
+    #[serde(default)]
+    sieve: usize,
+    min_area: Option<f64>,
+    #[serde(default)]
+    eight_connected: bool,
+    dst_crs: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1492,6 +1529,10 @@ fn default_batch_size() -> usize {
 
 fn default_search_layer() -> String {
     "search_hits".into()
+}
+
+fn default_change_layer() -> String {
+    "changes".to_string()
 }
 
 fn default_change_threshold() -> f32 {
@@ -2021,6 +2062,7 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
                 .transpose()?;
             let stretch = parse_stretch(args.stretch.as_deref())?;
             let aoi_crs = parse_crs(args.aoi_crs.as_deref())?;
+            let dst_crs = parse_crs(args.dst_crs.as_deref())?;
             let mut req = ChangeDetectRequest::new(&before_path, &after_path);
             req.aoi = args.aoi.map(|b| (b[0], b[1], b[2], b[3]));
             req.aoi_crs = aoi_crs;
@@ -2032,6 +2074,15 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             req.tile_grid = TileGridConfig {
                 tile_size: args.tile_size,
                 overlap: args.overlap,
+            };
+            req.vectorize = VectorizeOptions {
+                layer_name: args.layer,
+                simplify_tolerance: args.simplify,
+                sieve_threshold: args.sieve,
+                min_area_map: args.min_area,
+                eight_connected: args.eight_connected,
+                dst_crs,
+                ..VectorizeOptions::default()
             };
             if polygons_path.is_some() {
                 req.threshold = Some(args.threshold);
@@ -2052,10 +2103,15 @@ pub(crate) fn dispatch_tool<P: ModelProvider>(
             } else {
                 0
             };
+            let polygon_crs = out
+                .layer
+                .as_ref()
+                .and_then(|l| l.crs_epsg().map(|e| format!("EPSG:{e}")));
             Ok(json!({
                 "output_path": args.output_path,
                 "polygons_path": args.polygons_path,
                 "polygon_count": polygon_count,
+                "polygon_crs": polygon_crs,
                 "width": out.width,
                 "height": out.height,
                 "tile_count": out.tile_count,
