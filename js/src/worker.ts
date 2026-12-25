@@ -119,30 +119,33 @@ async function handleRequest(req: WorkerRequest): Promise<unknown> {
       if (!mod.GeoAiSegFormerSession) {
         throw new Error("This geoai-wasm module does not export GeoAiSegFormerSession.");
       }
-      if (segFormerSession) {
-        segFormerSession.free();
-        segFormerSession = null;
-      }
-      if (req.configJson !== undefined) {
-        segFormerSession = mod.GeoAiSegFormerSession.fromWeightsAndConfig(
-          req.weights,
-          req.configJson,
-        );
-        return { version: mod.version(), modelSlug: "segformer-config" };
-      }
-      if (!req.presetSlug || req.numClasses === undefined) {
+      const { configJson, presetSlug, numClasses } = req;
+      if (configJson === undefined && (!presetSlug || numClasses === undefined)) {
         throw new Error(
           "initSegFormer requires either 'configJson' or both 'presetSlug' and 'numClasses'.",
         );
       }
+      // Free the old session before loading (as `init` does): 32-bit WASM memory cannot shrink,
+      // so holding two models at once would permanently raise the worker's footprint.
+      if (segFormerSession) {
+        segFormerSession.free();
+        segFormerSession = null;
+      }
+      if (configJson !== undefined) {
+        segFormerSession = mod.GeoAiSegFormerSession.fromWeightsAndConfig(
+          req.weights,
+          configJson,
+        );
+        return { version: mod.version(), modelSlug: "segformer-config" };
+      }
       const classNamesJson = req.classNames ? JSON.stringify(req.classNames) : null;
       segFormerSession = mod.GeoAiSegFormerSession.fromPresetWeights(
-        req.presetSlug,
-        req.numClasses,
+        presetSlug!,
+        numClasses!,
         req.weights,
         classNamesJson,
       );
-      return { version: mod.version(), modelSlug: req.presetSlug };
+      return { version: mod.version(), modelSlug: presetSlug! };
     }
     case "segFormerSegmentTile": {
       const s = requireSegFormerSession();

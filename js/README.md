@@ -1,6 +1,6 @@
 # geoai-wasm
 
-Pure-Rust GeoAI inference in WebAssembly (`wasm32-unknown-unknown`) powered by [huggingface/candle](https://github.com/huggingface/candle) (MobileSAM) and [terrio](https://github.com/opengeos/terrio) (`terrio::memory` for in-memory GeoTIFF decoding and GeoJSON export), wrapped in a browser Web Worker client.
+Pure-Rust GeoAI inference in WebAssembly (`wasm32-unknown-unknown`) powered by [huggingface/candle](https://github.com/huggingface/candle) (MobileSAM, SegFormer, DINOv2) and [terrio](https://github.com/opengeos/terrio) (`terrio::memory` for in-memory GeoTIFF decoding and GeoJSON export), wrapped in a browser Web Worker client.
 
 ## Installation
 
@@ -38,6 +38,31 @@ const geojson = await client.segment({
   dst_crs: "EPSG:4326",
 });
 ```
+
+## SegFormer, DINOv2, and GeoTIFF Previews
+
+The same client also drives SegFormer and DINOv2 sessions and decodes previews in the worker:
+
+```ts
+// RGBA preview of an in-memory GeoTIFF / COG (no model needed)
+const preview = await client.previewCogBytes(cogUint8Array, 512);
+
+// SegFormer semantic segmentation from Hugging Face weights and config.json
+await client.initSegFormerFromConfig(segformerWeights, configJson);
+const semantic = await client.segmentSemanticTile(
+  rgb, width, height, geotransform, "EPSG:3857", { dst_crs: "EPSG:4326" },
+);
+console.log(semantic.class_histogram, semantic.geojson);
+
+// DINOv2 change detection between two co-registered RGB tiles
+await client.initDinoV2(dinov2Weights, "dinov2-small");
+const change = await client.changeDetectTiles(
+  beforeRgb, afterRgb, width, height, geotransform, "EPSG:3857", { threshold: 0.35 },
+);
+console.log(change.mean_change, change.geojson);
+```
+
+`segmentSemanticCogBytes` segments a GeoTIFF / COG directly; see the [WebAssembly docs](https://rust.opengeoai.org/wasm/) for its memory limits.
 
 ## Building from Source
 

@@ -17,7 +17,7 @@ This compiles `crates/geoai-wasm` into `js/pkg/` with the size-optimized `[profi
 
 ## Browser Web Worker Usage (`geoai-wasm` npm package)
 
-Use `GeoAiWorkerClient` from `js/` to keep MobileSAM image encoding and decoding off the browser UI thread:
+Use `GeoAiWorkerClient` from `js/` to keep model inference and GeoTIFF decoding off the browser UI thread. For example, with MobileSAM:
 
 ```ts
 import { GeoAiWorkerClient } from "geoai-wasm";
@@ -58,6 +58,26 @@ In addition to `GeoAiSession` (MobileSAM / SAM), `geoai-wasm` exports:
 - **`GeoAiSegFormerSession`**: in-browser SegFormer (`B0`-`B5`) semantic segmentation (`fromWeightsAndConfig`, `fromPresetWeights`, `segmentTile`, `segmentCogBytes`), returning class histograms and polygonized GeoJSON.
 - **`GeoAiDinoV2Session`**: in-browser DINOv2 (`dinov2-small`, `dinov2-base`, `dinov2-large`) global/patch tile embeddings (`embedTile`) and dense patch-embedding change detection (`changeDetectTiles`, defaulting `threshold` to `0.35` to emit polygons for map overlays, or `threshold: null` to skip polygonization).
 - **`previewCogBytes(tifBytes, maxSize, bands?)`**: decodes an in-memory GeoTIFF or COG using an appropriate overview level and returns a box-filtered RGBA preview (`{ width, height, rgba_base64, info }`, with `alpha = 0` on NoData pixels) suitable for `<canvas>` or MapLibre image overlays. For large rasters in 32-bit WASM, include overviews (e.g. a Cloud Optimized GeoTIFF) so preview decoding avoids reading a full 2048 px base image.
+
+`GeoAiWorkerClient` wraps all of these in the Web Worker:
+
+| WASM export | `GeoAiWorkerClient` methods |
+| --- | --- |
+| `previewCogBytes` | `previewCogBytes` |
+| `GeoAiSegFormerSession` | `initSegFormerFromConfig`, `initSegFormerFromPreset`, `segmentSemanticTile`, `segmentSemanticCogBytes`, `disposeSegFormer` |
+| `GeoAiDinoV2Session` | `initDinoV2`, `embedTile`, `changeDetectTiles`, `disposeDinoV2` |
+
+```ts
+await client.initSegFormerFromConfig(segformerWeights, configJson);
+const semantic = await client.segmentSemanticTile(
+  rgb, width, height, geotransform, "EPSG:3857", { dst_crs: "EPSG:4326" },
+);
+console.log(semantic.class_histogram, semantic.geojson);
+```
+
+MobileSAM, SegFormer, and DINOv2 sessions can be loaded side by side, but they share one worker and one 32-bit WASM memory. If a call aborts inside WASM (it rejects with `unreachable`, typically out of memory), dispose the client and create a new one. Use a second `GeoAiWorkerClient` for previews to isolate them from loaded models.
+
+SegFormer upsamples one logit plane per class to the tile size, so memory grows with `width * height * num_classes`: the 150-class ADE20K model fits a 1200 x 1200 tile but runs out of memory at 1448 x 1448. `segmentSemanticCogBytes` decodes up to 2048 px per side, so crop larger rasters or pass smaller tiles to `segmentSemanticTile`.
 
 ## GeoLibre Plugin (`plugins/geolibre/`)
 

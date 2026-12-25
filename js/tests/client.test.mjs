@@ -13,6 +13,9 @@ function createMockWorker(handler) {
       queueMicrotask(() => {
         if (terminated) return;
         handler(worker, payload, transfer);
+        // Detach transferred buffers as a real Worker would, so tests catch a client that
+        // transfers the caller's own buffer.
+        for (const buffer of transfer ?? []) structuredClone(buffer, { transfer: [buffer] });
       });
     },
     terminate() {

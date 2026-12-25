@@ -35,8 +35,12 @@ interface PendingCall {
 }
 
 /**
- * Promise-based client driving a `geoai-wasm` MobileSAM session inside a dedicated Web Worker
- * so image encoding and decoding never block the MapLibre / browser UI thread.
+ * Promise-based client driving `geoai-wasm` MobileSAM / SAM, SegFormer, and DINOv2 sessions inside
+ * a dedicated Web Worker so model inference never blocks the MapLibre / browser UI thread.
+ *
+ * The three sessions are independent but share one worker and one WASM memory, so a crash
+ * drops all of them. Byte-array arguments are copied before being
+ * transferred to the worker, so the caller's buffers stay usable.
  */
 export class GeoAiWorkerClient {
   private worker: Worker;
@@ -188,10 +192,7 @@ export class GeoAiWorkerClient {
         "Cannot verify weights SHA-256: crypto.subtle is unavailable (secure context required).",
       );
     }
-    if (this.workerError) {
-      this.worker = this.spawnWorker();
-      this.workerError = null;
-    }
+    this.ensureWorkerReady();
 
     let cache: Cache | null = null;
     if (options?.cacheName && expectedSha256 && typeof globalThis.caches?.open === "function") {
@@ -326,6 +327,8 @@ export class GeoAiWorkerClient {
   /**
    * Decodes an in-memory GeoTIFF / COG and returns a downsampled RGBA preview
    * (`{ width, height, rgba_base64, info }`, with `alpha = 0` on NoData pixels).
+   *
+   * No model session is required. `maxSize` must be in `1..=2048`, and `bands` are 1-based.
    */
   async previewCogBytes(
     tifBytes: Uint8Array,
@@ -350,7 +353,12 @@ export class GeoAiWorkerClient {
     );
   }
 
-  /** Initializes a SegFormer session inside the worker from `.safetensors` bytes and HF `config.json`. */
+  /**
+   * Initializes a SegFormer session inside the worker from `.safetensors` bytes and HF `config.json`.
+   *
+   * Any previous SegFormer session is freed before the new weights load, so a failed load leaves
+   * no SegFormer session.
+   */
   async initSegFormerFromConfig(
     weights: Uint8Array,
     configJson: string,
@@ -372,7 +380,12 @@ export class GeoAiWorkerClient {
     );
   }
 
-  /** Initializes a SegFormer session inside the worker from a preset (`"segformer-b0"`..`"segformer-b5"`). */
+  /**
+   * Initializes a SegFormer session inside the worker from a preset (`"segformer-b0"`..`"segformer-b5"`).
+   *
+   * Any previous SegFormer session is freed before the new weights load, so a failed load leaves
+   * no SegFormer session.
+   */
   async initSegFormerFromPreset(
     presetSlug: string,
     numClasses: number,
@@ -422,7 +435,12 @@ export class GeoAiWorkerClient {
     );
   }
 
-  /** Decodes in-memory GeoTIFF / COG bytes and runs SegFormer semantic segmentation inside the worker. */
+  /**
+   * Decodes in-memory GeoTIFF / COG bytes and runs SegFormer semantic segmentation inside the worker.
+   *
+   * Rasters decode at up to 2048 px per side. Many-class models can exhaust 32-bit WASM memory at
+   * that size; crop the raster or use `segmentSemanticTile` with smaller tiles.
+   */
   async segmentSemanticCogBytes(
     tifBytes: Uint8Array,
     options?: SegFormerOptions,
@@ -436,7 +454,12 @@ export class GeoAiWorkerClient {
     await this.send({ type: "disposeSegFormer" });
   }
 
-  /** Initializes a DINOv2 session (`"dinov2-small"`, `"dinov2-base"`, `"dinov2-large"`) inside the worker. */
+  /**
+   * Initializes a DINOv2 session (`"dinov2-small"`, `"dinov2-base"`, `"dinov2-large"`) inside the worker.
+   *
+   * Any previous DINOv2 session is freed before the new weights load, so a failed load leaves
+   * no DINOv2 session.
+   */
   async initDinoV2(
     weights: Uint8Array,
     modelSlug = "dinov2-small",
@@ -510,7 +533,7 @@ export class GeoAiWorkerClient {
     await this.send({ type: "disposeDinoV2" });
   }
 
-  /** Frees the WASM session and terminates the Web Worker. */
+  /** Frees all WASM sessions and terminates the Web Worker. */
   async dispose(): Promise<void> {
     if (this.disposed || this.disposing) return;
     this.disposing = true;
