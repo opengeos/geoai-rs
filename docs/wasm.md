@@ -75,7 +75,7 @@ const semantic = await client.segmentSemanticTile(
 console.log(semantic.class_histogram, semantic.geojson);
 ```
 
-MobileSAM, SegFormer, and DINOv2 sessions can be loaded side by side, but they share one worker and one 32-bit WASM memory. If a call aborts inside WASM (it rejects with `unreachable`, typically out of memory), dispose the client and create a new one. Use a second `GeoAiWorkerClient` for previews to isolate them from loaded models.
+MobileSAM, SegFormer, and DINOv2 sessions can be loaded side by side, but they share one worker and one 32-bit WASM memory. If a call aborts inside WASM (typically out of memory), it rejects with `GeoAI WASM module aborted: ...`, every other pending call rejects too, and `client.failed` becomes `true`. All loaded sessions are lost, but the client is reusable: call an init method again for each model you need, and it starts a fresh worker. Use a second `GeoAiWorkerClient` for previews to isolate them from loaded models.
 
 SegFormer upsamples one logit plane per class to the tile size, so memory grows with `width * height * num_classes`: the 150-class ADE20K model fits a 1200 x 1200 tile but runs out of memory at 1448 x 1448. `segmentSemanticCogBytes` decodes up to 2048 px per side, so crop larger rasters or pass smaller tiles to `segmentSemanticTile`.
 

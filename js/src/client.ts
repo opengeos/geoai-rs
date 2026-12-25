@@ -68,7 +68,12 @@ export class GeoAiWorkerClient {
   private spawnWorker(): Worker {
     const worker = this.workerFactory();
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      if (worker !== this.worker) return;
       const msg = event.data;
+      if (!msg.ok && msg.fatal) {
+        this.failWorker(worker, new Error(`GeoAI WASM module aborted: ${msg.error}`));
+        return;
+      }
       const call = this.pending.get(msg.id);
       if (!call) return;
       this.pending.delete(msg.id);
@@ -82,22 +87,26 @@ export class GeoAiWorkerClient {
     worker.onerror = (event: ErrorEvent) => {
       if (worker !== this.worker) return;
       event.preventDefault?.();
-      const err = new Error(event.message || "GeoAI Web Worker crashed");
-      this.workerError = err;
-      this.rejectAllPending(err);
-      worker.terminate();
+      this.failWorker(worker, new Error(event.message || "GeoAI Web Worker crashed"));
     };
     worker.onmessageerror = () => {
       if (worker !== this.worker) return;
-      const err = new Error("GeoAI Web Worker failed to deserialize a message");
-      this.workerError = err;
-      this.rejectAllPending(err);
-      worker.terminate();
+      this.failWorker(worker, new Error("GeoAI Web Worker failed to deserialize a message"));
     };
     return worker;
   }
 
-  /** Whether the underlying Web Worker has crashed and requires re-initialization. */
+  /** Terminates a broken worker and rejects its calls; the next init or preview call respawns it. */
+  private failWorker(worker: Worker, err: Error): void {
+    this.workerError = err;
+    this.rejectAllPending(err);
+    worker.terminate();
+  }
+
+  /**
+   * Whether the Web Worker crashed or its WASM module aborted (typically out of memory). All
+   * sessions are lost; the next init or `previewCogBytes` call starts a new worker.
+   */
   get failed(): boolean {
     return this.workerError !== null;
   }

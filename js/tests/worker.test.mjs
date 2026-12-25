@@ -12,7 +12,12 @@ const record = (name, result = {}) => (...args) => {
 };
 const session = (kind, methods) => {
   const s = { free: () => { calls.push([kind + ".free"]); } };
-  for (const m of methods) s[m] = record(kind + "." + m, { from: m });
+  for (const m of methods) {
+    s[m] = (...args) => {
+      if (globalThis.__geoaiThrow) throw globalThis.__geoaiThrow;
+      return record(kind + "." + m, { from: m })(...args);
+    };
+  }
   return s;
 };
 export default async (url) => { calls.push(["instantiate", url]); };
@@ -120,4 +125,34 @@ test("worker keeps the SegFormer session when an initSegFormer request is invali
   await request({ type: "disposeSegFormer" });
   assert.deepEqual(names().slice(2), ["segformer.free", "segformer.config", "segformer.free"]);
   assert.equal((await request({ type: "segFormerSegmentCogBytes", tifBytes: bytes })).ok, false);
+});
+
+// Keep this test last: an abort poisons the worker module, which is imported once per process.
+test("worker reports a WASM trap as fatal and never touches the aborted instance again", async () => {
+  const load = { wasmModuleUrl, wasmBinaryUrl, weights: bytes };
+  const segment = { type: "segFormerSegmentCogBytes", tifBytes: bytes };
+  await request({ type: "initSegFormer", configJson: "{}", ...load });
+
+  globalThis.__geoaiThrow = new Error("bad options");
+  const ordinary = await request(segment);
+  assert.equal(ordinary.error, "bad options");
+  assert.equal(ordinary.fatal, undefined);
+  globalThis.__geoaiThrow = null;
+  assert.equal((await request(segment)).ok, true);
+
+  calls.length = 0;
+  globalThis.__geoaiThrow = new WebAssembly.RuntimeError("unreachable");
+  // Sent together, so the later requests are already queued when the first one traps.
+  const results = Promise.all([
+    request(segment),
+    request({ type: "initSegFormer", configJson: "{}", ...load }),
+    request({ type: "dispose" }),
+  ]);
+  for (const resp of await results) {
+    assert.equal(resp.ok, false);
+    assert.equal(resp.error, "unreachable");
+    assert.equal(resp.fatal, true);
+  }
+  globalThis.__geoaiThrow = null;
+  assert.deepEqual(calls, []);
 });
