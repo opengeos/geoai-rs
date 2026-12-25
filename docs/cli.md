@@ -101,7 +101,7 @@ geoai change-detect before.tif after.tif \
 
 Supported presets: `dinov2-small` (auto-downloads from `lmz/candle-dino-v2`), `dinov2-base`, and `dinov2-large` (via local `--weights`). Pass `--aoi X0,Y0,X1,Y1` (and optional `--aoi-crs`) to restrict change detection to a sub-region.
 
-`-o` always writes the change GeoTIFF in the source raster CRS. `--layer` (default `changes`), `--simplify`, `--sieve`, `--min-area`, `--eight-connected`, and `--dst-crs` apply only to the vector file written by `--polygons`.
+`-o` always writes the change GeoTIFF in the source raster CRS. `--layer` (default `changes`), `--simplify`, `--sieve`, `--min-area`, `--eight-connected`, and `--dst-crs` apply only to the vector file written by `--polygons`. Passing any of them, or `--threshold`, without `--polygons` prints a warning to stderr.
 
 ## `geoai semantic-segment`
 

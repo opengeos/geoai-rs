@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use geoai::candle::{
     CandleClip, CandleDinoV2, CandleSam, CandleSegFormer, CandleSigLip, DevicePreference,
     DinoV2Model, SamModel, SegFormerModel, ZeroShotModel, all_presets, cached_preset_path,
@@ -516,7 +517,11 @@ struct RunSummary {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    if let Some(warning) = ignored_polygon_flags_warning(&matches) {
+        eprintln!("{warning}");
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -524,6 +529,36 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Builds a warning naming explicit `change-detect` flags that have no effect without `--polygons`.
+///
+/// Returns `None` for other subcommands, when `--polygons` is set, or when only defaults apply.
+fn ignored_polygon_flags_warning(matches: &ArgMatches) -> Option<String> {
+    let args = matches.subcommand_matches("change-detect")?;
+    if args.contains_id("polygons") {
+        return None;
+    }
+    let ignored: Vec<&str> = [
+        ("threshold", "--threshold"),
+        ("layer", "--layer"),
+        ("simplify", "--simplify"),
+        ("sieve", "--sieve"),
+        ("min_area", "--min-area"),
+        ("eight_connected", "--eight-connected"),
+        ("dst_crs", "--dst-crs"),
+    ]
+    .into_iter()
+    .filter(|(id, _)| args.value_source(id) == Some(ValueSource::CommandLine))
+    .map(|(_, flag)| flag)
+    .collect();
+    if ignored.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warning: ignored without --polygons: {}",
+        ignored.join(", ")
+    ))
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -1755,6 +1790,57 @@ mod tests {
         assert_eq!(opts.min_area_map, Some(25.0));
         assert!(opts.eight_connected);
         assert!(opts.dst_crs.is_some());
+    }
+
+    #[test]
+    fn change_detect_warns_about_flags_ignored_without_polygons() {
+        let warning = |extra: &[&str]| {
+            let base = ["geoai", "change-detect", "a.tif", "b.tif", "-o", "c.tif"];
+            let matches = Cli::command()
+                .try_get_matches_from(base.iter().chain(extra))
+                .unwrap();
+            ignored_polygon_flags_warning(&matches)
+        };
+        let all = [
+            "--threshold",
+            "0.35",
+            "--layer",
+            "changes",
+            "--simplify",
+            "1.5",
+            "--sieve",
+            "0",
+            "--min-area",
+            "25.0",
+            "--eight-connected",
+            "--dst-crs",
+            "EPSG:4326",
+        ];
+
+        // Defaults and flags that apply to the GeoTIFF never warn.
+        assert_eq!(warning(&[]), None);
+        assert_eq!(warning(&["--json", "--tile-size", "256"]), None);
+        // Explicit values warn even when they equal the default.
+        assert_eq!(
+            warning(&all).as_deref(),
+            Some(
+                "warning: ignored without --polygons: --threshold, --layer, --simplify, --sieve, \
+                 --min-area, --eight-connected, --dst-crs"
+            )
+        );
+        assert_eq!(
+            warning(&["--dst-crs", "EPSG:4326"]).as_deref(),
+            Some("warning: ignored without --polygons: --dst-crs")
+        );
+        let with_polygons: Vec<&str> = all.into_iter().chain(["--polygons", "p.gpkg"]).collect();
+        assert_eq!(warning(&with_polygons), None);
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "geoai", "detect", "a.tif", "--onnx", "d.onnx", "-o", "d.gpkg", "--layer", "x",
+            ])
+            .unwrap();
+        assert_eq!(ignored_polygon_flags_warning(&matches), None);
     }
 
     #[test]
