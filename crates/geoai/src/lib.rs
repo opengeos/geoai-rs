@@ -22,7 +22,7 @@ pub use geoai_core as core;
 pub use geoai_ort as ort;
 pub use pipeline::{
     AutoMaskRequest, CachedSegmentOutput, PipelineOutput, SegmentRequest, auto_mask_raster,
-    segment_raster, segment_raster_cached,
+    resolve_aoi_window, segment_raster, segment_raster_cached,
 };
 pub use prompts::{load_prompts_from_vector, reproject_prompts};
 pub use raster::{GeoRaster, RasterInfo, RasterReadConfig};
