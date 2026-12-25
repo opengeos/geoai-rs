@@ -459,7 +459,7 @@ pub(crate) fn resolve_aoi_bounds(
 
 /// Resolves an optional map-space AOI `(min_x, min_y, max_x, max_y)` (optionally in
 /// `aoi_crs`) into a clamped [`PixelWindow`] at `overview`.
-pub(crate) fn resolve_aoi_window(
+pub fn resolve_aoi_window(
     raster: &GeoRaster,
     raster_crs: &SpatialRef,
     aoi: Option<(f64, f64, f64, f64)>,

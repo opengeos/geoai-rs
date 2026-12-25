@@ -216,6 +216,17 @@ struct AutoMaskArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(
+    mut_arg("output", |a| a.help(
+        "Output Float32 GeoTIFF path for continuous cosine-distance change intensity"
+    )),
+    mut_arg("layer", |a| a
+        .default_value("changes")
+        .help("Output vector layer name used when --polygons is set")),
+    mut_arg("dst_crs", |a| a.help(
+        "Optional destination CRS for --polygons (for example EPSG:4326); the GeoTIFF keeps the raster CRS"
+    ))
+)]
 struct ChangeDetectArgs {
     /// Earlier ("before") raster path or URL.
     before: String,
@@ -230,9 +241,6 @@ struct ChangeDetectArgs {
     /// Compute device (auto, cpu, cuda, metal).
     #[arg(long, default_value = "auto")]
     device: String,
-    /// Output Float32 GeoTIFF path for continuous cosine-distance change intensity.
-    #[arg(short, long)]
-    output: String,
     /// Optional vector output path (.geojson, .gpkg, .fgb) for thresholded change polygons.
     #[arg(long)]
     polygons: Option<String>,
@@ -251,11 +259,10 @@ struct ChangeDetectArgs {
     /// CRS of `--aoi` (defaults to the raster CRS).
     #[arg(long)]
     aoi_crs: Option<String>,
-    /// Print machine-readable JSON summary.
-    #[arg(long)]
-    json: bool,
     #[command(flatten)]
     raster: RasterFlags,
+    #[command(flatten)]
+    output: OutputFlags,
 }
 
 #[derive(Debug, Args)]
@@ -420,6 +427,12 @@ struct DetectArgs {
     /// Tile overlap in pixels.
     #[arg(long, default_value_t = 128)]
     overlap: usize,
+    /// Optional area of interest `MIN_X,MIN_Y,MAX_X,MAX_Y`.
+    #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true)]
+    aoi: Option<String>,
+    /// CRS of `--aoi` (defaults to the raster CRS).
+    #[arg(long)]
+    aoi_crs: Option<String>,
     #[command(flatten)]
     sam: ModelFlags,
     #[command(flatten)]
@@ -932,28 +945,34 @@ fn cmd_change_detect(args: ChangeDetectArgs) -> Result<(), Box<dyn std::error::E
         tile_size: args.tile_size,
         overlap: args.overlap,
     };
+    req.vectorize = build_vectorize_options(&args.output)?;
     if args.polygons.is_some() {
         req.threshold = Some(args.threshold);
     }
 
     let out = change_detect_rasters(&mut embedder, &req)?;
-    out.write_change_raster(&args.output)?;
+    out.write_change_raster(&args.output.output)?;
     let poly_count = if let Some(ref poly_path) = args.polygons {
         out.write_polygons(poly_path)?;
         out.layer.as_ref().map_or(0, |l| l.features.len())
     } else {
         0
     };
+    let polygon_crs = out
+        .layer
+        .as_ref()
+        .and_then(|l| l.crs_epsg().map(|e| format!("EPSG:{e}")));
 
-    if args.json {
+    if args.output.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "before": args.before,
                 "after": args.after,
-                "output": args.output,
+                "output": args.output.output,
                 "polygons": args.polygons,
                 "polygon_count": poly_count,
+                "polygon_crs": polygon_crs,
                 "model": model.slug(),
                 "device": format!("{:?}", embedder.device()),
                 "tiles_processed": out.tile_count,
@@ -964,7 +983,7 @@ fn cmd_change_detect(args: ChangeDetectArgs) -> Result<(), Box<dyn std::error::E
     } else {
         println!(
             "Wrote change map {} ({}x{}, mean={:.3}, max={:.3}, {} tile(s), model={})",
-            args.output,
+            args.output.output,
             out.width,
             out.height,
             out.mean_change,
@@ -1322,17 +1341,21 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut raster = GeoRaster::open(&args.input)?;
+    let crs = raster.crs();
     let mut read_cfg = build_read_config(&args.raster)?;
     let vec_opts = build_vectorize_options(&args.output)?;
+    let aoi = args.aoi.as_deref().map(parse_quad).transpose()?;
+    let aoi_crs = args.aoi_crs.as_deref().map(SpatialRef::parse).transpose()?;
     let (level_w, level_h, level_gt) = raster.level_geometry(read_cfg.overview)?;
-    let grid = TileGrid::new(
-        level_w,
-        level_h,
-        TileGridConfig {
-            tile_size: args.tile_size,
-            overlap: args.overlap,
-        },
-    )?;
+    let grid_cfg = TileGridConfig {
+        tile_size: args.tile_size,
+        overlap: args.overlap,
+    };
+    let grid =
+        match geoai::resolve_aoi_window(&raster, &crs, aoi, aoi_crs.as_ref(), read_cfg.overview)? {
+            Some(aoi_win) => TileGrid::for_window(aoi_win, grid_cfg)?,
+            None => TileGrid::new(level_w, level_h, grid_cfg)?,
+        };
 
     let mut detector = OrtDetector::from_file(&args.onnx)?;
     let mut sam_opt = if args.refine_sam {
@@ -1478,7 +1501,6 @@ fn cmd_detect(args: DetectArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Polygonize deduplicated detections preserving `class_id` and `label` while keeping
     // `layer` and `masks` 1-to-1 without suppressing overlapping same-tile detections.
-    let crs = raster.crs();
     let det_items: Vec<(Mask, GeoTransform, usize, String)> = kept
         .into_iter()
         .map(|item| (item.mask, item.gt, item.class_id, item.label))
@@ -1637,19 +1659,6 @@ mod tests {
 
         let cli = Cli::try_parse_from([
             "geoai",
-            "change-detect",
-            "before.tif",
-            "after.tif",
-            "-o",
-            "change.tif",
-            "--polygons",
-            "changes.geojson",
-        ])
-        .unwrap();
-        assert!(matches!(cli.command, Command::ChangeDetect(_)));
-
-        let cli = Cli::try_parse_from([
-            "geoai",
             "semantic-segment",
             "scene.tif",
             "-o",
@@ -1702,5 +1711,76 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Mcp(_)));
+    }
+
+    #[test]
+    fn change_detect_flags_reach_vectorize_options() {
+        let parse = |extra: &[&str]| {
+            let base = ["geoai", "change-detect", "a.tif", "b.tif", "-o", "c.tif"];
+            let cli = Cli::try_parse_from(base.iter().chain(extra)).unwrap();
+            let Command::ChangeDetect(args) = cli.command else {
+                panic!("expected change-detect");
+            };
+            args
+        };
+
+        // `change-detect` keeps its own default layer name, and an explicit value always wins.
+        let args = parse(&[]);
+        assert_eq!(args.output.output, "c.tif");
+        let opts = build_vectorize_options(&args.output).unwrap();
+        assert_eq!(opts.layer_name, "changes");
+        let args = parse(&["--layer", "masks"]);
+        let opts = build_vectorize_options(&args.output).unwrap();
+        assert_eq!(opts.layer_name, "masks");
+
+        let args = parse(&[
+            "--polygons",
+            "changes.geojson",
+            "--simplify",
+            "1.5",
+            "--sieve",
+            "16",
+            "--min-area",
+            "25.0",
+            "--eight-connected",
+            "--dst-crs",
+            "EPSG:4326",
+            "--json",
+        ]);
+        assert_eq!(args.polygons.as_deref(), Some("changes.geojson"));
+        assert!(args.output.json);
+        let opts = build_vectorize_options(&args.output).unwrap();
+        assert_eq!(opts.simplify_tolerance, Some(1.5));
+        assert_eq!(opts.sieve_threshold, 16);
+        assert_eq!(opts.min_area_map, Some(25.0));
+        assert!(opts.eight_connected);
+        assert!(opts.dst_crs.is_some());
+    }
+
+    #[test]
+    fn detect_parses_aoi_and_keeps_masks_layer() {
+        let cli = Cli::try_parse_from([
+            "geoai",
+            "detect",
+            "scene.tif",
+            "--onnx",
+            "det.onnx",
+            "--aoi",
+            "-122.3,37.8,-122.2,37.9",
+            "--aoi-crs",
+            "EPSG:4326",
+            "-o",
+            "dets.geojson",
+        ])
+        .unwrap();
+        let Command::Detect(args) = cli.command else {
+            panic!("expected detect");
+        };
+        assert_eq!(
+            parse_quad(args.aoi.as_deref().unwrap()).unwrap(),
+            (-122.3, 37.8, -122.2, 37.9)
+        );
+        assert_eq!(args.aoi_crs.as_deref(), Some("EPSG:4326"));
+        assert_eq!(args.output.layer, "masks");
     }
 }
