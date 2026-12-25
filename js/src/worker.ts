@@ -14,6 +14,9 @@ let wasmModuleKey: string | null = null;
 let session: GeoAiWasmSessionLike | null = null;
 let segFormerSession: GeoAiWasmSegFormerSessionLike | null = null;
 let dinoV2Session: GeoAiWasmDinoV2SessionLike | null = null;
+// Message of the trap that aborted the WASM instance. An aborted call never unwinds, so its session
+// stays borrowed and the heap may be inconsistent: nothing may run on this instance again.
+let abortMessage: string | null = null;
 
 async function ensureWasmModule(
   wasmModuleUrl: string,
@@ -241,6 +244,11 @@ let requestQueue: Promise<void> = Promise.resolve();
 workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   requestQueue = requestQueue.then(async () => {
+    if (abortMessage !== null) {
+      const resp: WorkerResponse = { id: req.id, ok: false, error: abortMessage, fatal: true };
+      workerScope.postMessage(resp);
+      return;
+    }
     try {
       const result = await handleRequest(req);
       const resp: WorkerResponse = { id: req.id, ok: true, result };
@@ -248,6 +256,10 @@ workerScope.onmessage = (event: MessageEvent<WorkerRequest>) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const resp: WorkerResponse = { id: req.id, ok: false, error: message };
+      if (err instanceof WebAssembly.RuntimeError) {
+        abortMessage = message;
+        resp.fatal = true;
+      }
       workerScope.postMessage(resp);
     }
   }).catch((err) => {

@@ -405,3 +405,109 @@ test("GeoAiWorkerClient dispatches previewCogBytes, SegFormer, and DINOv2 RPCs w
 
   await client.dispose();
 });
+
+test("GeoAiWorkerClient respawns the worker after a fatal response but not after an ordinary error", async () => {
+  // First byte of a fake raster that tells the mock worker to report a WASM abort.
+  const ABORT = 0xff;
+  const workers = [];
+  const client = new GeoAiWorkerClient({
+    wasmModuleUrl: "/fake/geoai_wasm.js",
+    createWorker: () => {
+      const worker = createMockWorker((w, req) => {
+        if (req.type === "segFormerSegmentCogBytes") {
+          const fatal = req.tifBytes[0] === ABORT;
+          w.onmessage?.({
+            data: { id: req.id, ok: false, error: fatal ? "unreachable" : "bad options", ...(fatal && { fatal }) },
+          });
+        } else if (req.type === "initSegFormer") {
+          w.onmessage?.({
+            data: { id: req.id, ok: true, result: { version: "0.3.1", modelSlug: "segformer-config" } },
+          });
+        }
+        // `segment` never answers, so it is still pending when the abort arrives.
+      });
+      workers.push(worker);
+      return worker;
+    },
+  });
+  const weights = new Uint8Array([1]);
+  await client.initSegFormerFromConfig(weights, "{}");
+
+  await assert.rejects(client.segmentSemanticCogBytes(new Uint8Array(1)), /^Error: bad options$/);
+  assert.equal(client.failed, false);
+  assert.equal(workers[0].terminated(), false);
+
+  const pending = assert.rejects(client.segment({ points: [[0, 0]] }), /WASM module aborted: unreachable/);
+  await assert.rejects(client.segmentSemanticCogBytes(new Uint8Array([ABORT])), /WASM module aborted: unreachable/);
+  await pending;
+  assert.equal(client.failed, true);
+  assert.equal(workers[0].terminated(), true);
+  await assert.rejects(client.segment({ points: [[0, 0]] }), /WASM module aborted/);
+  assert.equal(workers.length, 1);
+
+  await client.initSegFormerFromConfig(weights, "{}");
+  assert.equal(client.failed, false);
+  assert.equal(workers.length, 2);
+
+  // A late message from the replaced worker must not fail its successor.
+  workers[0].onmessage({ data: { id: 1, ok: false, error: "unreachable", fatal: true } });
+  assert.equal(client.failed, false);
+  assert.equal(workers[1].terminated(), false);
+
+  await assert.rejects(client.segmentSemanticCogBytes(new Uint8Array([ABORT])), /WASM module aborted/);
+  await client.dispose();
+  await assert.rejects(client.segment({ points: [[0, 0]] }), /has been disposed/);
+  assert.equal(workers.length, 2);
+});
+
+test("GeoAiWorkerClient.dispose settles when the WASM module aborts while disposing", async () => {
+  let worker = null;
+  const client = new GeoAiWorkerClient({
+    wasmModuleUrl: "/fake/geoai_wasm.js",
+    createWorker: () => {
+      worker = createMockWorker((w, req) => {
+        w.onmessage?.({ data: { id: req.id, ok: false, error: "unreachable", fatal: true } });
+      });
+      return worker;
+    },
+  });
+  await client.dispose();
+  assert.equal(worker.terminated(), true);
+});
+
+test("GeoAiWorkerClient.initFromUrl rejects when its worker was replaced during the download", async () => {
+  const originalFetch = globalThis.fetch;
+  let finishFetch;
+  globalThis.fetch = () => new Promise((resolve) => { finishFetch = resolve; });
+  try {
+    const loaded = [];
+    let worker = null;
+    const client = new GeoAiWorkerClient({
+      wasmModuleUrl: "/fake/geoai_wasm.js",
+      createWorker: () => {
+        worker = createMockWorker((w, req) => {
+          if (req.type === "init") loaded.push([...req.weights]);
+          const fatal = req.type === "segment";
+          w.onmessage?.({
+            data: fatal
+              ? { id: req.id, ok: false, error: "unreachable", fatal }
+              : { id: req.id, ok: true, result: { version: "0.3.1", modelSlug: req.modelSlug } },
+          });
+        });
+        return worker;
+      },
+    });
+
+    const stale = client.initFromUrl("https://example.test/a.safetensors");
+    await assert.rejects(client.segment({ points: [[0, 0]] }), /WASM module aborted/);
+    await client.init(new Uint8Array([7]));
+    finishFetch(new Response(new Uint8Array([9]), { status: 200 }));
+
+    await assert.rejects(stale, /worker was replaced/i);
+    assert.deepEqual(loaded, [[7]]);
+    assert.equal(client.failed, false);
+    await client.dispose();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

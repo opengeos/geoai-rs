@@ -379,4 +379,10 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { id: number; ok: true; result: unknown }
-  | { id: number; ok: false; error: string };
+  | {
+      id: number;
+      ok: false;
+      error: string;
+      /** Set when the WASM instance aborted, so the worker must be replaced before further use. */
+      fatal?: boolean;
+    };
