@@ -226,11 +226,12 @@ pub fn download_model(model: SamModel) -> Result<PathBuf> {
             model: spec.slug.to_string(),
         });
     };
-    let path = download_hf_file_at(owner, repo, filename, spec.hf_revision)?;
-    if let Some(expected) = spec.sha256 {
-        verify_sha256(&path, expected, spec.slug)?;
-    }
-    Ok(path)
+    download_verified(
+        (owner, repo, filename),
+        spec.hf_revision,
+        spec.sha256,
+        spec.slug,
+    )
 }
 
 /// Downloads a specific safetensors file from Hugging Face Hub into the local cache.
@@ -240,7 +241,7 @@ pub fn download_model(model: SamModel) -> Result<PathBuf> {
 /// Returns [`CandleError::Hub`] when the Hub client or download fails.
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
 pub fn download_hf_file(owner: &str, repo: &str, filename: &str) -> Result<PathBuf> {
-    download_hf_file_at(owner, repo, filename, None)
+    download_hf_file_at(owner, repo, filename, None, false)
 }
 
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
@@ -249,6 +250,7 @@ fn download_hf_file_at(
     repo: &str,
     filename: &str,
     revision: Option<&str>,
+    force: bool,
 ) -> Result<PathBuf> {
     let client = hf_hub::HFClientSync::new()?;
     let path = client
@@ -256,8 +258,37 @@ fn download_hf_file_at(
         .download_file()
         .filename(filename)
         .maybe_revision(revision)
+        .force_download(force)
         .send()?;
     Ok(path)
+}
+
+/// Downloads `(owner, repo, filename)` at `revision` and checks it against `sha256` when pinned.
+///
+/// hf-hub returns a cached snapshot of a pinned commit without checking its contents, so a
+/// corrupted cache entry is fetched again once before the mismatch is reported.
+#[cfg(all(feature = "hub", not(target_family = "wasm")))]
+fn download_verified(
+    (owner, repo, filename): (&str, &str, &str),
+    revision: Option<&str>,
+    sha256: Option<&str>,
+    label: &str,
+) -> Result<PathBuf> {
+    let path = download_hf_file_at(owner, repo, filename, revision, false)?;
+    let Some(expected) = sha256 else {
+        return Ok(path);
+    };
+    match verify_sha256(&path, expected, label) {
+        Err(mismatch @ CandleError::ChecksumMismatch { .. }) => {
+            // If the refetch itself fails (for example offline), report the mismatch behind it.
+            let Ok(path) = download_hf_file_at(owner, repo, filename, revision, true) else {
+                return Err(mismatch);
+            };
+            verify_sha256(&path, expected, label)?;
+            Ok(path)
+        }
+        other => other.map(|()| path),
+    }
 }
 
 #[cfg(all(feature = "hub", not(target_family = "wasm")))]
@@ -532,19 +563,23 @@ pub(crate) fn download_preset_files(slug: &str) -> Result<(PathBuf, Option<PathB
             model: spec.slug.to_string(),
         });
     };
-    let path = download_hf_file_at(owner, repo, filename, spec.hf_revision)?;
-    if let Some(expected) = spec.sha256 {
-        verify_sha256(&path, expected, spec.slug)?;
-    }
-    let companion_path = if let Some((c_owner, c_repo, c_file)) = spec.hf_companion {
-        let cp = download_hf_file_at(c_owner, c_repo, c_file, spec.hf_companion_revision)?;
-        if let Some(expected) = spec.hf_companion_sha256 {
-            verify_sha256(&cp, expected, &format!("{} ({c_file})", spec.slug))?;
-        }
-        Some(cp)
-    } else {
-        None
-    };
+    let path = download_verified(
+        (owner, repo, filename),
+        spec.hf_revision,
+        spec.sha256,
+        spec.slug,
+    )?;
+    let companion_path = spec
+        .hf_companion
+        .map(|source| {
+            download_verified(
+                source,
+                spec.hf_companion_revision,
+                spec.hf_companion_sha256,
+                &format!("{} ({})", spec.slug, source.2),
+            )
+        })
+        .transpose()?;
     Ok((path, companion_path))
 }
 
